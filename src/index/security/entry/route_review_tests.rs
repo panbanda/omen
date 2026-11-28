@@ -2589,8 +2589,13 @@ const INNER: &str =
 /// Asserts that the guard of `inner` is conditional when `routes` runs `body` after a
 /// recovering defer, with `extra` declarations.
 fn assert_reached_through_a_value(extra: &str, body: &str) {
+    assert_reached_with(&with_regexp(ECHO), extra, body);
+}
+
+/// As `assert_reached_through_a_value`, with the imports `imports`.
+fn assert_reached_with(imports: &str, extra: &str, body: &str) {
     let source = format!("var pattern = \"(\"\n\nfunc rec() {{ recover() }}\n\nvar e = echo.New()\n\nfunc main() {{\n\troutes()\n}}\n\n{extra}\n\nfunc routes() {{\n{body}\n}}\n\n{INNER}");
-    assert_all_conditional(&with_regexp(ECHO), &source);
+    assert_all_conditional(imports, &source);
 }
 
 #[test]
@@ -2644,11 +2649,11 @@ fn a_package_router_in_a_group_that_a_function_sets_again_is_not_trusted() {
 }
 
 #[test]
-fn a_call_of_a_known_function_or_a_package_keeps_the_reach_of_its_references() {
-    // `strings.TrimSpace` names a package, and `t.run` names no field, so the reach stays
-    // with the named functions, and `other` is not reached.
-    let source = "var pattern = \"(\"\n\nfunc rec() { recover() }\n\nvar e = echo.New()\n\ntype T struct{ name string }\n\nfunc (T) run() {}\n\nfunc main() {\n\troutes()\n\tother()\n}\n\nfunc routes() {\n\tdefer rec()\n\tvar t T\n\tt.run()\n\t_ = strings.TrimSpace(\"\")\n\t_ = len(pattern)\n\t_ = string(\"x\")\n}\n\nfunc other() {\n\te.Use(auth)\n\te.GET(\"/x\", first)\n}";
-    let found = go_guards(&format!("{}\n\t\"strings\"", with_regexp(ECHO)), source);
+fn a_call_of_a_known_function_keeps_the_reach_of_its_references() {
+    // Each call after the `defer` is of a function or a method of the file, a builtin, a
+    // conversion, or a function literal, so `other` is not reached.
+    let source = "var pattern = \"(\"\n\nfunc rec() { recover() }\n\nvar e = echo.New()\n\ntype T struct{ name string }\n\nfunc (T) run() {}\n\nfunc main() {\n\troutes()\n\tother()\n}\n\nfunc routes() {\n\tdefer rec()\n\tvar t T\n\tt.run()\n\thelper()\n\tfunc() {}()\n\t_ = len(pattern)\n\t_ = string(\"x\")\n\t_ = T(t)\n}\n\nfunc helper() {}\n\nfunc other() {\n\te.Use(auth)\n\te.GET(\"/x\", first)\n}";
+    let found = go_guards(&with_regexp(ECHO), source);
     assert_eq!(found.len(), 1);
     assert!(found[0].2, "{found:?}");
 }
@@ -2675,4 +2680,61 @@ fn a_call_of_an_embedded_field_after_a_recovering_defer_reaches_the_file() {
         "type H func()\n\ntype S struct{ H }\n\nvar s S\n\nfunc init() {\n\ts.H = inner\n}",
         "\tdefer rec()\n\ts.H()",
     );
+}
+
+// The twelfth review: a library call can call a value of the file back.
+
+const SORT_SYNC: &str = "\t\"github.com/labstack/echo/v4\"\n\t\"regexp\"\n\t\"sort\"\n\t\"sync\"";
+
+const BY_NAME: &str = "type byName []int\n\nfunc (b byName) Len() int { return len(b) }\n\nfunc (b byName) Less(i, j int) bool { inner(); return false }\n\nfunc (b byName) Swap(i, j int) {}";
+
+#[test]
+fn a_library_call_of_a_local_function_value_reaches_the_file() {
+    assert_reached_with(
+        SORT_SYNC,
+        "",
+        "\tf := inner\n\tvar once sync.Once\n\tdefer rec()\n\tonce.Do(f)",
+    );
+}
+
+#[test]
+fn a_library_call_of_a_package_function_value_reaches_the_file() {
+    assert_reached_with(
+        SORT_SYNC,
+        "var once sync.Once\n\nvar task func()",
+        "\ttask = inner\n\tdefer rec()\n\tonce.Do(task)",
+    );
+}
+
+#[test]
+fn a_library_call_of_a_registered_function_reaches_the_file() {
+    assert_reached_with(
+        SORT_SYNC,
+        "var tasks = map[string]func(){}\n\nfunc register(name string, f func()) { tasks[name] = f }",
+        "\tregister(\"a\", inner)\n\tdefer rec()\n\tvar once sync.Once\n\tonce.Do(tasks[\"a\"])",
+    );
+}
+
+#[test]
+fn a_library_call_of_the_methods_of_a_literal_reaches_the_file() {
+    assert_reached_with(
+        SORT_SYNC,
+        BY_NAME,
+        "\tdefer rec()\n\tsort.Sort(byName{1, 2})",
+    );
+}
+
+#[test]
+fn a_library_call_of_the_methods_of_a_local_reaches_the_file() {
+    assert_reached_with(
+        SORT_SYNC,
+        BY_NAME,
+        "\tv := byName{1, 2}\n\tdefer rec()\n\tsort.Sort(v)",
+    );
+}
+
+#[test]
+fn a_call_of_a_package_function_after_a_recovering_defer_reaches_the_file() {
+    let source = "var pattern = \"(\"\n\nfunc rec() { recover() }\n\nvar e = echo.New()\n\nfunc main() {\n\troutes()\n\tother()\n}\n\nfunc routes() {\n\tdefer rec()\n\t_ = strings.TrimSpace(\"\")\n}\n\nfunc other() {\n\te.Use(auth)\n\te.GET(\"/x\", first)\n}";
+    assert_all_conditional(&format!("{}\n\t\"strings\"", with_regexp(ECHO)), source);
 }
