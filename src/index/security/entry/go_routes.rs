@@ -1192,10 +1192,10 @@ impl<'a> Context<'a> {
 
     /// The function, the method, or the package variable of the file that a name mentions.
     /// A field name mentions each method of the file with that name, as `t.inner` does. A
-    /// call through a value gives `REF_UNKNOWN`: a call of a name that is not a function of
-    /// the file, a builtin, or a type; a call `x.y()` where `y` is a field name of a struct
-    /// type of the file; and a call of each other form, such as `f()()`, `table[key]()`, and
-    /// `(*p)()`.
+    /// call gives `REF_UNKNOWN` unless its function is a function of the file by name, a
+    /// method of the file by a selector name that is not a field name of the file, a builtin,
+    /// a type (a conversion), or a function literal. Omen does not track values, and a
+    /// library call such as `once.Do(f)` or `sort.Sort(v)` can call a value of the file back.
     fn reference_key<'n>(&self, node: Node<'n>, names: &Names<'a>) -> Option<RefKey<'a>> {
         let text = self.text(node);
         let known = |key: &RefKey<'a>| names.spans.contains_key(key);
@@ -1213,7 +1213,7 @@ impl<'a> Context<'a> {
                         _ => return Some(REF_UNKNOWN),
                     }
                 }
-                let through_value = match callee.kind() {
+                let unknown = match callee.kind() {
                     "identifier" => {
                         let name = self.text(callee);
                         self.is_go_local(callee)
@@ -1221,15 +1221,18 @@ impl<'a> Context<'a> {
                                 || names.types.contains(name)
                                 || crate::index::resolve::external::GO_BUILTINS.contains(&name))
                     }
-                    "selector_expression" => callee
-                        .child_by_field_name("field")
-                        .is_some_and(|field| names.fields.contains(self.text(field))),
+                    "selector_expression" => {
+                        !callee.child_by_field_name("field").is_some_and(|field| {
+                            let name = self.text(field);
+                            known(&(REF_METHOD, name)) && !names.fields.contains(name)
+                        })
+                    }
                     "func_literal" | "type_identifier" | "generic_type" | "qualified_type"
                     | "array_type" | "slice_type" | "map_type" | "pointer_type"
                     | "function_type" | "channel_type" | "interface_type" | "struct_type" => false,
                     _ => true,
                 };
-                through_value.then_some(REF_UNKNOWN)
+                unknown.then_some(REF_UNKNOWN)
             }
             _ => None,
         }
