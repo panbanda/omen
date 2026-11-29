@@ -3385,6 +3385,36 @@ pub(super) mod tests {
         deep_entries(Language::Go, "main.go", gin_main(&body));
     }
 
+    /// `up_of` and the shared guard lists read a long chain of groups, each with a guard.
+    #[test]
+    fn a_go_router_with_a_long_chain_of_guarded_groups() {
+        use std::fmt::Write;
+        let depth = crate::parser::deep::DEPTH;
+        let mut body = String::from("\tg0 := router.Group(\"/g\", auth)\n");
+        for level in 1..depth {
+            writeln!(body, "\tg{level} := g{}.Group(\"/g\", auth)", level - 1).unwrap();
+        }
+        writeln!(body, "\tg{}.GET(\"/b\", show)", depth - 1).unwrap();
+        let found = deep_entries(Language::Go, "main.go", gin_main(&body));
+        let deep: Vec<&EntryPoint> = found
+            .iter()
+            .filter(|entry| {
+                entry
+                    .route
+                    .as_ref()
+                    .is_some_and(|route| route.path_text().len() > 2)
+            })
+            .collect();
+        assert_eq!(deep.len(), 1);
+        assert_eq!(deep[0].guards.len(), MAX_GUARDS);
+        assert!(deep[0].guards.iter().all(|guard| guard == "auth"));
+        assert!(!deep[0].guards_complete);
+        assert_eq!(
+            deep[0].guards_unknown_reason,
+            Some(GuardsUnknownReason::TooManyGuards)
+        );
+    }
+
     /// `eval` reads each parenthesis around the value of a router.
     #[test]
     fn a_go_router_made_inside_deep_parentheses() {
