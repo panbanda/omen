@@ -2767,3 +2767,11 @@ fn a_method_call_on_a_local_after_a_recovering_defer_reaches_the_file() {
         "\tdefer rec()\n\tvar t T\n\tt.run()",
     );
 }
+
+#[test]
+fn a_method_call_on_a_name_that_hides_the_receiver_reaches_the_file() {
+    let source = format!(
+        "var pattern = \"(\"\n\nfunc rec() {{ recover() }}\n\nvar e = echo.New()\n\nfunc main() {{\n\tT{{}}.routes()\n}}\n\ntype T struct{{}}\n\nfunc (T) Do(f func()) {{}}\n\nfunc (t T) routes() {{\n\tf := inner\n\tdefer rec()\n\tif true {{\n\t\tvar t sync.Once\n\t\tt.Do(f)\n\t}}\n}}\n\n{INNER}"
+    );
+    assert_all_conditional(SORT_SYNC, &source);
+}
