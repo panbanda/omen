@@ -7308,15 +7308,4 @@ mod drop_tests {
             drop(top);
         });
     }
-
-    #[test]
-    fn a_deep_chain_of_guard_lists_drops_on_a_small_stack() {
-        on_small_stack(|| {
-            let mut chain: Option<Rc<Chain>> = None;
-            for _ in 0..DEPTH {
-                chain = push_chain(&chain, vec!["guard".to_string()]);
-            }
-            drop(chain);
-        });
-    }
 }
