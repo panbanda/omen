@@ -1014,6 +1014,7 @@ struct Extractor<'a, 'tree> {
     /// The ancestors that have a kind of `test_code::owner_kinds`, the nearest last.
     test_owners: Vec<test_code::Owner<'tree>>,
     test_callee_roots: test_code::CalleeRoots<'tree>,
+    test_attribute_parents: test_code::AttributeParents,
     test_marks: Vec<TestMark>,
     in_test_file: bool,
 }
@@ -1292,6 +1293,7 @@ impl<'tree> Extractor<'_, 'tree> {
                     ancestors: &self.ancestors,
                     owners: &self.test_owners,
                     callee_roots: &self.test_callee_roots,
+                    attribute_parents: &self.test_attribute_parents,
                     in_test_file: self.in_test_file,
                 },
                 &mut self.test_marks,
@@ -2055,6 +2057,7 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
         test_mark_kinds: test_code::mark_kinds(parsed.language),
         test_owners: Vec::new(),
         test_callee_roots: test_code::CalleeRoots::default(),
+        test_attribute_parents: test_code::AttributeParents::default(),
         test_marks: Vec::new(),
         in_test_file: test_code::is_test_path(file, parsed.language),
     };
@@ -2656,6 +2659,21 @@ mod tests {
     fn timing_ruby_methods_in_nested_blocks_are_extracted_in_linear_time() {
         crate::index::timing::assert_scales_linearly("ruby methods", 5_000, |size| {
             extract_time(Language::Ruby, "a.rb", ruby_methods_in_nested_blocks(size))
+        });
+    }
+
+    /// Each name in the tokens of a macro that evaluates its arguments is a possible call.
+    /// The check of the tokens next to each name must not read the tokens from the start.
+    #[test]
+    #[ignore = "timing: run in release"]
+    fn timing_many_calls_in_the_tokens_of_one_rust_macro_are_extracted_in_linear_time() {
+        crate::index::timing::assert_scales_linearly("macro tokens", 256_000, |size| {
+            let calls: Vec<String> = (0..size).map(|position| format!("f({position})")).collect();
+            let source = format!(
+                "fn f(x: i32) -> i32 {{ x }}\n\npub fn t() {{\n    assert_eq!({}, 0);\n}}\n",
+                calls.join(" + ")
+            );
+            extract_time(Language::Rust, "src/lib.rs", source)
         });
     }
 
