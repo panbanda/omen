@@ -1131,7 +1131,12 @@ impl<'a> Context<'a> {
             }
             pending.extend(named_nodes(node));
         }
+        let mut methods: HashMap<&'a str, HashSet<&'a str>> = HashMap::new();
+        let mut receivers = Vec::new();
         for child in named_nodes(root) {
+            if child.kind() == "method_declaration" {
+                self.read_receiver(child, &mut methods, &mut receivers);
+            }
             let own = match child.kind() {
                 "function_declaration" => vec![(REF_FUNCTION, child)],
                 "method_declaration" => vec![(REF_METHOD, child)],
@@ -1167,6 +1172,8 @@ impl<'a> Context<'a> {
             spans,
             fields,
             types,
+            methods,
+            receivers,
         };
         let found = declarations
             .into_iter()
@@ -1190,12 +1197,107 @@ impl<'a> Context<'a> {
         }
     }
 
+    /// Adds the name of `method` to the methods of its receiver type, and adds the receiver
+    /// name to `receivers` when the body of the method does not bind that name again.
+    fn read_receiver(
+        &self,
+        method: Node<'_>,
+        methods: &mut HashMap<&'a str, HashSet<&'a str>>,
+        receivers: &mut Vec<Receiver<'a>>,
+    ) {
+        let Some(parameter) = method.child_by_field_name("receiver").and_then(|list| {
+            named_nodes(list)
+                .into_iter()
+                .find(|node| node.kind() == "parameter_declaration")
+        }) else {
+            return;
+        };
+        let mut parts: Vec<Node<'_>> = parameter.child_by_field_name("type").into_iter().collect();
+        let mut owner = None;
+        while let Some(part) = parts.pop() {
+            if part.kind() == "type_identifier" {
+                owner = Some(self.text(part));
+                break;
+            }
+            parts.extend(named_nodes(part).into_iter().rev());
+        }
+        let (Some(owner), Some(name)) = (owner, method.child_by_field_name("name")) else {
+            return;
+        };
+        methods.entry(owner).or_default().insert(self.text(name));
+        let Some(receiver) = parameter
+            .child_by_field_name("name")
+            .map(|name| self.text(name))
+        else {
+            return;
+        };
+        let mut cursor = method.walk();
+        let mut pending: Vec<Node<'_>> = method.child_by_field_name("body").into_iter().collect();
+        while let Some(node) = pending.pop() {
+            let binders: Vec<Node<'_>> = match node.kind() {
+                "short_var_declaration" | "range_clause" => node
+                    .child_by_field_name("left")
+                    .map(named_nodes)
+                    .unwrap_or_default(),
+                "var_spec"
+                | "const_spec"
+                | "parameter_declaration"
+                | "variadic_parameter_declaration" => {
+                    node.children_by_field_name("name", &mut cursor).collect()
+                }
+                "type_switch_statement" => node
+                    .child_by_field_name("alias")
+                    .map(named_nodes)
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            if binders.iter().any(|binder| self.text(*binder) == receiver) {
+                return;
+            }
+            pending.extend(named_nodes(node));
+        }
+        receivers.push(Receiver {
+            start: method.start_byte(),
+            end: method.end_byte(),
+            name: receiver,
+            owner,
+        });
+    }
+
+    /// Whether `call` of the selector `callee` is a call `x.m()` in a method whose receiver is
+    /// `x`, where the type of the receiver is a type of the file that declares the method `m`.
+    fn is_receiver_call(&self, call: Node<'_>, callee: Node<'_>, names: &Names<'a>) -> bool {
+        let (Some(operand), Some(field)) = (
+            callee.child_by_field_name("operand"),
+            callee.child_by_field_name("field"),
+        ) else {
+            return false;
+        };
+        let index = names
+            .receivers
+            .partition_point(|receiver| receiver.start <= call.start_byte());
+        let Some(receiver) = index.checked_sub(1).map(|index| &names.receivers[index]) else {
+            return false;
+        };
+        let method = self.text(field);
+        operand.kind() == "identifier"
+            && call.end_byte() <= receiver.end
+            && self.text(operand) == receiver.name
+            && names.types.contains(receiver.owner)
+            && names
+                .methods
+                .get(receiver.owner)
+                .is_some_and(|methods| methods.contains(method))
+            && !names.fields.contains(method)
+    }
+
     /// The function, the method, or the package variable of the file that a name mentions.
     /// A field name mentions each method of the file with that name, as `t.inner` does. A
     /// call gives `REF_UNKNOWN` unless its function is a function of the file by name, a
-    /// method of the file by a selector name that is not a field name of the file, a builtin,
-    /// a type (a conversion), or a function literal. Omen does not track values, and a
-    /// library call such as `once.Do(f)` or `sort.Sort(v)` can call a value of the file back.
+    /// method of the file on the receiver of the method around the call (see
+    /// `is_receiver_call`), a builtin, a type (a conversion), or a function literal. Omen does
+    /// not track values, and a library call such as `once.Do(f)` or `sort.Sort(v)` can call a
+    /// value of the file back.
     fn reference_key<'n>(&self, node: Node<'n>, names: &Names<'a>) -> Option<RefKey<'a>> {
         let text = self.text(node);
         let known = |key: &RefKey<'a>| names.spans.contains_key(key);
@@ -1221,12 +1323,7 @@ impl<'a> Context<'a> {
                                 || names.types.contains(name)
                                 || crate::index::resolve::external::GO_BUILTINS.contains(&name))
                     }
-                    "selector_expression" => {
-                        !callee.child_by_field_name("field").is_some_and(|field| {
-                            let name = self.text(field);
-                            known(&(REF_METHOD, name)) && !names.fields.contains(name)
-                        })
-                    }
+                    "selector_expression" => !self.is_receiver_call(node, callee, names),
                     "func_literal" | "type_identifier" | "generic_type" | "qualified_type"
                     | "array_type" | "slice_type" | "map_type" | "pointer_type"
                     | "function_type" | "channel_type" | "interface_type" | "struct_type" => false,
@@ -7273,6 +7370,19 @@ struct Names<'a> {
     fields: HashSet<&'a str>,
     /// The type names of the file. A call of a type is a conversion.
     types: HashSet<&'a str>,
+    /// For each receiver type of the file, the names of its methods.
+    methods: HashMap<&'a str, HashSet<&'a str>>,
+    /// The receivers of the methods of the file, in the order of the source.
+    receivers: Vec<Receiver<'a>>,
+}
+
+/// The named receiver of a method, when the body of the method does not bind the name again.
+struct Receiver<'a> {
+    start: usize,
+    end: usize,
+    name: &'a str,
+    /// The name of the type of the receiver, without `*` and type arguments.
+    owner: &'a str,
 }
 
 /// The declarations of a Go file and the names that the code of each mentions. One spec can
