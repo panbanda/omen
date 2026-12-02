@@ -171,6 +171,17 @@ pub fn is_default_branch(node: &tree_sitter::Node<'_>, source: &[u8], lang: Lang
     }
 }
 
+/// Whether the node is the short ternary `a ?: b` of C, C++, or PHP. It has
+/// no middle operand.
+pub fn is_short_ternary(node: &tree_sitter::Node<'_>, lang: Language) -> bool {
+    let middle = match lang {
+        Language::C | Language::Cpp => "consequence",
+        Language::Php => "body",
+        _ => return false,
+    };
+    node.kind() == "conditional_expression" && node.child_by_field_name(middle).is_none()
+}
+
 /// Whether a Python case pattern is one name, which captures any value.
 /// A dotted name such as `Color.RED` is a value pattern.
 fn is_bare_capture(pattern: tree_sitter::Node<'_>) -> bool {
@@ -191,6 +202,10 @@ fn named_children_of_kind<'tree>(
 }
 
 /// Get nesting node types for cognitive complexity.
+///
+/// Each kind adds 1 plus the nesting, and raises the nesting level of its
+/// children. The ternary kinds include the short ternary `a ?: b` of C, C++,
+/// and PHP. The walk does not count it, see `is_short_ternary`.
 pub fn get_nesting_node_types(lang: Language) -> &'static [&'static str] {
     match lang {
         Language::Ruby => &[
@@ -202,6 +217,7 @@ pub fn get_nesting_node_types(lang: Language) -> &'static [&'static str] {
             "case",
             "case_match",
             "rescue",
+            "conditional",
         ],
         Language::Go => &[
             "if_statement",
@@ -216,6 +232,7 @@ pub fn get_nesting_node_types(lang: Language) -> &'static [&'static str] {
             "while_statement",
             "except_clause",
             "match_statement",
+            "conditional_expression",
         ],
         Language::Rust => &[
             "if_expression",
@@ -232,6 +249,7 @@ pub fn get_nesting_node_types(lang: Language) -> &'static [&'static str] {
             "do_statement",
             "switch_statement",
             "catch_clause",
+            "ternary_expression",
         ],
         Language::Java => &[
             "if_statement",
@@ -241,6 +259,7 @@ pub fn get_nesting_node_types(lang: Language) -> &'static [&'static str] {
             "do_statement",
             "switch_expression",
             "catch_clause",
+            "ternary_expression",
         ],
         Language::CSharp => &[
             "if_statement",
@@ -251,6 +270,7 @@ pub fn get_nesting_node_types(lang: Language) -> &'static [&'static str] {
             "switch_statement",
             "switch_expression",
             "catch_clause",
+            "conditional_expression",
         ],
         Language::C => &[
             "if_statement",
@@ -258,6 +278,7 @@ pub fn get_nesting_node_types(lang: Language) -> &'static [&'static str] {
             "while_statement",
             "do_statement",
             "switch_statement",
+            "conditional_expression",
         ],
         Language::Cpp => &[
             "if_statement",
@@ -266,6 +287,7 @@ pub fn get_nesting_node_types(lang: Language) -> &'static [&'static str] {
             "do_statement",
             "switch_statement",
             "catch_clause",
+            "conditional_expression",
         ],
         Language::Php => &[
             "if_statement",
@@ -276,12 +298,14 @@ pub fn get_nesting_node_types(lang: Language) -> &'static [&'static str] {
             "switch_statement",
             "match_expression",
             "catch_clause",
+            "conditional_expression",
         ],
         Language::Bash => &[
             "if_statement",
             "for_statement",
             "while_statement",
             "case_statement",
+            "ternary_expression",
         ],
     }
 }

@@ -41,7 +41,7 @@ use crate::core::{
 use crate::index::model::Symbol;
 use crate::parser::queries::{
     get_decision_node_types, get_flat_node_types, get_nested_scope_node_types,
-    get_nesting_node_types, get_operator, is_default_branch,
+    get_nesting_node_types, get_operator, is_default_branch, is_logical_operator, is_short_ternary,
 };
 use crate::parser::{self, ParseResult, Parser};
 
@@ -676,6 +676,64 @@ fn count_decision_points(node: &tree_sitter::Node<'_>, source: &[u8], lang: Lang
 
 const IF_KINDS: &[&str] = &["if_statement", "if_expression"];
 
+/// The kinds that have the condition of an `if` or of an `else if` in their
+/// `condition` field. The Bash `elif_clause` has no such field, see
+/// `ConditionDepths`.
+const IF_CONDITION_OWNERS: &[&str] = &[
+    "if_statement",
+    "if_expression",
+    "if",
+    "unless",
+    "elif_clause",
+    "else_if_clause",
+    "elsif",
+];
+
+/// The nesting depth of each node of a walk. SonarSource reads the condition
+/// of an `if` at the depth of the `if`, and only the branches are one level
+/// deeper.
+#[derive(Default)]
+struct ConditionDepths {
+    /// Whether the walk is after the `then` of the Bash `elif` clause at each
+    /// cursor level.
+    after_then_at_level: Vec<bool>,
+}
+
+impl ConditionDepths {
+    /// The nesting depth of the node at the cursor level. `depth` is the depth
+    /// that the parent gives to its children, and `field` is the field name of
+    /// the node in its parent.
+    fn depth(
+        &mut self,
+        depth: u32,
+        kind: &str,
+        parent_kind: &str,
+        field: Option<&str>,
+        level: usize,
+        lang: Language,
+    ) -> u32 {
+        if level >= self.after_then_at_level.len() {
+            self.after_then_at_level.resize(level + 16, false);
+        }
+        self.after_then_at_level[level] = false;
+        let in_condition = if lang == Language::Bash && parent_kind == "elif_clause" && level != 0 {
+            // The Bash clause has no `condition` field. Its condition is
+            // before `then`.
+            if kind == "then" {
+                self.after_then_at_level[level - 1] = true;
+            }
+            !self.after_then_at_level[level - 1]
+        } else {
+            field == Some("condition") && IF_CONDITION_OWNERS.contains(&parent_kind)
+        };
+        if in_condition {
+            depth.saturating_sub(1)
+        } else {
+            depth
+        }
+    }
+}
+
 /// The part that a node has in an `if` chain. `field` is the field name of
 /// the node in its parent.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -769,13 +827,102 @@ fn php_jump_level(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<u64> {
     }
 }
 
+/// Whether the node adds 1 plus the nesting, and raises the nesting level of
+/// its children. Requires `is_named()`: in grammars where a statement kind is a
+/// bare keyword, such as the Ruby `if`, the keyword token has the kind of its
+/// statement.
+fn is_nesting_node(node: &tree_sitter::Node<'_>, nesting_types: &[&str], lang: Language) -> bool {
+    node.is_named() && nesting_types.contains(&node.kind()) && !is_short_ternary(node, lang)
+}
+
+/// The binary logical operator of the node: `&&`, `||`, `and`, or `or`.
+fn logical_operator<'a>(node: &tree_sitter::Node<'a>, source: &'a [u8]) -> Option<&'a str> {
+    if !matches!(
+        node.kind(),
+        "binary_expression" | "logical_expression" | "boolean_operator" | "binary"
+    ) {
+        return None;
+    }
+    get_operator(node, source).filter(|operator| is_logical_operator(operator))
+}
+
+/// Whether the node is parentheses around one expression. Parentheses can
+/// contain more than one: Bash expressions with commas between them, and
+/// Ruby statements.
+fn is_one_expression_in_parentheses(node: &tree_sitter::Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "parenthesized_expression" | "parenthesized_statements"
+    ) && node
+        .children(&mut node.walk())
+        .filter(|child| child.is_named() && !child.is_extra())
+        .count()
+        == 1
+}
+
+/// The runs of like binary logical operators in one walk. SonarSource adds 1
+/// for each run: 1 for `a && b && c`, and 2 for `a && b || c`. A run continues
+/// in source order through the operator tokens of one expression. Parentheses
+/// around an operand do not end the expression, so `a && (b && c)` has one
+/// run. Each other node that is not a logical operator, such as a negation,
+/// starts a new expression.
+#[derive(Default)]
+struct LogicalRuns<'a> {
+    /// The logical operator of the node at each cursor level.
+    operator_at_level: Vec<Option<&'a str>>,
+    /// The cursor level of the top node of the expression that the node at
+    /// each level is a part of. A node that is not a part of a logical
+    /// expression has none.
+    top_at_level: Vec<Option<usize>>,
+    /// The last operator token of the expression whose top node is at each
+    /// level.
+    last_at_level: Vec<Option<&'a str>>,
+}
+
+impl<'a> LogicalRuns<'a> {
+    /// Record the node at the cursor level. Give 1 if the node is an operator
+    /// token that starts a new run.
+    fn visit(&mut self, node: &tree_sitter::Node<'a>, source: &'a [u8], level: usize) -> u32 {
+        if level >= self.operator_at_level.len() {
+            let len = level + 16;
+            self.operator_at_level.resize(len, None);
+            self.top_at_level.resize(len, None);
+            self.last_at_level.resize(len, None);
+        }
+        let (parent, parent_top) = match level.checked_sub(1) {
+            Some(parent) => (self.operator_at_level[parent], self.top_at_level[parent]),
+            None => (None, None),
+        };
+        let operator = logical_operator(node, source);
+        self.operator_at_level[level] = operator;
+        if operator.is_some() {
+            if parent_top.is_none() {
+                self.last_at_level[level] = None;
+            }
+            self.top_at_level[level] = parent_top.or(Some(level));
+            return 0;
+        }
+        // Parentheses around one expression are a part of the expression of
+        // their parent.
+        self.top_at_level[level] = parent_top.filter(|_| is_one_expression_in_parentheses(node));
+        // The operator token of a logical node has the kind of the operator.
+        let (Some(top), true) = (parent_top, parent == Some(node.kind())) else {
+            return 0;
+        };
+        let new_run = self.last_at_level[top] != parent;
+        self.last_at_level[top] = parent;
+        u32::from(new_run)
+    }
+}
+
 /// Calculate cognitive complexity with nesting penalties.
 /// Uses iterative cursor traversal with depth tracking for performance.
 ///
 /// Per SonarSource Cognitive Complexity specification:
 /// - Nesting constructs (if, for, while, etc.) add +1 plus nesting depth
 /// - Flat constructs (else, elif, break, continue) add +1 only (no nesting penalty)
-/// - Logical operators (&&, ||, and, or) add +1 each (no nesting penalty)
+/// - Each run of like logical operators (&&, ||, and, or) adds +1, with no
+///   nesting penalty. See `LogicalRuns`.
 ///
 /// Like `count_decision_points`, this does not descend into nested
 /// function-like scopes: a nested function's own control flow is scored
@@ -803,6 +950,8 @@ fn calculate_cognitive_complexity(
     // The kind of the node at each cursor level. `Node::parent` searches from
     // the root, so a call for each node is quadratic in a deep tree.
     let mut kind_at_level: Vec<&str> = vec![""; 64];
+    let mut runs = LogicalRuns::default();
+    let mut conditions = ConditionDepths::default();
 
     loop {
         let current = cursor.node();
@@ -821,7 +970,16 @@ fn calculate_cognitive_complexity(
             kind_at_level[level - 1]
         };
 
-        let current_depth = depth_at_level[level];
+        complexity += runs.visit(&current, source, level);
+
+        let current_depth = conditions.depth(
+            depth_at_level[level],
+            kind,
+            parent_kind,
+            cursor.field_name(),
+            level,
+            lang,
+        );
         let branch = if current.is_named() && level != 0 {
             chain_branch(kind, parent_kind, cursor.field_name(), lang)
         } else {
@@ -845,7 +1003,7 @@ fn calculate_cognitive_complexity(
                 complexity += 1;
             }
             depth_at_level[level + 1] = current_depth;
-        } else if current.is_named() && nesting_types.contains(&kind) {
+        } else if is_nesting_node(&current, nesting_types, lang) {
             // Nesting constructs: +1 base plus nesting penalty
             complexity += 1 + current_depth;
             // Children will have increased depth
@@ -857,18 +1015,6 @@ fn calculate_cognitive_complexity(
                 complexity += 1;
             }
             // Children stay at same depth
-            depth_at_level[level + 1] = current_depth;
-        } else if kind == "binary_expression"
-            || kind == "logical_expression"
-            || kind == "boolean_operator"
-        {
-            // Logical operators: +1 each for &&, ||, and, or (no nesting penalty)
-            if let Some(op) = get_operator(&current, source) {
-                if op == "&&" || op == "||" || op == "and" || op == "or" {
-                    complexity += 1;
-                }
-            }
-            // Children inherit current depth
             depth_at_level[level + 1] = current_depth;
         } else {
             // Non-complexity node, children inherit current depth
@@ -916,6 +1062,7 @@ fn calculate_max_nesting(node: &tree_sitter::Node<'_>, lang: Language, initial_d
     // Track nesting depth at each cursor level
     let mut depth_at_level: Vec<u32> = vec![initial_depth; 64];
     let mut kind_at_level: Vec<&str> = vec![""; 64];
+    let mut conditions = ConditionDepths::default();
 
     loop {
         let current = cursor.node();
@@ -933,7 +1080,14 @@ fn calculate_max_nesting(node: &tree_sitter::Node<'_>, lang: Language, initial_d
             kind_at_level[level - 1]
         };
 
-        let current_depth = depth_at_level[level];
+        let current_depth = conditions.depth(
+            depth_at_level[level],
+            kind,
+            parent_kind,
+            cursor.field_name(),
+            level,
+            lang,
+        );
 
         // Track max depth seen
         if current_depth > max_depth {
@@ -949,7 +1103,7 @@ fn calculate_max_nesting(node: &tree_sitter::Node<'_>, lang: Language, initial_d
             && chain_branch(kind, parent_kind, cursor.field_name(), lang) == ChainBranch::ElseIf;
         let child_depth = if is_else_if {
             current_depth
-        } else if current.is_named() && nesting_types.contains(&kind) {
+        } else if is_nesting_node(&current, nesting_types, lang) {
             current_depth + 1
         } else {
             current_depth
@@ -2005,16 +2159,322 @@ fn nested_if_else(x: i32, y: i32) -> i32 {
 
     #[test]
     fn test_cognitive_logical_operators_js() {
-        // Per SonarSource spec: each && and || adds +1 (no nesting penalty)
+        // Per SonarSource spec: each run of like operators adds +1 (no nesting penalty)
         let code = b"function check(a, b, c) { if (a && b || c) { return true; } return false; }";
         let result = parse_and_analyze(code, Language::JavaScript, "test.js");
         assert_eq!(result.functions.len(), 1);
-        // if = +1, && = +1, || = +1
+        // if = +1, the && run = +1, the || run = +1
         // Total = 3
         assert_eq!(
             result.functions[0].metrics.cognitive, 3,
             "if + && + || should equal 3"
         );
+    }
+
+    /// SonarSource adds 1 for each run of like binary logical operators, in
+    /// source order. Parentheses do not end a run. A negation starts a new
+    /// run. In each probe, `&` is the AND operator, `|` is the OR operator, and
+    /// `!` is the negation of the language.
+    const LOGICAL_RUNS: &[(&str, u32)] = &[
+        ("a & b", 1),
+        ("a & b & c", 1),
+        ("a | b | c | d", 1),
+        ("a & b | c", 2),
+        ("a & b | c & d", 3),
+        ("a | b & c | d", 3),
+        ("a & b & c | d | e & g", 3),
+        ("a & !(b & c)", 2),
+        ("a & (b & c)", 1),
+        ("a & (b | c) & d", 3),
+    ];
+
+    /// The function that holds a probe, the operand prefix, and the AND, OR,
+    /// and negation spellings of each language.
+    type LogicalSyntax = (
+        Language,
+        &'static str,
+        fn(&str) -> String,
+        &'static str,
+        [&'static str; 3],
+    );
+
+    fn logical_syntaxes() -> Vec<LogicalSyntax> {
+        let c_like = ["&&", "||", "!"];
+        vec![
+            (
+                Language::JavaScript,
+                "a.js",
+                |e| format!("function f() {{ return {e}; }}"),
+                "",
+                c_like,
+            ),
+            (
+                Language::TypeScript,
+                "a.ts",
+                |e| format!("function f(): boolean {{ return {e}; }}"),
+                "",
+                c_like,
+            ),
+            (
+                Language::Tsx,
+                "a.tsx",
+                |e| format!("function f(): boolean {{ return {e}; }}"),
+                "",
+                c_like,
+            ),
+            (
+                Language::Jsx,
+                "a.jsx",
+                |e| format!("function f() {{ return {e}; }}"),
+                "",
+                c_like,
+            ),
+            (
+                Language::Java,
+                "A.java",
+                |e| format!("class A {{ boolean f() {{ return {e}; }} }}"),
+                "",
+                c_like,
+            ),
+            (
+                Language::CSharp,
+                "A.cs",
+                |e| format!("class A {{ bool F() {{ return {e}; }} }}"),
+                "",
+                c_like,
+            ),
+            (
+                Language::C,
+                "a.c",
+                |e| format!("int f(void) {{ return {e}; }}"),
+                "",
+                c_like,
+            ),
+            (
+                Language::Cpp,
+                "a.cpp",
+                |e| format!("bool f() {{ return {e}; }}"),
+                "",
+                c_like,
+            ),
+            (
+                Language::Cpp,
+                "a.cpp",
+                |e| format!("bool f() {{ return {e}; }}"),
+                "",
+                ["and", "or", "not "],
+            ),
+            (
+                Language::Go,
+                "a.go",
+                |e| format!("package p\nfunc f() bool {{ return {e} }}\n"),
+                "",
+                c_like,
+            ),
+            (
+                Language::Rust,
+                "a.rs",
+                |e| format!("fn f() -> bool {{ {e} }}"),
+                "",
+                c_like,
+            ),
+            (
+                Language::Php,
+                "a.php",
+                |e| format!("<?php\nfunction f() {{ return {e}; }}\n"),
+                "$",
+                c_like,
+            ),
+            (
+                Language::Php,
+                "a.php",
+                |e| format!("<?php\nfunction f() {{ return {e}; }}\n"),
+                "$",
+                ["and", "or", "!"],
+            ),
+            (
+                Language::Ruby,
+                "a.rb",
+                |e| format!("def f\n  {e}\nend\n"),
+                "",
+                c_like,
+            ),
+            (
+                Language::Ruby,
+                "a.rb",
+                |e| format!("def f\n  {e}\nend\n"),
+                "",
+                ["and", "or", "not "],
+            ),
+            (
+                Language::Python,
+                "a.py",
+                |e| format!("def f():\n    return {e}\n"),
+                "",
+                ["and", "or", "not "],
+            ),
+            (
+                Language::Bash,
+                "a.sh",
+                |e| format!("f() {{\n  (( {e} ))\n}}\n"),
+                "",
+                c_like,
+            ),
+            (
+                Language::Bash,
+                "a.sh",
+                |e| format!("f() {{\n  [[ {e} ]]\n}}\n"),
+                "$",
+                c_like,
+            ),
+        ]
+    }
+
+    fn spell_logical(probe: &str, prefix: &str, [and, or, not]: [&str; 3]) -> String {
+        probe
+            .split(' ')
+            .map(|word| match word {
+                "&" => and.to_string(),
+                "|" => or.to_string(),
+                _ => {
+                    let negated = word.strip_prefix('!');
+                    let word = negated.unwrap_or(word);
+                    let open = word.len() - word.trim_start_matches('(').len();
+                    let (parens, rest) = word.split_at(open);
+                    let name = rest.trim_end_matches(')');
+                    let close = &rest[name.len()..];
+                    let not = if negated.is_some() { not } else { "" };
+                    format!("{not}{parens}{prefix}{name}{close}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn test_cognitive_logical_operator_runs_per_language() {
+        let mut failures = Vec::new();
+        for (lang, filename, wrap, prefix, spelling) in logical_syntaxes() {
+            for (probe, expected) in LOGICAL_RUNS {
+                let code = wrap(&spell_logical(probe, prefix, spelling));
+                let result = parse_and_analyze(code.as_bytes(), lang, filename);
+                let cognitive: Vec<u32> = result
+                    .functions
+                    .iter()
+                    .map(|f| f.metrics.cognitive)
+                    .collect();
+                if cognitive != [*expected] {
+                    failures.push(format!(
+                        "{lang:?} {cognitive:?}, expected {expected}: {code}"
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// The probes of the whitepaper, and cases where the whitepaper says
+    /// nothing and the value does not change.
+    #[test]
+    fn test_cognitive_logical_operator_runs_edge_cases() {
+        let cases: &[(Language, &str, &str, u32)] = &[
+            // The whitepaper: 1 for the `if` and 3 for the runs.
+            (
+                Language::Java,
+                "A.java",
+                "class A { void f() { if (a && b && c || d || e && g) { h(); } } }",
+                4,
+            ),
+            // The whitepaper: 1 for the `||` and 1 for the ternary.
+            (
+                Language::Java,
+                "A.java",
+                "class A { int f() { return a || b ? 1 : 0; } }",
+                2,
+            ),
+            // A run in a condition gets no nesting increment.
+            (
+                Language::JavaScript,
+                "a.js",
+                "function f() { if (a) { if (b && c && d) { g(); } } }",
+                4,
+            ),
+            // Two arguments are two expressions, so each has its own run.
+            (
+                Language::JavaScript,
+                "a.js",
+                "function f() { return g(a && b, c && d); }",
+                2,
+            ),
+            // Each spelling of an operator is a different operator.
+            (
+                Language::Php,
+                "a.php",
+                "<?php\nfunction f() { return $a && $b and $c; }\n",
+                2,
+            ),
+            (
+                Language::Cpp,
+                "a.cpp",
+                "bool f() { return a && b and c; }",
+                2,
+            ),
+            // A null-coalescing operator is not a logical operator.
+            (
+                Language::JavaScript,
+                "a.js",
+                "function f() { return a ?? b ?? c; }",
+                0,
+            ),
+            (
+                Language::CSharp,
+                "A.cs",
+                "class A { object F() { return a ?? b && c; } }",
+                1,
+            ),
+            // A Bash list of commands is not a logical expression.
+            (Language::Bash, "a.sh", "f() {\n  g && h || k\n}\n", 0),
+            // A comment in parentheses is not an expression.
+            (
+                Language::JavaScript,
+                "a.js",
+                "function f() { return a && (/* x */ b && c); }",
+                1,
+            ),
+            // In Ruby, parentheses can contain more than one statement. Each
+            // statement has its own run.
+            (
+                Language::Ruby,
+                "a.rb",
+                "def f\n  a && (b && c; d && e)\nend\n",
+                3,
+            ),
+            // A Ruby operator that is not a logical operator adds nothing.
+            (Language::Ruby, "a.rb", "def f\n  a + b - c\nend\n", 0),
+            // In Bash, parentheses can contain more than one expression, with
+            // commas between them. Each expression has its own run.
+            (
+                Language::Bash,
+                "a.sh",
+                "f() {\n  for ((; a && (b && c, d && e); )); do :; done\n}\n",
+                3,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (lang, filename, code, expected) in cases {
+            let result = parse_and_analyze(code.as_bytes(), *lang, filename);
+            let cognitive: Vec<u32> = result
+                .functions
+                .iter()
+                .map(|f| f.metrics.cognitive)
+                .collect();
+            if cognitive != [*expected] {
+                failures.push(format!(
+                    "{lang:?} {cognitive:?}, expected {expected}: {code}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]
@@ -2163,6 +2623,165 @@ fn complex(a: bool, b: bool, c: bool) {
         for (code, language, file) in cases {
             assert_ternary_adds_one(code, language, file);
         }
+    }
+
+    /// SonarSource gives a ternary 1 plus the nesting, and a ternary raises
+    /// the nesting level. Each language has three probes: a ternary, a
+    /// ternary in a ternary, and a ternary in an `if`. The values are the
+    /// cognitive complexity and the maximum nesting.
+    #[test]
+    fn test_cognitive_ternary_adds_one_and_nests_per_language() {
+        let cases: &[(Language, &str, &str, (u32, u32))] = &[
+            (Language::JavaScript, "a.js", "function f(a, b) { return a ? 1 : 0; }", (1, 1)),
+            (Language::JavaScript, "a.js", "function f(a, b) { return a ? (b ? 2 : 1) : 0; }", (3, 2)),
+            (Language::JavaScript, "a.js", "function f(a, b) { if (a) { return b ? 1 : 0; } return 0; }", (3, 2)),
+            (Language::TypeScript, "a.ts", "function f(a: boolean, b: boolean) { return a ? 1 : 0; }", (1, 1)),
+            (Language::TypeScript, "a.ts", "function f(a: boolean, b: boolean) { return a ? (b ? 2 : 1) : 0; }", (3, 2)),
+            (Language::TypeScript, "a.ts", "function f(a: boolean, b: boolean) { if (a) { return b ? 1 : 0; } return 0; }", (3, 2)),
+            (Language::Tsx, "a.tsx", "function F(s: boolean) { return <div>{s ? <a /> : <b />}</div>; }", (1, 1)),
+            (Language::Tsx, "a.tsx", "function F(s: boolean, t: boolean) { return <div>{s ? (t ? <a /> : <b />) : <i />}</div>; }", (3, 2)),
+            (Language::Tsx, "a.tsx", "function F(s: boolean, t: boolean) { if (s) { return <div>{t ? <a /> : <b />}</div>; } return null; }", (3, 2)),
+            (Language::Jsx, "a.jsx", "function F(s) { return <div>{s ? <a /> : <b />}</div>; }", (1, 1)),
+            (Language::Jsx, "a.jsx", "function F(s, t) { return <div>{s ? (t ? <a /> : <b />) : <i />}</div>; }", (3, 2)),
+            (Language::Jsx, "a.jsx", "function F(s, t) { if (s) { return <div>{t ? <a /> : <b />}</div>; } return null; }", (3, 2)),
+            (Language::Java, "A.java", "class A { int f(boolean a, boolean b) { return a ? 1 : 0; } }", (1, 1)),
+            (Language::Java, "A.java", "class A { int f(boolean a, boolean b) { return a ? (b ? 2 : 1) : 0; } }", (3, 2)),
+            (Language::Java, "A.java", "class A { int f(boolean a, boolean b) { if (a) { return b ? 1 : 0; } return 0; } }", (3, 2)),
+            (Language::CSharp, "A.cs", "class A { int F(bool a, bool b) { return a ? 1 : 0; } }", (1, 1)),
+            (Language::CSharp, "A.cs", "class A { int F(bool a, bool b) { return a ? (b ? 2 : 1) : 0; } }", (3, 2)),
+            (Language::CSharp, "A.cs", "class A { int F(bool a, bool b) { if (a) { return b ? 1 : 0; } return 0; } }", (3, 2)),
+            (Language::C, "a.c", "int f(int a, int b) { return a ? 1 : 0; }", (1, 1)),
+            (Language::C, "a.c", "int f(int a, int b) { return a ? (b ? 2 : 1) : 0; }", (3, 2)),
+            (Language::C, "a.c", "int f(int a, int b) { if (a) { return b ? 1 : 0; } return 0; }", (3, 2)),
+            (Language::Cpp, "a.cpp", "int f(int a, int b) { return a ? 1 : 0; }", (1, 1)),
+            (Language::Cpp, "a.cpp", "int f(int a, int b) { return a ? (b ? 2 : 1) : 0; }", (3, 2)),
+            (Language::Cpp, "a.cpp", "int f(int a, int b) { if (a) { return b ? 1 : 0; } return 0; }", (3, 2)),
+            (Language::Php, "a.php", "<?php\nfunction f($a, $b) { return $a ? 1 : 0; }\n", (1, 1)),
+            (Language::Php, "a.php", "<?php\nfunction f($a, $b) { return $a ? ($b ? 2 : 1) : 0; }\n", (3, 2)),
+            (Language::Php, "a.php", "<?php\nfunction f($a, $b) { if ($a) { return $b ? 1 : 0; } return 0; }\n", (3, 2)),
+            (Language::Ruby, "a.rb", "def f(a, b)\n  a ? 1 : 0\nend\n", (1, 1)),
+            (Language::Ruby, "a.rb", "def f(a, b)\n  a ? (b ? 2 : 1) : 0\nend\n", (3, 2)),
+            (Language::Ruby, "a.rb", "def f(a, b)\n  if a\n    b ? 1 : 0\n  end\nend\n", (3, 2)),
+            (Language::Python, "a.py", "def f(a, b):\n    return 1 if a else 0\n", (1, 1)),
+            (Language::Python, "a.py", "def f(a, b):\n    return (2 if b else 1) if a else 0\n", (3, 2)),
+            (Language::Python, "a.py", "def f(a, b):\n    if a:\n        return 1 if b else 0\n    return 0\n", (3, 2)),
+            (Language::Bash, "a.sh", "f() {\n  echo $(( a ? 1 : 0 ))\n}\n", (1, 1)),
+            (Language::Bash, "a.sh", "f() {\n  echo $(( a ? (b ? 2 : 1) : 0 ))\n}\n", (3, 2)),
+            (Language::Bash, "a.sh", "f() {\n  if [ \"$a\" ]; then\n    echo $(( b ? 1 : 0 ))\n  fi\n}\n", (3, 2)),
+        ];
+        let mut failures = Vec::new();
+        for (lang, filename, code, expected) in cases {
+            let result = parse_and_analyze(code.as_bytes(), *lang, filename);
+            let metrics: Vec<(u32, u32)> = result
+                .functions
+                .iter()
+                .map(|f| (f.metrics.cognitive, f.metrics.max_nesting))
+                .collect();
+            if metrics != [*expected] {
+                failures.push(format!(
+                    "{lang:?} {metrics:?}, expected {expected:?}: {code}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// The short ternary `a ?: b` of C, C++, and PHP has no middle operand.
+    /// The whitepaper does not name it, so it adds nothing and does not nest.
+    #[test]
+    fn test_cognitive_short_ternary_adds_nothing() {
+        let cases: &[(Language, &str, &str)] = &[
+            (Language::C, "a.c", "int f(int a, int b) { return a ?: b; }"),
+            (
+                Language::Cpp,
+                "a.cpp",
+                "int f(int a, int b) { return a ?: b; }",
+            ),
+            (
+                Language::Php,
+                "a.php",
+                "<?php\nfunction f($a, $b) { return $a ?: $b; }\n",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (lang, filename, code) in cases {
+            let result = parse_and_analyze(code.as_bytes(), *lang, filename);
+            let metrics: Vec<(u32, u32)> = result
+                .functions
+                .iter()
+                .map(|f| (f.metrics.cognitive, f.metrics.max_nesting))
+                .collect();
+            if metrics != [(0, 0)] {
+                failures.push(format!("{lang:?} {metrics:?}: {code}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// SonarSource reads the condition of an `if` at the nesting level of
+    /// the `if`. Only the branches are one level deeper. Each language has a
+    /// structure in the condition of an `if`, and in the condition of an
+    /// `else if`. The values are the cognitive complexity and the maximum
+    /// nesting. Go has no structure that can be in a condition.
+    #[test]
+    fn test_cognitive_if_condition_has_the_nesting_of_the_if() {
+        let cases: &[(Language, &str, &str, (u32, u32))] = &[
+            (Language::JavaScript, "a.js", "function f(a, b, c) { if (a ? b : c) { g(); } }", (2, 1)),
+            (Language::JavaScript, "a.js", "function f(a, b, c) { if (a) { g(); } else if (b ? c : a) { g(); } }", (3, 1)),
+            (Language::TypeScript, "a.ts", "function f(a: boolean, b: boolean, c: boolean) { if (a ? b : c) { g(); } }", (2, 1)),
+            (Language::TypeScript, "a.ts", "function f(a: boolean, b: boolean, c: boolean) { if (a) { g(); } else if (b ? c : a) { g(); } }", (3, 1)),
+            (Language::Tsx, "a.tsx", "function f(a: boolean, b: boolean, c: boolean) { if (a ? b : c) { g(); } }", (2, 1)),
+            (Language::Tsx, "a.tsx", "function f(a: boolean, b: boolean, c: boolean) { if (a) { g(); } else if (b ? c : a) { g(); } }", (3, 1)),
+            (Language::Jsx, "a.jsx", "function f(a, b, c) { if (a ? b : c) { g(); } }", (2, 1)),
+            (Language::Jsx, "a.jsx", "function f(a, b, c) { if (a) { g(); } else if (b ? c : a) { g(); } }", (3, 1)),
+            (Language::Java, "A.java", "class A { void f(boolean a, boolean b, boolean c) { if (a ? b : c) { g(); } } }", (2, 1)),
+            (Language::Java, "A.java", "class A { void f(boolean a, boolean b, boolean c) { if (a) { g(); } else if (b ? c : a) { g(); } } }", (3, 1)),
+            (Language::CSharp, "A.cs", "class A { void F(bool a, bool b, bool c) { if (a ? b : c) { G(); } } }", (2, 1)),
+            (Language::CSharp, "A.cs", "class A { void F(bool a, bool b, bool c) { if (a) { G(); } else if (b ? c : a) { G(); } } }", (3, 1)),
+            (Language::CSharp, "A.cs", "class A { void F(int x, bool a, bool b) { if (x switch { 1 => a, _ => b }) { G(); } } }", (2, 1)),
+            (Language::C, "a.c", "void f(int a, int b, int c) { if (a ? b : c) { g(); } }", (2, 1)),
+            (Language::C, "a.c", "void f(int a, int b, int c) { if (a) { g(); } else if (b ? c : a) { g(); } }", (3, 1)),
+            (Language::Cpp, "a.cpp", "void f(int a, int b, int c) { if (a ? b : c) { g(); } }", (2, 1)),
+            (Language::Cpp, "a.cpp", "void f(int a, int b, int c) { if (a) { g(); } else if (b ? c : a) { g(); } }", (3, 1)),
+            (Language::Php, "a.php", "<?php\nfunction f($a, $b, $c) { if ($a ? $b : $c) { g(); } }\n", (2, 1)),
+            (Language::Php, "a.php", "<?php\nfunction f($a, $b, $c) { if ($a) { g(); } elseif ($b ? $c : $a) { g(); } }\n", (3, 1)),
+            (Language::Php, "a.php", "<?php\nfunction f($a, $b, $c) { if ($a) { g(); } else if ($b ? $c : $a) { g(); } }\n", (3, 1)),
+            (Language::Php, "a.php", "<?php\nfunction f($x, $a, $b) { if (match($x) { 1 => $a, default => $b }) { g(); } }\n", (2, 1)),
+            (Language::Ruby, "a.rb", "def f(a, b, c)\n  if (a ? b : c)\n    g\n  end\nend\n", (2, 1)),
+            (Language::Ruby, "a.rb", "def f(a, b, c)\n  unless (a ? b : c)\n    g\n  end\nend\n", (2, 1)),
+            (Language::Ruby, "a.rb", "def f(a, b, c)\n  if a\n    g\n  elsif (b ? c : a)\n    g\n  end\nend\n", (3, 1)),
+            (Language::Python, "a.py", "def f(a, b, c):\n    if (b if a else c):\n        g()\n", (2, 1)),
+            (Language::Python, "a.py", "def f(a, b, c):\n    if a:\n        g()\n    elif (c if b else a):\n        g()\n", (3, 1)),
+            (Language::Bash, "a.sh", "f() {\n  if (( a ? 1 : 0 )); then\n    g\n  fi\n}\n", (2, 1)),
+            // The Bash `elif` clause has its condition before `then`, and its
+            // body after it.
+            (Language::Bash, "a.sh", "f() {\n  if true; then\n    g\n  elif (( a ? 1 : 0 )); then\n    g\n  fi\n}\n", (3, 1)),
+            (Language::Bash, "a.sh", "f() {\n  if true; then\n    g\n  elif true; then\n    echo $(( a ? 1 : 0 ))\n  fi\n}\n", (4, 2)),
+            (Language::Bash, "a.sh", "f() {\n  if true; then\n    g\n  elif true; then\n    g\n  elif (( a ? 1 : 0 )); then\n    g\n  fi\n}\n", (4, 1)),
+            (Language::Rust, "a.rs", "fn f(a: bool, b: bool) { if if a { b } else { !b } { g(); } }", (3, 1)),
+            (Language::Rust, "a.rs", "fn f(a: bool, x: u8) { if match x { 1 => a, _ => !a } { g(); } }", (2, 1)),
+            (Language::Rust, "a.rs", "fn f(a: bool, x: u8) { if a { g(); } else if match x { 1 => a, _ => !a } { g(); } }", (3, 1)),
+            // The condition of a loop, of a `switch`, and of a ternary is one
+            // level deeper, as in the SonarSource Java analyzer.
+            (Language::JavaScript, "a.js", "function f(a, b, c) { while (a ? b : c) { g(); } }", (3, 2)),
+            (Language::JavaScript, "a.js", "function f(a) { switch (a ? 1 : 2) { default: g(); } }", (3, 2)),
+            (Language::JavaScript, "a.js", "function f(a, b, c) { return (a ? b : c) ? 1 : 2; }", (3, 2)),
+        ];
+        let mut failures = Vec::new();
+        for (lang, filename, code, expected) in cases {
+            let result = parse_and_analyze(code.as_bytes(), *lang, filename);
+            let metrics: Vec<(u32, u32)> = result
+                .functions
+                .iter()
+                .map(|f| (f.metrics.cognitive, f.metrics.max_nesting))
+                .collect();
+            if metrics != [*expected] {
+                failures.push(format!(
+                    "{lang:?} {metrics:?}, expected {expected:?}: {code}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]
