@@ -605,6 +605,187 @@ fn join(directory: &str, relative: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
+/// The top-level modules and packages of the Python standard library that
+/// each CPython version from 3.10 to 3.14 installs on each platform, in
+/// sorted order. The source is the intersection of
+/// `Python/stdlib_module_names.h` at the tags v3.10.0, v3.11.0, v3.12.0,
+/// v3.13.0, and v3.14.0, with only the names that are a `.py` file or a
+/// package in `Lib/` at each tag. An extension module can be absent from a
+/// build. Distributions put `tkinter`, `turtle`, `idlelib`, `turtledemo`,
+/// `test`, `ensurepip`, `lib2to3`, and `distutils` in separate packages, thus
+/// the list does not have them.
+const PYTHON_STANDARD_MODULES: &[&str] = &[
+    "__future__",
+    "_aix_support",
+    "_collections_abc",
+    "_compat_pickle",
+    "_markupbase",
+    "_osx_support",
+    "_py_abc",
+    "_pydecimal",
+    "_pyio",
+    "_sitebuiltins",
+    "_strptime",
+    "_threading_local",
+    "_weakrefset",
+    "abc",
+    "antigravity",
+    "argparse",
+    "ast",
+    "asyncio",
+    "base64",
+    "bdb",
+    "bisect",
+    "bz2",
+    "cProfile",
+    "calendar",
+    "cmd",
+    "code",
+    "codecs",
+    "codeop",
+    "collections",
+    "colorsys",
+    "compileall",
+    "concurrent",
+    "configparser",
+    "contextlib",
+    "contextvars",
+    "copy",
+    "copyreg",
+    "csv",
+    "ctypes",
+    "curses",
+    "dataclasses",
+    "datetime",
+    "dbm",
+    "decimal",
+    "difflib",
+    "dis",
+    "doctest",
+    "email",
+    "encodings",
+    "enum",
+    "filecmp",
+    "fileinput",
+    "fnmatch",
+    "fractions",
+    "ftplib",
+    "functools",
+    "genericpath",
+    "getopt",
+    "getpass",
+    "gettext",
+    "glob",
+    "graphlib",
+    "gzip",
+    "hashlib",
+    "heapq",
+    "hmac",
+    "html",
+    "http",
+    "imaplib",
+    "importlib",
+    "inspect",
+    "io",
+    "ipaddress",
+    "json",
+    "keyword",
+    "linecache",
+    "locale",
+    "logging",
+    "lzma",
+    "mailbox",
+    "mimetypes",
+    "modulefinder",
+    "multiprocessing",
+    "netrc",
+    "ntpath",
+    "nturl2path",
+    "numbers",
+    "opcode",
+    "operator",
+    "optparse",
+    "os",
+    "pathlib",
+    "pdb",
+    "pickle",
+    "pickletools",
+    "pkgutil",
+    "platform",
+    "plistlib",
+    "poplib",
+    "posixpath",
+    "pprint",
+    "profile",
+    "pstats",
+    "pty",
+    "py_compile",
+    "pyclbr",
+    "pydoc",
+    "pydoc_data",
+    "queue",
+    "quopri",
+    "random",
+    "re",
+    "reprlib",
+    "rlcompleter",
+    "runpy",
+    "sched",
+    "secrets",
+    "selectors",
+    "shelve",
+    "shlex",
+    "shutil",
+    "signal",
+    "site",
+    "smtplib",
+    "socket",
+    "socketserver",
+    "sqlite3",
+    "sre_compile",
+    "sre_constants",
+    "sre_parse",
+    "ssl",
+    "stat",
+    "statistics",
+    "string",
+    "stringprep",
+    "struct",
+    "subprocess",
+    "symtable",
+    "sysconfig",
+    "tabnanny",
+    "tarfile",
+    "tempfile",
+    "textwrap",
+    "this",
+    "threading",
+    "timeit",
+    "token",
+    "tokenize",
+    "trace",
+    "traceback",
+    "tracemalloc",
+    "tty",
+    "types",
+    "typing",
+    "unittest",
+    "urllib",
+    "uuid",
+    "venv",
+    "warnings",
+    "wave",
+    "weakref",
+    "webbrowser",
+    "wsgiref",
+    "xml",
+    "xmlrpc",
+    "zipapp",
+    "zipfile",
+    "zipimport",
+    "zoneinfo",
+];
+
 fn target_of(candidates: BTreeSet<String>, not_found: ImportTarget) -> ImportTarget {
     let mut candidates: Vec<String> = candidates.into_iter().collect();
     match candidates.len() {
@@ -831,9 +1012,10 @@ impl Repository<'_> {
         }
         // A directory without `__init__.py` is a namespace package. Python
         // uses it only when no regular module or package of the name is on
-        // the search path, and the modules outside the repository are not known.
+        // the search path. The standard library is always on the search path,
+        // and the other modules outside the repository are not known.
         let files: Vec<String> = directories.into_iter().flatten().collect();
-        if files.is_empty() {
+        if files.is_empty() || PYTHON_STANDARD_MODULES.binary_search(&segments[0]).is_ok() {
             not_found
         } else {
             ImportTarget::Ambiguous(files)
@@ -1763,6 +1945,13 @@ mod thread_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_python_standard_modules_are_sorted_and_unique() {
+        assert!(PYTHON_STANDARD_MODULES
+            .windows(2)
+            .all(|pair| pair[0] < pair[1]));
+    }
 
     #[test]
     fn test_go_module_path() {

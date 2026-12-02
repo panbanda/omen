@@ -1195,7 +1195,12 @@ impl<'a> Resolver<'a> {
     /// A file of the repository binds the name again with a macro, an alias,
     /// an assignment to the global object, or a singleton class.
     pub(super) fn is_rebound(&self, file: usize, name: &str) -> bool {
-        self.rebound.contains(&(self.family(file), name))
+        let family = self.family(file);
+        self.rebound.contains(&(family, name))
+            || (family == super::Family::Python
+                && self
+                    .rebound
+                    .contains(&(family, crate::index::extract::PYTHON_ANY_BUILTIN)))
     }
 
     /// A function or a method of the repository, in the language family of
@@ -1287,11 +1292,27 @@ impl<'a> Resolver<'a> {
         if self.is_ecma_global_in(file, name) || self.is_test_global(file, name) {
             self.named_in(name, file).next().is_some()
         } else if self.family(file) == super::Family::Python {
-            // Only a top-level definition of a module can hide a builtin. A
-            // member is in the scope of its class, and a nested function is
-            // in the scope of its function, where the lexical rules find it.
-            self.named(name, file)
-                .any(|id| self.symbol(id).container.is_none())
+            // By the LEGB rule, only a top-level definition of the same
+            // module hides a builtin. A definition of another module hides
+            // it only through an import, which `binding_of` finds. A member
+            // is in the scope of its class, and a nested function is in the
+            // scope of its function, where the lexical rules find it.
+            self.python_top_level
+                .get_or_init(|| {
+                    self.files
+                        .iter()
+                        .enumerate()
+                        .filter(|(file, _)| self.family(*file) == super::Family::Python)
+                        .flat_map(|(file, facts)| {
+                            facts
+                                .symbols
+                                .iter()
+                                .filter(|symbol| symbol.container.is_none())
+                                .map(move |symbol| (file, symbol.name.as_str()))
+                        })
+                        .collect()
+                })
+                .contains(&(file, name))
         } else {
             self.by_name.contains_key(name)
         }
@@ -1726,7 +1747,7 @@ mod tests {
 
     #[test]
     fn test_python_builtin_and_shadowing() {
-        let app = "def run(items, len):\n    print(1)\n    max(1)\n    len(2)\n";
+        let app = "from util import max\n\n\ndef run(items, len):\n    print(1)\n    max(1)\n    len(2)\n";
         let files = [("app.py", app), ("util.py", "def max(a):\n    return a\n")];
         assert!(external(&files, "app.py", "print"));
         assert!(!external(&files, "app.py", "max"));
@@ -1734,12 +1755,42 @@ mod tests {
     }
 
     #[test]
-    fn test_python_builtin_hidden_by_a_definition_in_the_repository() {
+    fn test_python_builtin_is_hidden_only_in_the_module_that_defines_it() {
         let files = [
             ("app.py", "def run():\n    print(1)\n"),
-            ("util.py", "def print(a):\n    return a\n"),
+            (
+                "util.py",
+                "def print(a):\n    return a\n\n\ndef show():\n    print(2)\n",
+            ),
         ];
+        assert!(external(&files, "app.py", "print"));
+        assert!(!external(&files, "util.py", "print"));
+        let wildcard = (
+            "app.py",
+            "from util import *\n\n\ndef run():\n    print(1)\n",
+        );
+        assert!(!external(&[wildcard, files[1]], "app.py", "print"));
+    }
+
+    #[test]
+    fn test_python_builtin_patched_by_the_repository_is_not_external() {
+        let app = ("app.py", "def run():\n    print(1)\n    len([])\n");
+        for patch in [
+            "import builtins\n\nbuiltins.print = lambda *a: None\n",
+            "import builtins as b\n\nb.print = lambda *a: None\n",
+            "__builtins__.print = lambda *a: None\n",
+            "__builtins__['print'] = lambda *a: None\n",
+            "import builtins\n\nsetattr(builtins, 'print', lambda *a: None)\n",
+        ] {
+            let files = [app, ("patch.py", patch)];
+            assert!(!external(&files, "app.py", "print"), "{patch}");
+            assert!(external(&files, "app.py", "len"), "{patch}");
+        }
+        let dynamic =
+            "import builtins\n\n\ndef install(name, value):\n    setattr(builtins, name, value)\n";
+        let files = [app, ("patch.py", dynamic)];
         assert!(!external(&files, "app.py", "print"));
+        assert!(!external(&files, "app.py", "len"));
     }
 
     #[test]
@@ -2441,5 +2492,50 @@ mod test_runner_timing_tests {
     #[ignore = "timing: run in release"]
     fn timing_matcher_chains_are_classified_in_linear_time() {
         assert_scales_linearly("matcher chains", 2_000, matcher_chains_at);
+    }
+}
+
+#[cfg(test)]
+mod python_builtin_timing_tests {
+    use crate::index::resolve::testing::rows;
+    use crate::index::timing::{assert_scales_linearly, Stopwatch};
+
+    /// One module with `size` classes that each have a method `next`, and a
+    /// different module with `size` calls of the builtin `next`.
+    fn builtin_calls_at(size: usize) -> std::time::Duration {
+        let mut models = String::new();
+        for position in 0..size {
+            models.push_str(&format!(
+                "class Items{position}:\n    def next(self):\n        return {position}\n\n\n"
+            ));
+        }
+        let mut app = String::new();
+        for position in 0..size {
+            app.push_str(&format!(
+                "def run{position}(items):\n    return next(items)\n\n\n"
+            ));
+        }
+        let files = [("models.py", models.as_str()), ("app.py", app.as_str())];
+        let started = Stopwatch::start();
+        let found = rows(&files, "app.py");
+        let elapsed = started.elapsed();
+        let external = found
+            .iter()
+            .filter(|row| row.contains(">next External"))
+            .count();
+        assert_eq!(external, size, "{:?}", found.last());
+        elapsed
+    }
+
+    #[test]
+    fn test_builtin_calls_beside_methods_of_the_name_are_external() {
+        builtin_calls_at(20);
+    }
+
+    /// A call of a builtin must not examine each symbol with its name.
+    #[test]
+    #[ignore = "timing: run in release"]
+    fn timing_builtin_calls_beside_methods_of_the_name_resolve_in_linear_time() {
+        assert_scales_linearly("builtins", 4_000, builtin_calls_at);
     }
 }

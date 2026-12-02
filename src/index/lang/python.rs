@@ -693,6 +693,29 @@ mod tests {
     }
 
     #[test]
+    fn test_a_namespace_package_does_not_hide_a_standard_library_module() {
+        use crate::index::imports::testing::rows;
+        let files = [
+            (".semgrep/rules/logging/rule.py", ""),
+            (".semgrep/rules/requests/rule.py", ""),
+            ("tools/tkinter/rule.py", ""),
+            (
+                "main.py",
+                "import logging\nimport logging.handlers\nimport requests\nimport tkinter\n",
+            ),
+        ];
+        assert_eq!(
+            rows(&files, "main.py"),
+            [
+                "1 Module logging logging->logging external",
+                "2 Module logging.handlers logging->logging external",
+                "3 Module requests requests->requests ambiguous(.semgrep/rules/requests/rule.py)",
+                "4 Module tkinter tkinter->tkinter ambiguous(tools/tkinter/rule.py)",
+            ]
+        );
+    }
+
+    #[test]
     fn test_a_module_in_a_package_is_not_a_top_level_module() {
         use crate::index::imports::testing::rows;
         let files = [
@@ -732,7 +755,7 @@ mod tests {
         assert_eq!(
             rows(&files, "main.py"),
             [
-                "1 Module logging logging->logging ambiguous(.semgrep/rules/logging/rule.py)",
+                "1 Module logging logging->logging external",
                 "2 Named requests get->get ambiguous(.semgrep/rules/requests/rule.py)",
             ]
         );
