@@ -242,14 +242,60 @@ fn search_results_have_one_order() {
 fn ledger_comparison_fails_without_base_cases() {
     let fixtures = retrieval_root().parent().unwrap().to_path_buf();
     for base in [fixtures.clone(), fixtures.join("missing")] {
-        let failure = std::panic::catch_unwind(|| ledger_never_grows_from(&base))
-            .expect_err(&format!("{} passed", base.display()));
-        let message = failure
-            .downcast_ref::<String>()
-            .cloned()
-            .unwrap_or_default();
+        let message = ledger_comparison_failure(&base);
         assert!(message.contains("OMEN_RETRIEVAL_BASE_DIR"), "{message}");
     }
+}
+
+/// The message of the failure of the comparison with `base`. A pass fails the test.
+fn ledger_comparison_failure(base: &Path) -> String {
+    let failure = std::panic::catch_unwind(|| ledger_never_grows_from(base))
+        .expect_err(&format!("{} passed", base.display()));
+    failure
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The comparison requires the ledger of the base branch, thus each fixture
+/// directory keeps its ledger file, also when the ledger is empty.
+#[test]
+fn fixture_directory_keeps_its_ledger_file() {
+    let ledger = retrieval_root().join(LEDGER_FILE);
+    assert!(
+        ledger.is_file(),
+        "{} is missing: keep it, with [] for an empty ledger",
+        ledger.display()
+    );
+}
+
+/// The failure of the comparison with a base directory that has only `present`.
+fn failure_with_only(present: &str) -> String {
+    let base = tempfile::tempdir().unwrap();
+    std::fs::write(base.path().join(present), "[]").unwrap();
+    ledger_comparison_failure(base.path())
+}
+
+/// A base directory needs both the corpus and the ledger. The ledger alone
+/// fails the comparison.
+#[test]
+fn ledger_comparison_fails_with_a_ledger_and_no_corpus() {
+    let message = failure_with_only(LEDGER_FILE);
+    assert!(
+        message.contains(&format!("has no {CORPUS_FILE}")),
+        "{message}"
+    );
+}
+
+/// A base directory needs both the corpus and the ledger. The corpus alone
+/// fails the comparison.
+#[test]
+fn ledger_comparison_fails_with_a_corpus_and_no_ledger() {
+    let message = failure_with_only(CORPUS_FILE);
+    assert!(
+        message.contains(&format!("or no {LEDGER_FILE}")),
+        "{message}"
+    );
 }
 
 /// The ledger must not get an entry for a query of the base branch, a query

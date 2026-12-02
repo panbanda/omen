@@ -327,14 +327,41 @@ fn check_corpora(source: &str, observe: fn(&Path, &str) -> Option<Observation>, 
 fn ledger_comparison_fails_without_base_cases() {
     let fixtures = quality_root().parent().unwrap().to_path_buf();
     for base in [fixtures.clone(), fixtures.join("missing")] {
-        let failure = std::panic::catch_unwind(|| ledger_never_grows_from(&base))
-            .expect_err(&format!("{} passed", base.display()));
-        let message = failure
-            .downcast_ref::<String>()
-            .cloned()
-            .unwrap_or_default();
+        let message = ledger_comparison_failure(&base);
         assert!(message.contains("OMEN_QUALITY_BASE_DIR"), "{message}");
     }
+}
+
+/// The message of the failure of the comparison with `base`. A pass fails the test.
+fn ledger_comparison_failure(base: &Path) -> String {
+    let failure = std::panic::catch_unwind(|| ledger_never_grows_from(base))
+        .expect_err(&format!("{} passed", base.display()));
+    failure
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The comparison requires the ledger of the base branch, thus each fixture
+/// directory keeps its ledger file, also when the ledger is empty.
+#[test]
+fn fixture_directory_keeps_its_ledger_file() {
+    let ledger = quality_root().join(LEDGER_FILE);
+    assert!(
+        ledger.is_file(),
+        "{} is missing: keep it, with [] for an empty ledger",
+        ledger.display()
+    );
+}
+
+/// A base directory with an empty ledger and without a corpus fails the
+/// comparison: the ledger alone does not prove that it is the base branch.
+#[test]
+fn ledger_comparison_fails_with_a_ledger_and_no_corpus() {
+    let base = tempfile::tempdir().unwrap();
+    std::fs::write(base.path().join(LEDGER_FILE), "[]").unwrap();
+    let message = ledger_comparison_failure(base.path());
+    assert!(message.contains("has no corpus"), "{message}");
 }
 
 /// CI runs this test with `OMEN_QUALITY_BASE_DIR` set to the fixture directory
