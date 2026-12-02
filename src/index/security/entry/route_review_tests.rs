@@ -2775,3 +2775,29 @@ fn a_method_call_on_a_name_that_hides_the_receiver_reaches_the_file() {
     );
     assert_all_conditional(SORT_SYNC, &source);
 }
+
+#[test]
+fn a_method_call_on_a_name_that_a_select_receive_declares_reaches_the_file() {
+    let source = format!(
+        "var pattern = \"(\"\n\nfunc rec() {{ recover() }}\n\nvar e = echo.New()\n\nfunc main() {{\n\tT{{}}.routes(make(chan *sync.Once, 1))\n}}\n\ntype T struct{{}}\n\nfunc (T) Do(f func()) {{}}\n\nfunc (t T) routes(ch chan *sync.Once) {{\n\tf := inner\n\tdefer rec()\n\tselect {{\n\tcase t := <-ch:\n\t\tt.Do(f)\n\t}}\n}}\n\n{INNER}"
+    );
+    assert_all_conditional(SORT_SYNC, &source);
+}
+
+#[test]
+fn a_method_call_on_a_name_that_a_select_receive_with_ok_declares_reaches_the_file() {
+    let source = format!(
+        "var pattern = \"(\"\n\nfunc rec() {{ recover() }}\n\nvar e = echo.New()\n\nfunc main() {{\n\tT{{}}.routes(make(chan *sync.Once, 1))\n}}\n\ntype T struct{{}}\n\nfunc (T) Do(f func()) {{}}\n\nfunc (t T) routes(ch chan *sync.Once) {{\n\tf := inner\n\tdefer rec()\n\tselect {{\n\tcase t, ok := <-ch:\n\t\t_ = ok\n\t\tt.Do(f)\n\t}}\n}}\n\n{INNER}"
+    );
+    assert_all_conditional(SORT_SYNC, &source);
+}
+
+#[test]
+fn a_select_receive_that_assigns_the_receiver_keeps_its_method_calls_known() {
+    // `case t = <-ch` assigns a value of the type of `t` and declares no name, so `t.run()`
+    // is a call on the receiver, and `other` is not reached.
+    let source = "var pattern = \"(\"\n\nfunc rec() { recover() }\n\nvar e = echo.New()\n\ntype T struct{}\n\nfunc (T) run() {}\n\nfunc main() {\n\tT{}.routes(make(chan T, 1))\n\tother()\n}\n\nfunc (t T) routes(ch chan T) {\n\tdefer rec()\n\tselect {\n\tcase t = <-ch:\n\t\tt.run()\n\t}\n}\n\nfunc other() {\n\te.Use(auth)\n\te.GET(\"/x\", first)\n}";
+    let found = go_guards(&with_regexp(ECHO), source);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].2, "{found:?}");
+}
