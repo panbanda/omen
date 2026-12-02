@@ -1924,7 +1924,7 @@ fn a_java_type_declaration_hides_a_spring_annotation() {
         "enum GetMapping { A }\n",
         "record GetMapping(int a) {}\n",
     ] {
-        let source = format!("{IMPORT}{declaration}{ROUTE}");
+        let source = format!("{IMPORT}type t = *sync.Once{ROUTE}");
         let found = http_rows(Language::Java, &[("C.java", &source)]);
         assert!(found.is_empty(), "{declaration}: {found:?}");
     }
@@ -2800,4 +2800,12 @@ fn a_select_receive_that_assigns_the_receiver_keeps_its_method_calls_known() {
     let found = go_guards(&with_regexp(ECHO), source);
     assert_eq!(found.len(), 1);
     assert!(found[0].2, "{found:?}");
+}
+
+#[test]
+fn a_method_call_on_a_local_type_that_hides_the_receiver_reaches_the_file() {
+    let source = format!(
+        "var pattern = \"(\"\n\nfunc rec() {{ recover() }}\n\nvar e = echo.New()\n\nfunc main() {{\n\tT{{}}.routes()\n}}\n\ntype T struct{{}}\n\nfunc (T) Do(f func()) {{}}\n\nfunc (t T) routes() {{\n\tf := inner\n\tdefer rec()\n\tif true {{\n\t\ttype t = *sync.Once\n\t\tt.Do(new(sync.Once), f)\n\t}}\n}}\n\n{INNER}"
+    );
+    assert_all_conditional(SORT_SYNC, &source);
 }
