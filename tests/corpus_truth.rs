@@ -364,6 +364,18 @@ fn ledger_comparison_fails_with_a_ledger_and_no_corpus() {
     assert!(message.contains("has no corpus"), "{message}");
 }
 
+/// A base directory with a corpus and without the ledger fails the comparison.
+#[test]
+fn ledger_comparison_fails_with_a_corpus_and_no_ledger() {
+    let base = tempfile::tempdir().unwrap();
+    std::fs::write(base.path().join(format!("{}.json", CORPORA[0])), "[]").unwrap();
+    let message = ledger_comparison_failure(base.path());
+    assert!(
+        message.contains(&format!("has no {LEDGER_FILE}")),
+        "{message}"
+    );
+}
+
 /// CI runs this test with `OMEN_QUALITY_BASE_DIR` set to the fixture directory
 /// of the base branch.
 #[test]
