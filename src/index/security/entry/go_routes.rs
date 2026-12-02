@@ -1239,8 +1239,15 @@ impl<'a> Context<'a> {
                     .child_by_field_name("left")
                     .map(named_nodes)
                     .unwrap_or_default(),
+                // `case x = <-ch:` assigns a value of the type of `x` and declares no name.
+                "receive_statement" if go_declares(node) => node
+                    .child_by_field_name("left")
+                    .map(named_nodes)
+                    .unwrap_or_default(),
                 "var_spec"
                 | "const_spec"
+                | "type_spec"
+                | "type_alias"
                 | "parameter_declaration"
                 | "variadic_parameter_declaration" => {
                     node.children_by_field_name("name", &mut cursor).collect()
@@ -7351,6 +7358,15 @@ fn go_var_specs(declaration: Node<'_>) -> Vec<Node<'_>> {
         })
         .filter(|spec| spec.kind() == "var_spec")
         .collect()
+}
+
+/// Whether a `receive_statement` declares its left side with `:=`.
+fn go_declares(receive: Node<'_>) -> bool {
+    let mut cursor = receive.walk();
+    let declares = receive
+        .children(&mut cursor)
+        .any(|child| child.kind() == ":=");
+    declares
 }
 
 /// A function, a method, or a package variable of a Go file, by kind and name.

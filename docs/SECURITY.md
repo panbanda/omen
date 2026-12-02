@@ -428,8 +428,10 @@ function is one of these:
 - a function of the file, by name;
 - a method `m` in a call `x.m()` in the body of a method whose receiver is `x`, when the type of
   the receiver is a type of the file, that type declares `m`, `m` is not the name of a field or
-  of an embedded field of a struct type of the file, and the body does not bind the name `x`
-  again;
+  of an embedded field of a struct type of the file, and the body does not declare the name `x`
+  again. A variable, a constant, a type, a parameter of a function literal, a range variable, a
+  type switch variable, and a `:=` receive in a `select` case each declare a name. A `=` receive
+  in a `select` case does not declare a name;
 - a Go builtin;
 - a type (a conversion);
 - a function literal.
