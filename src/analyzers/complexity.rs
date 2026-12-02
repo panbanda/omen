@@ -676,6 +676,64 @@ fn count_decision_points(node: &tree_sitter::Node<'_>, source: &[u8], lang: Lang
 
 const IF_KINDS: &[&str] = &["if_statement", "if_expression"];
 
+/// The kinds that have the condition of an `if` or of an `else if` in their
+/// `condition` field. The Bash `elif_clause` has no such field, see
+/// `ConditionDepths`.
+const IF_CONDITION_OWNERS: &[&str] = &[
+    "if_statement",
+    "if_expression",
+    "if",
+    "unless",
+    "elif_clause",
+    "else_if_clause",
+    "elsif",
+];
+
+/// The nesting depth of each node of a walk. SonarSource reads the condition
+/// of an `if` at the depth of the `if`, and only the branches are one level
+/// deeper.
+#[derive(Default)]
+struct ConditionDepths {
+    /// Whether the walk is after the `then` of the Bash `elif` clause at each
+    /// cursor level.
+    after_then_at_level: Vec<bool>,
+}
+
+impl ConditionDepths {
+    /// The nesting depth of the node at the cursor level. `depth` is the depth
+    /// that the parent gives to its children, and `field` is the field name of
+    /// the node in its parent.
+    fn depth(
+        &mut self,
+        depth: u32,
+        kind: &str,
+        parent_kind: &str,
+        field: Option<&str>,
+        level: usize,
+        lang: Language,
+    ) -> u32 {
+        if level >= self.after_then_at_level.len() {
+            self.after_then_at_level.resize(level + 16, false);
+        }
+        self.after_then_at_level[level] = false;
+        let in_condition = if lang == Language::Bash && parent_kind == "elif_clause" && level != 0 {
+            // The Bash clause has no `condition` field. Its condition is
+            // before `then`.
+            if kind == "then" {
+                self.after_then_at_level[level - 1] = true;
+            }
+            !self.after_then_at_level[level - 1]
+        } else {
+            field == Some("condition") && IF_CONDITION_OWNERS.contains(&parent_kind)
+        };
+        if in_condition {
+            depth.saturating_sub(1)
+        } else {
+            depth
+        }
+    }
+}
+
 /// The part that a node has in an `if` chain. `field` is the field name of
 /// the node in its parent.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -893,6 +951,7 @@ fn calculate_cognitive_complexity(
     // the root, so a call for each node is quadratic in a deep tree.
     let mut kind_at_level: Vec<&str> = vec![""; 64];
     let mut runs = LogicalRuns::default();
+    let mut conditions = ConditionDepths::default();
 
     loop {
         let current = cursor.node();
@@ -913,7 +972,14 @@ fn calculate_cognitive_complexity(
 
         complexity += runs.visit(&current, source, level);
 
-        let current_depth = depth_at_level[level];
+        let current_depth = conditions.depth(
+            depth_at_level[level],
+            kind,
+            parent_kind,
+            cursor.field_name(),
+            level,
+            lang,
+        );
         let branch = if current.is_named() && level != 0 {
             chain_branch(kind, parent_kind, cursor.field_name(), lang)
         } else {
@@ -996,6 +1062,7 @@ fn calculate_max_nesting(node: &tree_sitter::Node<'_>, lang: Language, initial_d
     // Track nesting depth at each cursor level
     let mut depth_at_level: Vec<u32> = vec![initial_depth; 64];
     let mut kind_at_level: Vec<&str> = vec![""; 64];
+    let mut conditions = ConditionDepths::default();
 
     loop {
         let current = cursor.node();
@@ -1013,7 +1080,14 @@ fn calculate_max_nesting(node: &tree_sitter::Node<'_>, lang: Language, initial_d
             kind_at_level[level - 1]
         };
 
-        let current_depth = depth_at_level[level];
+        let current_depth = conditions.depth(
+            depth_at_level[level],
+            kind,
+            parent_kind,
+            cursor.field_name(),
+            level,
+            lang,
+        );
 
         // Track max depth seen
         if current_depth > max_depth {
@@ -2639,6 +2713,72 @@ fn complex(a: bool, b: bool, c: bool) {
                 .collect();
             if metrics != [(0, 0)] {
                 failures.push(format!("{lang:?} {metrics:?}: {code}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// SonarSource reads the condition of an `if` at the nesting level of
+    /// the `if`. Only the branches are one level deeper. Each language has a
+    /// structure in the condition of an `if`, and in the condition of an
+    /// `else if`. The values are the cognitive complexity and the maximum
+    /// nesting. Go has no structure that can be in a condition.
+    #[test]
+    fn test_cognitive_if_condition_has_the_nesting_of_the_if() {
+        let cases: &[(Language, &str, &str, (u32, u32))] = &[
+            (Language::JavaScript, "a.js", "function f(a, b, c) { if (a ? b : c) { g(); } }", (2, 1)),
+            (Language::JavaScript, "a.js", "function f(a, b, c) { if (a) { g(); } else if (b ? c : a) { g(); } }", (3, 1)),
+            (Language::TypeScript, "a.ts", "function f(a: boolean, b: boolean, c: boolean) { if (a ? b : c) { g(); } }", (2, 1)),
+            (Language::TypeScript, "a.ts", "function f(a: boolean, b: boolean, c: boolean) { if (a) { g(); } else if (b ? c : a) { g(); } }", (3, 1)),
+            (Language::Tsx, "a.tsx", "function f(a: boolean, b: boolean, c: boolean) { if (a ? b : c) { g(); } }", (2, 1)),
+            (Language::Tsx, "a.tsx", "function f(a: boolean, b: boolean, c: boolean) { if (a) { g(); } else if (b ? c : a) { g(); } }", (3, 1)),
+            (Language::Jsx, "a.jsx", "function f(a, b, c) { if (a ? b : c) { g(); } }", (2, 1)),
+            (Language::Jsx, "a.jsx", "function f(a, b, c) { if (a) { g(); } else if (b ? c : a) { g(); } }", (3, 1)),
+            (Language::Java, "A.java", "class A { void f(boolean a, boolean b, boolean c) { if (a ? b : c) { g(); } } }", (2, 1)),
+            (Language::Java, "A.java", "class A { void f(boolean a, boolean b, boolean c) { if (a) { g(); } else if (b ? c : a) { g(); } } }", (3, 1)),
+            (Language::CSharp, "A.cs", "class A { void F(bool a, bool b, bool c) { if (a ? b : c) { G(); } } }", (2, 1)),
+            (Language::CSharp, "A.cs", "class A { void F(bool a, bool b, bool c) { if (a) { G(); } else if (b ? c : a) { G(); } } }", (3, 1)),
+            (Language::CSharp, "A.cs", "class A { void F(int x, bool a, bool b) { if (x switch { 1 => a, _ => b }) { G(); } } }", (2, 1)),
+            (Language::C, "a.c", "void f(int a, int b, int c) { if (a ? b : c) { g(); } }", (2, 1)),
+            (Language::C, "a.c", "void f(int a, int b, int c) { if (a) { g(); } else if (b ? c : a) { g(); } }", (3, 1)),
+            (Language::Cpp, "a.cpp", "void f(int a, int b, int c) { if (a ? b : c) { g(); } }", (2, 1)),
+            (Language::Cpp, "a.cpp", "void f(int a, int b, int c) { if (a) { g(); } else if (b ? c : a) { g(); } }", (3, 1)),
+            (Language::Php, "a.php", "<?php\nfunction f($a, $b, $c) { if ($a ? $b : $c) { g(); } }\n", (2, 1)),
+            (Language::Php, "a.php", "<?php\nfunction f($a, $b, $c) { if ($a) { g(); } elseif ($b ? $c : $a) { g(); } }\n", (3, 1)),
+            (Language::Php, "a.php", "<?php\nfunction f($a, $b, $c) { if ($a) { g(); } else if ($b ? $c : $a) { g(); } }\n", (3, 1)),
+            (Language::Php, "a.php", "<?php\nfunction f($x, $a, $b) { if (match($x) { 1 => $a, default => $b }) { g(); } }\n", (2, 1)),
+            (Language::Ruby, "a.rb", "def f(a, b, c)\n  if (a ? b : c)\n    g\n  end\nend\n", (2, 1)),
+            (Language::Ruby, "a.rb", "def f(a, b, c)\n  unless (a ? b : c)\n    g\n  end\nend\n", (2, 1)),
+            (Language::Ruby, "a.rb", "def f(a, b, c)\n  if a\n    g\n  elsif (b ? c : a)\n    g\n  end\nend\n", (3, 1)),
+            (Language::Python, "a.py", "def f(a, b, c):\n    if (b if a else c):\n        g()\n", (2, 1)),
+            (Language::Python, "a.py", "def f(a, b, c):\n    if a:\n        g()\n    elif (c if b else a):\n        g()\n", (3, 1)),
+            (Language::Bash, "a.sh", "f() {\n  if (( a ? 1 : 0 )); then\n    g\n  fi\n}\n", (2, 1)),
+            // The Bash `elif` clause has its condition before `then`, and its
+            // body after it.
+            (Language::Bash, "a.sh", "f() {\n  if true; then\n    g\n  elif (( a ? 1 : 0 )); then\n    g\n  fi\n}\n", (3, 1)),
+            (Language::Bash, "a.sh", "f() {\n  if true; then\n    g\n  elif true; then\n    echo $(( a ? 1 : 0 ))\n  fi\n}\n", (4, 2)),
+            (Language::Bash, "a.sh", "f() {\n  if true; then\n    g\n  elif true; then\n    g\n  elif (( a ? 1 : 0 )); then\n    g\n  fi\n}\n", (4, 1)),
+            (Language::Rust, "a.rs", "fn f(a: bool, b: bool) { if if a { b } else { !b } { g(); } }", (3, 1)),
+            (Language::Rust, "a.rs", "fn f(a: bool, x: u8) { if match x { 1 => a, _ => !a } { g(); } }", (2, 1)),
+            (Language::Rust, "a.rs", "fn f(a: bool, x: u8) { if a { g(); } else if match x { 1 => a, _ => !a } { g(); } }", (3, 1)),
+            // The condition of a loop, of a `switch`, and of a ternary is one
+            // level deeper, as in the SonarSource Java analyzer.
+            (Language::JavaScript, "a.js", "function f(a, b, c) { while (a ? b : c) { g(); } }", (3, 2)),
+            (Language::JavaScript, "a.js", "function f(a) { switch (a ? 1 : 2) { default: g(); } }", (3, 2)),
+            (Language::JavaScript, "a.js", "function f(a, b, c) { return (a ? b : c) ? 1 : 2; }", (3, 2)),
+        ];
+        let mut failures = Vec::new();
+        for (lang, filename, code, expected) in cases {
+            let result = parse_and_analyze(code.as_bytes(), *lang, filename);
+            let metrics: Vec<(u32, u32)> = result
+                .functions
+                .iter()
+                .map(|f| (f.metrics.cognitive, f.metrics.max_nesting))
+                .collect();
+            if metrics != [*expected] {
+                failures.push(format!(
+                    "{lang:?} {metrics:?}, expected {expected:?}: {code}"
+                ));
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
