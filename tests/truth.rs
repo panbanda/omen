@@ -760,6 +760,49 @@ fn each_supported_language_has_a_case() {
     assert!(missing.is_empty(), "no fixture case for: {missing:?}");
 }
 
+/// A base directory without the truth cases of the base branch fails the
+/// comparison. A pass would hide that no comparison was made.
+#[test]
+fn ledger_comparison_fails_without_base_cases() {
+    let fixtures = truth_root().parent().unwrap().to_path_buf();
+    for base in [fixtures.clone(), fixtures.join("missing")] {
+        let message = ledger_comparison_failure(&base);
+        assert!(message.contains("OMEN_TRUTH_BASE_DIR"), "{message}");
+    }
+}
+
+/// The message of the failure of the comparison with `base`. A pass fails the test.
+fn ledger_comparison_failure(base: &Path) -> String {
+    let failure = std::panic::catch_unwind(|| ledger_never_grows_from(base))
+        .expect_err(&format!("{} passed", base.display()));
+    failure
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The comparison requires the ledger of the base branch, thus each fixture
+/// directory keeps its ledger file, also when the ledger is empty.
+#[test]
+fn fixture_directory_keeps_its_ledger_file() {
+    let ledger = truth_root().join(LEDGER_FILE);
+    assert!(
+        ledger.is_file(),
+        "{} is missing: keep it, with [] for an empty ledger",
+        ledger.display()
+    );
+}
+
+/// A base directory with an empty ledger and without truth cases fails the
+/// comparison: the ledger alone does not prove that it is the base branch.
+#[test]
+fn ledger_comparison_fails_with_a_ledger_and_no_cases() {
+    let base = tempfile::tempdir().unwrap();
+    std::fs::write(base.path().join(LEDGER_FILE), "[]").unwrap();
+    let message = ledger_comparison_failure(base.path());
+    assert!(message.contains("has no truth cases"), "{message}");
+}
+
 /// CI runs this test with `OMEN_TRUTH_BASE_DIR` set to the fixture directory of
 /// the base branch.
 #[test]
@@ -767,11 +810,21 @@ fn each_supported_language_has_a_case() {
 fn ledger_never_grows() {
     let base =
         PathBuf::from(std::env::var_os("OMEN_TRUTH_BASE_DIR").expect("set OMEN_TRUTH_BASE_DIR"));
-    if !base.is_dir() {
-        // The base branch does not have fixtures. Thus each entry is new.
-        return;
-    }
-    let base_cases = load_cases(&base);
+    ledger_never_grows_from(&base);
+}
+
+fn ledger_never_grows_from(base: &Path) {
+    assert!(
+        base.join(LEDGER_FILE).is_file(),
+        "{} has no {LEDGER_FILE}: set OMEN_TRUTH_BASE_DIR to tests/fixtures/truth of the base branch",
+        base.display()
+    );
+    let base_cases = load_cases(base);
+    assert!(
+        !base_cases.is_empty(),
+        "{} has no truth cases: set OMEN_TRUTH_BASE_DIR to tests/fixtures/truth of the base branch",
+        base.display()
+    );
     let mut base_ids = BTreeSet::new();
     for case in &base_cases {
         base_ids.extend(label_assertion_ids(&case.id, &case.labels).unwrap());
@@ -780,11 +833,11 @@ fn ledger_never_grows() {
     let grown = ledger_growth(
         &base_ids,
         &base_case_ids,
-        &load_ledger(&base),
+        &load_ledger(base),
         &load_ledger(&truth_root()),
     );
     let accepted: Vec<AcceptedFact> = load_accepted(&truth_root()).unwrap();
-    let base_accepted: Vec<AcceptedFact> = load_accepted(&base).unwrap();
+    let base_accepted: Vec<AcceptedFact> = load_accepted(base).unwrap();
     let report = check_accepted_facts(&grown, &accepted, &base_accepted);
     for note in &report.notes {
         println!("note: {note}");

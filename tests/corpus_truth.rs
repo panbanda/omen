@@ -321,6 +321,61 @@ fn check_corpora(source: &str, observe: fn(&Path, &str) -> Option<Observation>, 
     );
 }
 
+/// A base directory without the corpus ledger of the base branch fails the
+/// comparison. A pass would hide that no comparison was made.
+#[test]
+fn ledger_comparison_fails_without_base_cases() {
+    let fixtures = quality_root().parent().unwrap().to_path_buf();
+    for base in [fixtures.clone(), fixtures.join("missing")] {
+        let message = ledger_comparison_failure(&base);
+        assert!(message.contains("OMEN_QUALITY_BASE_DIR"), "{message}");
+    }
+}
+
+/// The message of the failure of the comparison with `base`. A pass fails the test.
+fn ledger_comparison_failure(base: &Path) -> String {
+    let failure = std::panic::catch_unwind(|| ledger_never_grows_from(base))
+        .expect_err(&format!("{} passed", base.display()));
+    failure
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The comparison requires the ledger of the base branch, thus each fixture
+/// directory keeps its ledger file, also when the ledger is empty.
+#[test]
+fn fixture_directory_keeps_its_ledger_file() {
+    let ledger = quality_root().join(LEDGER_FILE);
+    assert!(
+        ledger.is_file(),
+        "{} is missing: keep it, with [] for an empty ledger",
+        ledger.display()
+    );
+}
+
+/// A base directory with an empty ledger and without a corpus fails the
+/// comparison: the ledger alone does not prove that it is the base branch.
+#[test]
+fn ledger_comparison_fails_with_a_ledger_and_no_corpus() {
+    let base = tempfile::tempdir().unwrap();
+    std::fs::write(base.path().join(LEDGER_FILE), "[]").unwrap();
+    let message = ledger_comparison_failure(base.path());
+    assert!(message.contains("has no corpus"), "{message}");
+}
+
+/// A base directory with a corpus and without the ledger fails the comparison.
+#[test]
+fn ledger_comparison_fails_with_a_corpus_and_no_ledger() {
+    let base = tempfile::tempdir().unwrap();
+    std::fs::write(base.path().join(format!("{}.json", CORPORA[0])), "[]").unwrap();
+    let message = ledger_comparison_failure(base.path());
+    assert!(
+        message.contains(&format!("has no {LEDGER_FILE}")),
+        "{message}"
+    );
+}
+
 /// CI runs this test with `OMEN_QUALITY_BASE_DIR` set to the fixture directory
 /// of the base branch.
 #[test]
@@ -329,12 +384,23 @@ fn ledger_never_grows() {
     let base = PathBuf::from(
         std::env::var_os("OMEN_QUALITY_BASE_DIR").expect("set OMEN_QUALITY_BASE_DIR"),
     );
-    if !base.join(LEDGER_FILE).is_file() {
-        // The base branch has no ledger, thus it did not make these checks and
-        // this test cannot know which of them the base branch passed. The pull
-        // request that adds the ledger must show the paired benchmark result.
-        return;
-    }
+    ledger_never_grows_from(&base);
+}
+
+fn ledger_never_grows_from(base: &Path) {
+    let wanted = "set OMEN_QUALITY_BASE_DIR to tests/fixtures/quality of the base branch";
+    assert!(
+        base.join(LEDGER_FILE).is_file(),
+        "{} has no {LEDGER_FILE}: {wanted}",
+        base.display()
+    );
+    assert!(
+        CORPORA
+            .iter()
+            .any(|corpus| base.join(format!("{corpus}.json")).is_file()),
+        "{} has no corpus: {wanted}",
+        base.display()
+    );
     let mut base_ids = BTreeSet::new();
     let mut base_case_ids = BTreeSet::new();
     for corpus in CORPORA {
@@ -342,18 +408,18 @@ fn ledger_never_grows() {
         if !base.join(format!("{corpus}.json")).is_file() {
             continue;
         }
-        let (ids, case_ids) = expectation_ids(corpus, &load_corpus(&base, corpus));
+        let (ids, case_ids) = expectation_ids(corpus, &load_corpus(base, corpus));
         base_ids.extend(ids);
         base_case_ids.extend(case_ids);
     }
     let grown = ledger_growth(
         &base_ids,
         &base_case_ids,
-        &load_ledger(&base),
+        &load_ledger(base),
         &load_ledger(&quality_root()),
     );
     let accepted: Vec<AcceptedFact> = load_accepted(&quality_root()).unwrap();
-    let base_accepted: Vec<AcceptedFact> = load_accepted(&base).unwrap();
+    let base_accepted: Vec<AcceptedFact> = load_accepted(base).unwrap();
     let report = check_accepted_facts(&grown, &accepted, &base_accepted);
     for note in &report.notes {
         println!("note: {note}");
