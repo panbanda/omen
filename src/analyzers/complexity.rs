@@ -781,20 +781,25 @@ fn is_nesting_node(node: &tree_sitter::Node<'_>, nesting_types: &[&str], lang: L
 fn logical_operator<'a>(node: &tree_sitter::Node<'a>, source: &'a [u8]) -> Option<&'a str> {
     if !matches!(
         node.kind(),
-        "binary_expression" | "logical_expression" | "boolean_operator"
+        "binary_expression" | "logical_expression" | "boolean_operator" | "binary"
     ) {
         return None;
     }
     get_operator(node, source).filter(|operator| is_logical_operator(operator))
 }
 
-/// Whether the node is parentheses around one expression. In Bash, parentheses
-/// can contain more than one expression, with commas between them.
+/// Whether the node is parentheses around one expression. Parentheses can
+/// contain more than one: Bash expressions with commas between them, and
+/// Ruby statements.
 fn is_one_expression_in_parentheses(node: &tree_sitter::Node<'_>) -> bool {
-    node.kind() == "parenthesized_expression"
-        && !node
-            .children(&mut node.walk())
-            .any(|child| child.kind() == ",")
+    matches!(
+        node.kind(),
+        "parenthesized_expression" | "parenthesized_statements"
+    ) && node
+        .children(&mut node.walk())
+        .filter(|child| child.is_named() && !child.is_extra())
+        .count()
+        == 1
 }
 
 /// The runs of like binary logical operators in one walk. SonarSource adds 1
@@ -2214,6 +2219,20 @@ fn nested_if_else(x: i32, y: i32) -> i32 {
                 ["and", "or", "!"],
             ),
             (
+                Language::Ruby,
+                "a.rb",
+                |e| format!("def f\n  {e}\nend\n"),
+                "",
+                c_like,
+            ),
+            (
+                Language::Ruby,
+                "a.rb",
+                |e| format!("def f\n  {e}\nend\n"),
+                "",
+                ["and", "or", "not "],
+            ),
+            (
                 Language::Python,
                 "a.py",
                 |e| format!("def f():\n    return {e}\n"),
@@ -2341,6 +2360,23 @@ fn nested_if_else(x: i32, y: i32) -> i32 {
             ),
             // A Bash list of commands is not a logical expression.
             (Language::Bash, "a.sh", "f() {\n  g && h || k\n}\n", 0),
+            // A comment in parentheses is not an expression.
+            (
+                Language::JavaScript,
+                "a.js",
+                "function f() { return a && (/* x */ b && c); }",
+                1,
+            ),
+            // In Ruby, parentheses can contain more than one statement. Each
+            // statement has its own run.
+            (
+                Language::Ruby,
+                "a.rb",
+                "def f\n  a && (b && c; d && e)\nend\n",
+                3,
+            ),
+            // A Ruby operator that is not a logical operator adds nothing.
+            (Language::Ruby, "a.rb", "def f\n  a + b - c\nend\n", 0),
             // In Bash, parentheses can contain more than one expression, with
             // commas between them. Each expression has its own run.
             (
