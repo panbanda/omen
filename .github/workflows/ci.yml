@@ -92,6 +92,10 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Extract the fixtures of the base branch
+        # `shell: bash` adds `-o pipefail`. Without it, a failure of
+        # `git archive` does not fail the step, and the ledger test then
+        # names the wrong cause.
+        shell: bash
         env:
           BASE_REF: ${{ github.base_ref }}
         run: |
