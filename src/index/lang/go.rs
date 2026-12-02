@@ -118,8 +118,9 @@ impl LanguageSpec for Go {
             // without `[]` is the type of the element.
             let element = node
                 .child_by_field_name("left")
-                .filter(|left| left.named_child_count() == 2)
-                .and_then(|left| left.named_child(1))
+                .map(list_items)
+                .filter(|names| names.len() == 2)
+                .map(|names| names[1])
                 .filter(|element| element.kind() == IDENTIFIER);
             if let (Some(element), Some(values)) = (element, node.child_by_field_name("right")) {
                 out.push(LocalName {
@@ -156,8 +157,8 @@ impl LanguageSpec for Go {
         ) else {
             return;
         };
-        let names: Vec<Node<'_>> = left.named_children(&mut left.walk()).collect();
-        let values: Vec<Node<'_>> = right.named_children(&mut right.walk()).collect();
+        let names = list_items(left);
+        let values = list_items(right);
         let paired = names.len() == values.len();
         // `a, b := f()` gives each name one result of the call.
         let call = (!paired && values.len() == 1).then(|| values[0]);
@@ -329,6 +330,14 @@ impl LanguageSpec for Go {
     }
 }
 
+/// The named children of a list of names or values. A comment in the list is not an item:
+/// tree-sitter gives it as an extra named child, which would move each later position.
+fn list_items(list: Node<'_>) -> Vec<Node<'_>> {
+    list.named_children(&mut list.walk())
+        .filter(|item| !item.is_extra())
+        .collect()
+}
+
 /// The names of the declaration whose values are the expression list `values`, in order.
 fn declared_names<'tree>(
     values: Node<'tree>,
@@ -338,9 +347,7 @@ fn declared_names<'tree>(
     match declaration.kind() {
         SHORT_VAR_DECLARATION => {
             let left = declaration.child_by_field_name("left")?;
-            Some(context.memoized_nodes((left.id(), NAMES_MEMO), || {
-                left.named_children(&mut left.walk()).collect()
-            }))
+            Some(context.memoized_nodes((left.id(), NAMES_MEMO), || list_items(left)))
         }
         VAR_SPEC => Some(context.memoized_nodes((declaration.id(), NAMES_MEMO), || {
             declaration
@@ -362,8 +369,8 @@ fn value_positions(values: Node<'_>, context: &Context<'_, '_>) -> Rc<HashMap<us
         }
     }
     let positions: Rc<HashMap<usize, usize>> = Rc::new(
-        values
-            .named_children(&mut values.walk())
+        list_items(values)
+            .into_iter()
             .enumerate()
             .map(|(position, value)| (value.id(), position))
             .collect(),
@@ -385,7 +392,7 @@ fn var_values(
     let names: Vec<Node<'_>> = specification
         .children_by_field_name("name", &mut cursor)
         .collect();
-    let values: Vec<Node<'_>> = values.named_children(&mut values.walk()).collect();
+    let values = list_items(values);
     let paired = names.len() == values.len();
     // `var a, b = f()` gives each name one result of the call.
     let call = (!paired && values.len() == 1).then(|| values[0]);
@@ -542,6 +549,82 @@ mod tests {
                 "Function two run 9-9 not_exported",
                 "Function Handler - 12-12 exported",
             ]
+        );
+    }
+
+    /// The names and signatures of the function literals of `source`.
+    fn literal_names(source: &str) -> Vec<(String, String)> {
+        symbols(Language::Go, source)
+            .into_iter()
+            .filter(|symbol| symbol.name != "run")
+            .map(|symbol| (symbol.name, symbol.signature))
+            .collect()
+    }
+
+    /// A comment in a list is not a value: tree-sitter gives it as an extra child.
+    #[test]
+    fn test_comment_in_the_values_does_not_move_a_literal_to_a_different_name() {
+        let pairs = |source| -> Vec<(String, String)> { literal_names(source) };
+        let expected = [
+            ("f".to_string(), "func()".to_string()),
+            ("g".to_string(), "func(x int)".to_string()),
+        ];
+        assert_eq!(
+            pairs(
+                "package a\n\nfunc run() {\n\tf, g, h := func() {}, /* c */ func(x int) {}, 0\n}\n"
+            ),
+            expected
+        );
+        assert_eq!(
+            pairs("package a\n\nfunc run() {\n\tvar f, g, h = func() {}, /* c */ func(x int) {}, 0\n}\n"),
+            expected
+        );
+    }
+
+    #[test]
+    fn test_comment_in_the_names_does_not_move_a_literal_to_a_different_name() {
+        assert_eq!(
+            literal_names(
+                "package a\n\nfunc run() {\n\tf, /* c */ g := func() {}, func(x int) {}\n}\n"
+            ),
+            [
+                ("f".to_string(), "func()".to_string()),
+                ("g".to_string(), "func(x int)".to_string()),
+            ]
+        );
+    }
+
+    /// Each local of the declaration has the type of the literal at its position.
+    #[test]
+    fn test_comment_in_a_declaration_does_not_move_the_value_of_a_local() {
+        use crate::index::resolve::testing::rows;
+        let declarations = [
+            "first, second := Item{}, /* c */ Cart{}",
+            "first, /* c */ second := Item{}, Cart{}",
+            "var first, second = Item{}, /* c */ Cart{}",
+        ];
+        for declaration in declarations {
+            let source = format!(
+                "package shop\n\ntype Item struct{{}}\n\nfunc (i Item) Name() {{}}\n\ntype Cart struct{{}}\n\nfunc (c Cart) Root() {{}}\n\nfunc run() {{\n\t{declaration}\n\tfirst.Name()\n\tsecond.Root()\n}}\n"
+            );
+            assert_eq!(
+                rows(&[("a.go", source.as_str())], "a.go"),
+                [
+                    "13 run>first.Name UniqueCandidate ReceiverDeclaredType [a.go#Item.Name]",
+                    "14 run>second.Root UniqueCandidate ReceiverDeclaredType [a.go#Cart.Root]",
+                ],
+                "{declaration}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_comment_in_a_range_clause_does_not_move_the_element() {
+        use crate::index::resolve::testing::rows;
+        let source = "package shop\n\ntype Item struct{}\n\nfunc (i *Item) Name() {}\n\nfunc run(items []*Item) {\n\tfor _, /* c */ item := range items {\n\t\titem.Name()\n\t}\n}\n";
+        assert_eq!(
+            rows(&[("a.go", source)], "a.go"),
+            ["9 run>item.Name UniqueCandidate ReceiverDeclaredType [a.go#Item.Name]"]
         );
     }
 
