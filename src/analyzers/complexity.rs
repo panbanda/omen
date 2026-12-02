@@ -41,7 +41,7 @@ use crate::core::{
 use crate::index::model::Symbol;
 use crate::parser::queries::{
     get_decision_node_types, get_flat_node_types, get_nested_scope_node_types,
-    get_nesting_node_types, get_operator, is_default_branch,
+    get_nesting_node_types, get_operator, is_default_branch, is_short_ternary,
 };
 use crate::parser::{self, ParseResult, Parser};
 
@@ -769,6 +769,14 @@ fn php_jump_level(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<u64> {
     }
 }
 
+/// Whether the node adds 1 plus the nesting, and raises the nesting level of
+/// its children. Requires `is_named()`: in grammars where a statement kind is a
+/// bare keyword, such as the Ruby `if`, the keyword token has the kind of its
+/// statement.
+fn is_nesting_node(node: &tree_sitter::Node<'_>, nesting_types: &[&str], lang: Language) -> bool {
+    node.is_named() && nesting_types.contains(&node.kind()) && !is_short_ternary(node, lang)
+}
+
 /// Calculate cognitive complexity with nesting penalties.
 /// Uses iterative cursor traversal with depth tracking for performance.
 ///
@@ -845,7 +853,7 @@ fn calculate_cognitive_complexity(
                 complexity += 1;
             }
             depth_at_level[level + 1] = current_depth;
-        } else if current.is_named() && nesting_types.contains(&kind) {
+        } else if is_nesting_node(&current, nesting_types, lang) {
             // Nesting constructs: +1 base plus nesting penalty
             complexity += 1 + current_depth;
             // Children will have increased depth
@@ -949,7 +957,7 @@ fn calculate_max_nesting(node: &tree_sitter::Node<'_>, lang: Language, initial_d
             && chain_branch(kind, parent_kind, cursor.field_name(), lang) == ChainBranch::ElseIf;
         let child_depth = if is_else_if {
             current_depth
-        } else if current.is_named() && nesting_types.contains(&kind) {
+        } else if is_nesting_node(&current, nesting_types, lang) {
             current_depth + 1
         } else {
             current_depth
@@ -2163,6 +2171,99 @@ fn complex(a: bool, b: bool, c: bool) {
         for (code, language, file) in cases {
             assert_ternary_adds_one(code, language, file);
         }
+    }
+
+    /// SonarSource gives a ternary 1 plus the nesting, and a ternary raises
+    /// the nesting level. Each language has three probes: a ternary, a
+    /// ternary in a ternary, and a ternary in an `if`. The values are the
+    /// cognitive complexity and the maximum nesting.
+    #[test]
+    fn test_cognitive_ternary_adds_one_and_nests_per_language() {
+        let cases: &[(Language, &str, &str, (u32, u32))] = &[
+            (Language::JavaScript, "a.js", "function f(a, b) { return a ? 1 : 0; }", (1, 1)),
+            (Language::JavaScript, "a.js", "function f(a, b) { return a ? (b ? 2 : 1) : 0; }", (3, 2)),
+            (Language::JavaScript, "a.js", "function f(a, b) { if (a) { return b ? 1 : 0; } return 0; }", (3, 2)),
+            (Language::TypeScript, "a.ts", "function f(a: boolean, b: boolean) { return a ? 1 : 0; }", (1, 1)),
+            (Language::TypeScript, "a.ts", "function f(a: boolean, b: boolean) { return a ? (b ? 2 : 1) : 0; }", (3, 2)),
+            (Language::TypeScript, "a.ts", "function f(a: boolean, b: boolean) { if (a) { return b ? 1 : 0; } return 0; }", (3, 2)),
+            (Language::Tsx, "a.tsx", "function F(s: boolean) { return <div>{s ? <a /> : <b />}</div>; }", (1, 1)),
+            (Language::Tsx, "a.tsx", "function F(s: boolean, t: boolean) { return <div>{s ? (t ? <a /> : <b />) : <i />}</div>; }", (3, 2)),
+            (Language::Tsx, "a.tsx", "function F(s: boolean, t: boolean) { if (s) { return <div>{t ? <a /> : <b />}</div>; } return null; }", (3, 2)),
+            (Language::Jsx, "a.jsx", "function F(s) { return <div>{s ? <a /> : <b />}</div>; }", (1, 1)),
+            (Language::Jsx, "a.jsx", "function F(s, t) { return <div>{s ? (t ? <a /> : <b />) : <i />}</div>; }", (3, 2)),
+            (Language::Jsx, "a.jsx", "function F(s, t) { if (s) { return <div>{t ? <a /> : <b />}</div>; } return null; }", (3, 2)),
+            (Language::Java, "A.java", "class A { int f(boolean a, boolean b) { return a ? 1 : 0; } }", (1, 1)),
+            (Language::Java, "A.java", "class A { int f(boolean a, boolean b) { return a ? (b ? 2 : 1) : 0; } }", (3, 2)),
+            (Language::Java, "A.java", "class A { int f(boolean a, boolean b) { if (a) { return b ? 1 : 0; } return 0; } }", (3, 2)),
+            (Language::CSharp, "A.cs", "class A { int F(bool a, bool b) { return a ? 1 : 0; } }", (1, 1)),
+            (Language::CSharp, "A.cs", "class A { int F(bool a, bool b) { return a ? (b ? 2 : 1) : 0; } }", (3, 2)),
+            (Language::CSharp, "A.cs", "class A { int F(bool a, bool b) { if (a) { return b ? 1 : 0; } return 0; } }", (3, 2)),
+            (Language::C, "a.c", "int f(int a, int b) { return a ? 1 : 0; }", (1, 1)),
+            (Language::C, "a.c", "int f(int a, int b) { return a ? (b ? 2 : 1) : 0; }", (3, 2)),
+            (Language::C, "a.c", "int f(int a, int b) { if (a) { return b ? 1 : 0; } return 0; }", (3, 2)),
+            (Language::Cpp, "a.cpp", "int f(int a, int b) { return a ? 1 : 0; }", (1, 1)),
+            (Language::Cpp, "a.cpp", "int f(int a, int b) { return a ? (b ? 2 : 1) : 0; }", (3, 2)),
+            (Language::Cpp, "a.cpp", "int f(int a, int b) { if (a) { return b ? 1 : 0; } return 0; }", (3, 2)),
+            (Language::Php, "a.php", "<?php\nfunction f($a, $b) { return $a ? 1 : 0; }\n", (1, 1)),
+            (Language::Php, "a.php", "<?php\nfunction f($a, $b) { return $a ? ($b ? 2 : 1) : 0; }\n", (3, 2)),
+            (Language::Php, "a.php", "<?php\nfunction f($a, $b) { if ($a) { return $b ? 1 : 0; } return 0; }\n", (3, 2)),
+            (Language::Ruby, "a.rb", "def f(a, b)\n  a ? 1 : 0\nend\n", (1, 1)),
+            (Language::Ruby, "a.rb", "def f(a, b)\n  a ? (b ? 2 : 1) : 0\nend\n", (3, 2)),
+            (Language::Ruby, "a.rb", "def f(a, b)\n  if a\n    b ? 1 : 0\n  end\nend\n", (3, 2)),
+            (Language::Python, "a.py", "def f(a, b):\n    return 1 if a else 0\n", (1, 1)),
+            (Language::Python, "a.py", "def f(a, b):\n    return (2 if b else 1) if a else 0\n", (3, 2)),
+            (Language::Python, "a.py", "def f(a, b):\n    if a:\n        return 1 if b else 0\n    return 0\n", (3, 2)),
+            (Language::Bash, "a.sh", "f() {\n  echo $(( a ? 1 : 0 ))\n}\n", (1, 1)),
+            (Language::Bash, "a.sh", "f() {\n  echo $(( a ? (b ? 2 : 1) : 0 ))\n}\n", (3, 2)),
+            (Language::Bash, "a.sh", "f() {\n  if [ \"$a\" ]; then\n    echo $(( b ? 1 : 0 ))\n  fi\n}\n", (3, 2)),
+        ];
+        let mut failures = Vec::new();
+        for (lang, filename, code, expected) in cases {
+            let result = parse_and_analyze(code.as_bytes(), *lang, filename);
+            let metrics: Vec<(u32, u32)> = result
+                .functions
+                .iter()
+                .map(|f| (f.metrics.cognitive, f.metrics.max_nesting))
+                .collect();
+            if metrics != [*expected] {
+                failures.push(format!(
+                    "{lang:?} {metrics:?}, expected {expected:?}: {code}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// The short ternary `a ?: b` of C, C++, and PHP has no middle operand.
+    /// The whitepaper does not name it, so it adds nothing and does not nest.
+    #[test]
+    fn test_cognitive_short_ternary_adds_nothing() {
+        let cases: &[(Language, &str, &str)] = &[
+            (Language::C, "a.c", "int f(int a, int b) { return a ?: b; }"),
+            (
+                Language::Cpp,
+                "a.cpp",
+                "int f(int a, int b) { return a ?: b; }",
+            ),
+            (
+                Language::Php,
+                "a.php",
+                "<?php\nfunction f($a, $b) { return $a ?: $b; }\n",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (lang, filename, code) in cases {
+            let result = parse_and_analyze(code.as_bytes(), *lang, filename);
+            let metrics: Vec<(u32, u32)> = result
+                .functions
+                .iter()
+                .map(|f| (f.metrics.cognitive, f.metrics.max_nesting))
+                .collect();
+            if metrics != [(0, 0)] {
+                failures.push(format!("{lang:?} {metrics:?}: {code}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]
