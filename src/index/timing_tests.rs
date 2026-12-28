@@ -86,6 +86,48 @@ fn test_best_time_of_each_size_is_compared() {
     });
 }
 
+/// A slow period of the machine can cover all the first runs of the large
+/// size. More runs show the time of the case.
+#[test]
+fn test_a_long_slow_period_does_not_fail_the_check() {
+    let runs = Mutex::new(0);
+    assert_scales_linearly("slow period", 10, |size| {
+        let mut runs = runs.lock().unwrap();
+        *runs += 1;
+        let slow = size == 40 && *runs < 8;
+        above_the_floor(size) * if slow { 3 } else { 1 }
+    });
+}
+
+/// The case runs only at its size and at four times its size.
+#[test]
+fn test_a_short_case_of_a_fixed_size_runs_many_times() {
+    let sizes = Mutex::new(Vec::new());
+    assert_scales_linearly_at("fixed", 10, |size| {
+        sizes.lock().unwrap().push(size);
+        Duration::from_millis(size as u64)
+    });
+    let sizes = sizes.into_inner().unwrap();
+    assert!(sizes.iter().all(|size| [10, 40].contains(size)));
+    // One, two, four, eight, and 16 runs, and then two times 16 runs.
+    assert_eq!(sizes.iter().filter(|size| **size == 10).count(), 63);
+    assert_eq!(sizes.iter().filter(|size| **size == 40).count(), 48);
+}
+
+#[test]
+#[should_panic(expected = "quadratic: 102.4ms at 10, 1.6384s at 40")]
+fn test_a_short_quadratic_case_of_a_fixed_size_fails() {
+    assert_scales_linearly_at("quadratic", 10, |size| {
+        Duration::from_micros((size * size) as u64)
+    });
+}
+
+#[test]
+#[should_panic(expected = "is below the floor of 100ms; give a larger size")]
+fn test_a_case_of_a_fixed_size_without_a_measurable_time_fails() {
+    assert_scales_linearly_at("short", 10, |size| Duration::from_nanos(size as u64));
+}
+
 #[test]
 #[should_panic(expected = "quadratic: 100ms at 10, 1.6s at 40")]
 fn test_time_that_grows_with_the_square_fails() {
@@ -155,8 +197,11 @@ fn timing_linear_work_passes_the_check() {
 #[test]
 #[ignore = "timing: run in release"]
 fn timing_quadratic_work_fails_the_check() {
+    // The work of the case is exact: 16 times as many additions for 4 times
+    // the size. The additions use no memory, thus only the load of the machine
+    // changes the ratio, and it affects the two sizes.
     let failed = std::panic::catch_unwind(|| {
-        assert_scales_linearly("quadratic", 2_000, |size| work(size, true));
+        assert_scales_linearly_at("quadratic", 8_000, |size| work(size, true));
     });
     assert!(failed.is_err(), "quadratic work passed the check");
 }
@@ -201,10 +246,30 @@ fn arguments_of(text: &str, function: &str) -> Vec<std::ops::Range<usize>> {
     calls
 }
 
-/// The text of the arguments of each call of `assert_scales_linearly` in `text`.
+/// The functions that give a case a run of its own on one thread.
+const WRAPPERS: [&str; 3] = [
+    "assert_scales_linearly",
+    "assert_scales_linearly_at",
+    "on_one_thread",
+];
+
+/// `text` with spaces in place of the arguments of each call of `WRAPPERS`.
+fn without_wrapped_code(text: &str) -> String {
+    let mut rest = text.to_string();
+    for function in WRAPPERS {
+        for range in arguments_of(&rest, function) {
+            let spaces = " ".repeat(range.len());
+            rest.replace_range(range, &spaces);
+        }
+    }
+    rest
+}
+
+/// The text of the arguments of each call of the timing check in `text`.
 fn timing_calls(text: &str) -> Vec<&str> {
-    arguments_of(text, "assert_scales_linearly")
+    ["assert_scales_linearly", "assert_scales_linearly_at"]
         .into_iter()
+        .flat_map(|function| arguments_of(text, function))
         .map(|range| &text[range])
         .collect()
 }
@@ -299,10 +364,22 @@ fn test_stopwatch_outside_a_run_of_one_thread_is_found() {
     );
 }
 
+/// A helper that measures only in a wrapper gives a time of one thread.
+#[test]
+fn test_stopwatch_of_a_helper_in_a_run_of_one_thread_is_permitted() {
+    let text = "fn case_at(size: usize) -> Duration {\n    let started = Stopwatch::start();\n    started.elapsed()\n}\n\nfn best(size: usize) -> Duration {\n    on_one_thread(|| case_at(size)).min(on_one_thread(|| {\n        let started = Stopwatch::start();\n        started.elapsed()\n    }))\n}\n\nfn check(size: usize) {\n    assert_scales_linearly_at(\"case\", size, case_at);\n}\n\n#[ignore = \"timing: run in release\"]\nfn timing_inside() {\n    check(10);\n    assert!(best(100) < LIMIT);\n}\n\n#[ignore = \"timing: run in release\"]\nfn timing_outside() {\n    best(100);\n    case_at(100);\n}\n";
+    assert_eq!(stopwatches_outside_one_thread(text), ["fn timing_outside"]);
+}
+
 /// The timing tests of `text` that measure with `Stopwatch` outside a run of
 /// `assert_scales_linearly` or `on_one_thread`.
 fn stopwatches_outside_one_thread(text: &str) -> Vec<String> {
-    let functions = functions_of(text);
+    // The code in the arguments of a wrapper measures on one thread, also when
+    // the wrapper is in a function that a timing test calls.
+    let functions: std::collections::HashMap<&str, String> = functions_of(text)
+        .into_iter()
+        .map(|(name, body)| (name, without_wrapped_code(&body)))
+        .collect();
     let mut measuring: std::collections::HashSet<&str> = functions
         .iter()
         .filter(|(_, body)| body.contains("Stopwatch::start"))
@@ -337,14 +414,9 @@ fn stopwatches_outside_one_thread(text: &str) -> Vec<String> {
     let mut found: Vec<String> = timing_tests
         .into_iter()
         .filter(|name| {
-            let mut rest = functions[name].clone();
-            for function in ["assert_scales_linearly", "on_one_thread"] {
-                for range in arguments_of(&rest.clone(), function) {
-                    rest.replace_range(range.clone(), &" ".repeat(range.len()));
-                }
-            }
+            let rest = &functions[name];
             rest.contains("Stopwatch::start")
-                || called_names(&rest).any(|called| {
+                || called_names(rest).any(|called| {
                     called != *name && (called.starts_with('$') || measuring.contains(called))
                 })
         })

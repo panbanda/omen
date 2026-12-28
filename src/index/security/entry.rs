@@ -3270,7 +3270,7 @@ pub(super) mod tests {
     use crate::index::extract::{extract_file, link_files};
     use crate::index::imports::{resolve_imports, Manifests};
     use crate::index::resolve::resolve_references;
-    pub(super) use crate::index::timing::assert_scales_linearly;
+    pub(super) use crate::index::timing::{assert_scales_linearly, assert_scales_linearly_at};
     use crate::parser::Parser;
 
     /// The entry points of one file, found on a thread with a small stack.
