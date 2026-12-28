@@ -73,14 +73,18 @@ min_similarity = 0.9
 # overrides the value.
 stale_days = 90
 # Built-in providers to enable. If the list is empty, no built-in detection runs.
-# Available: launchdarkly, flipper, split, unleash, generic, env
+# Available: launchdarkly, flipper, split, unleash, env. A different name is
+# an error.
 # Example: providers = ["launchdarkly"]
 providers = []
 
-# Custom providers for in-house systems.
+# Custom providers for in-house systems. A language that does not exist, a
+# query that does not compile for each of the languages, and a query without
+# the capture @key or @flag_key are errors. An empty list of languages means
+# each language whose grammar accepts the query.
 # [[feature_flags.custom_providers]]
 # name = "my_feature_system"
-# languages = ["ruby", "python"]
+# languages = ["ruby"]
 # query = '''
 # (call
 #   receiver: (constant) @receiver

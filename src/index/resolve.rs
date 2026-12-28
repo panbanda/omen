@@ -398,6 +398,8 @@ struct Resolver<'a> {
     /// The results of `types`, `package_files`, and `visible_files`. The
     /// resolution of one call asks for the same facts many times.
     types_cache: RwLock<HashMap<TypeQuery, Vec<Id>>>,
+    /// The results of `ruby_superclass`.
+    ruby_superclasses: RwLock<HashMap<Id, Vec<Id>>>,
     /// The export table of each file that a query asked for.
     export_tables: std::sync::OnceLock<crate::index::export_tables::Tables<'a, Id>>,
     /// For each file, the files of its package. Files of one package share
@@ -730,6 +732,7 @@ impl<'a> Resolver<'a> {
             test_runners: OnceLock::new(),
             implementations_cache: RwLock::new(HashMap::new()),
             types_cache: RwLock::new(HashMap::new()),
+            ruby_superclasses: RwLock::new(HashMap::new()),
             twin_members_cache: RwLock::new(HashMap::new()),
             module_scopes_cache: RwLock::new(HashMap::new()),
             constructor_position_cache: RwLock::new(HashMap::new()),
@@ -1504,15 +1507,17 @@ impl<'a> Resolver<'a> {
     fn parents(&self, owner: Id) -> Vec<Id> {
         let supertypes = &self.symbol(owner).supertypes;
         if self.family(owner.0) == Family::Ruby {
-            // The extractor puts the superclass first, and `bases` has it
-            // only when the class has a superclass.
+            // `bases` has the superclass only when the class has one.
             let has_superclass = !self.facts(owner).bases.is_empty();
             return supertypes
                 .iter()
                 .enumerate()
                 .flat_map(|(index, parent)| {
-                    let outside = has_superclass && index == 0;
-                    self.ruby_constant(owner, parent, outside)
+                    if has_superclass && index == 0 {
+                        self.ruby_superclass(owner)
+                    } else {
+                        self.ruby_constant(owner, parent, false)
+                    }
                 })
                 .collect();
         }
@@ -1523,6 +1528,43 @@ impl<'a> Resolver<'a> {
                 self.types(&name, qualifier.as_deref(), owner.0)
             })
             .collect()
+    }
+
+    /// For each name in the `bases` of a type, the types that it can refer to.
+    fn base_types(&self, owner: Id) -> Vec<Vec<Id>> {
+        let bases = &self.facts(owner).bases;
+        if self.family(owner.0) == Family::Ruby {
+            // A Ruby class has a maximum of one base, its superclass.
+            return bases.iter().map(|_| self.ruby_superclass(owner)).collect();
+        }
+        let mut qualifiers: HashMap<String, Option<String>> = HashMap::new();
+        for text in &self.symbol(owner).supertypes {
+            let (qualifier, name) = split_type(text);
+            qualifiers.entry(name).or_insert(qualifier);
+        }
+        bases
+            .iter()
+            .map(|base| match qualifiers.get(base) {
+                Some(qualifier) => self.types(base, qualifier.as_deref(), owner.0),
+                None => Vec::new(),
+            })
+            .collect()
+    }
+
+    /// The types that the superclass of a Ruby class can be. The extractor
+    /// puts the superclass first in the supertypes.
+    fn ruby_superclass(&self, owner: Id) -> Vec<Id> {
+        if let Some(found) = self.ruby_superclasses.read().get(&owner) {
+            return found.clone();
+        }
+        let found = self
+            .symbol(owner)
+            .supertypes
+            .first()
+            .map(|text| self.ruby_constant(owner, text, true))
+            .unwrap_or_default();
+        self.ruby_superclasses.write().insert(owner, found.clone());
+        found
     }
 
     /// The types that the Ruby constant `text` names in the body of the type
@@ -4484,24 +4526,27 @@ pub fn resolve_references_with(files: &mut [FileSymbols], manifests: &Manifests)
     drop_values_that_name_no_function(files);
     // The function references of a file. `None` means that this is a second
     // resolution: the uses are not there, and the list of the file stays.
-    type Resolutions = (Vec<Resolution>, Option<Vec<Reference>>);
+    struct Resolutions {
+        calls: Vec<Resolution>,
+        values: Option<Vec<Reference>>,
+        /// The `base_types` of each symbol that has a base.
+        bases: Vec<(usize, Vec<Vec<SharedStr>>)>,
+    }
     let (resolutions, not_resolved): (Vec<Resolutions>, Vec<usize>) = {
         let resolver = Resolver::new(files, manifests);
-        let resolution = |outcome: Outcome| {
-            let keys = |ids: &[Id]| {
-                let mut keys: Vec<SharedStr> = ids
-                    .iter()
-                    .map(|id| resolver.symbol(*id).key.clone())
-                    .collect();
-                keys.sort();
-                keys
-            };
-            Resolution {
-                superseded: keys(&outcome.superseded),
-                status: outcome.status,
-                basis: outcome.basis,
-                candidates: keys(&outcome.candidates),
-            }
+        let keys = |ids: &[Id]| {
+            let mut keys: Vec<SharedStr> = ids
+                .iter()
+                .map(|id| resolver.symbol(*id).key.clone())
+                .collect();
+            keys.sort();
+            keys
+        };
+        let resolution = |outcome: Outcome| Resolution {
+            superseded: keys(&outcome.superseded),
+            status: outcome.status,
+            basis: outcome.basis,
+            candidates: keys(&outcome.candidates),
         };
         let resolutions = (0..files.len())
             .into_par_iter()
@@ -4530,7 +4575,18 @@ pub fn resolve_references_with(files: &mut [FileSymbols], manifests: &Manifests)
                         })
                         .collect()
                 });
-                (calls, values)
+                let bases = (0..facts.symbols.len())
+                    .filter(|position| !facts.link_facts[*position].bases.is_empty())
+                    .map(|position| {
+                        let types = resolver.base_types((file, position));
+                        (position, types.iter().map(|ids| keys(ids)).collect())
+                    })
+                    .collect();
+                Resolutions {
+                    calls,
+                    values,
+                    bases,
+                }
             })
             .collect();
         (
@@ -4541,12 +4597,15 @@ pub fn resolve_references_with(files: &mut [FileSymbols], manifests: &Manifests)
     for position in not_resolved {
         files[position].barrel_not_resolved = true;
     }
-    for (file, (calls, values)) in files.iter_mut().zip(resolutions) {
-        for (reference, resolution) in file.references.iter_mut().zip(calls) {
+    for (file, resolved) in files.iter_mut().zip(resolutions) {
+        for (reference, resolution) in file.references.iter_mut().zip(resolved.calls) {
             reference.resolution = resolution;
         }
-        if let Some(values) = values {
+        if let Some(values) = resolved.values {
             file.function_references = values;
+        }
+        for (position, types) in resolved.bases {
+            file.link_facts[position].base_types = types;
         }
         file.value_sites = ValueSites::default();
     }

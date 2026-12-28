@@ -438,30 +438,35 @@ fn test_dit_is_the_longest_path_over_all_bases() {
 
 #[test]
 fn test_dit_reads_generic_and_qualified_bases() {
-    let python = "from typing import Generic\n\nclass Root: pass\nclass Deep(Root, Generic[T]): pass\nclass Shallow: pass\nclass Leaf(Shallow, Deep[int]): pass\nclass Other(pkg.Leaf): pass\n";
-    let analysis = analyze(&[("a.py", python)]);
+    let python = "from typing import Generic\n\nclass Root: pass\nclass Deep(Root, Generic[T]): pass\nclass Shallow: pass\nclass Leaf(Shallow, Deep[int]): pass\n";
+    let other = "import pkg.a\n\nclass Other(pkg.a.Leaf): pass\n";
+    let analysis = analyze(&[
+        ("pkg/__init__.py", ""),
+        ("pkg/a.py", python),
+        ("other.py", other),
+    ]);
     assert_eq!(class(&analysis, "Leaf").dit, 2);
     assert_eq!(class(&analysis, "Other").dit, 3);
 
     let java =
-        "class Root<T> {}\nclass Deep extends Root<String> {}\nclass Leaf extends shop.Deep {}\n";
-    let analysis = analyze(&[("A.java", java)]);
+        "package shop;\n\nclass Root<T> {}\nclass Deep extends Root<String> {}\nclass Leaf extends shop.Deep {}\n";
+    let analysis = analyze(&[("shop/A.java", java)]);
     assert_eq!(class(&analysis, "Deep").dit, 1);
     assert_eq!(class(&analysis, "Leaf").dit, 2);
 
-    let csharp = "class Root<T> {}\nclass Deep : Root<int> {}\nclass Leaf : Shop.Deep {}\n";
+    let csharp = "namespace Shop {\n    class Root<T> {}\n    class Deep : Root<int> {}\n    class Leaf : Shop.Deep {}\n}\n";
     let analysis = analyze(&[("A.cs", csharp)]);
     assert_eq!(class(&analysis, "Deep").dit, 1);
     assert_eq!(class(&analysis, "Leaf").dit, 2);
 
-    let cpp = "template <typename T> class Root {};\nclass Deep : public Root<int> {};\nclass Leaf : public shop::Deep {};\n";
+    let cpp = "namespace shop {\ntemplate <typename T> class Root {};\nclass Deep : public Root<int> {};\n}\nclass Leaf : public shop::Deep {};\n";
     let analysis = analyze(&[("a.cpp", cpp)]);
     assert_eq!(class(&analysis, "Deep").dit, 1);
     assert_eq!(class(&analysis, "Leaf").dit, 2);
 
-    let typescript =
-        "class Root<T> {}\nclass Deep extends Root<string> {}\nclass Leaf extends shop.Deep {}\n";
-    let analysis = analyze(&[("a.ts", typescript)]);
+    let typescript = "export class Root<T> {}\nexport class Deep extends Root<string> {}\n";
+    let leaf = "import * as shop from './shop';\n\nclass Leaf extends shop.Deep {}\n";
+    let analysis = analyze(&[("shop.ts", typescript), ("a.ts", leaf)]);
     assert_eq!(class(&analysis, "Deep").dit, 1);
     assert_eq!(class(&analysis, "Leaf").dit, 2);
 
@@ -472,6 +477,204 @@ fn test_dit_reads_generic_and_qualified_bases() {
     let ruby = "class Root\nend\n\nclass Deep < Shop::Root\nend\n";
     let analysis = analyze(&[("a.rb", ruby)]);
     assert_eq!(class(&analysis, "Deep").dit, 1);
+}
+
+/// The DIT and the NOC of the class `name` of `file`.
+fn depth_and_children(analysis: &Analysis, file: &str, name: &str) -> (u32, u32) {
+    let found: Vec<&ClassMetrics> = analysis
+        .classes
+        .iter()
+        .filter(|class| class.file == file && class.class_name == name)
+        .collect();
+    assert_eq!(found.len(), 1, "{file} {name}: {:?}", analysis.classes);
+    (found[0].dit, found[0].noc)
+}
+
+#[test]
+fn test_two_classes_with_one_name_have_two_hierarchies() {
+    let first = "class Model: pass\nclass Auth(Model): pass\nclass User(Auth): pass\nclass Config: pass\nclass C1(Config): pass\nclass C2(Config): pass\n";
+    let second = "class User: pass\nclass Config: pass\n";
+    let analysis = analyze(&[("m1/a.py", first), ("m2/a.py", second)]);
+    assert_eq!(depth_and_children(&analysis, "m1/a.py", "User"), (2, 0));
+    assert_eq!(depth_and_children(&analysis, "m1/a.py", "Config"), (0, 2));
+    assert_eq!(depth_and_children(&analysis, "m2/a.py", "User"), (0, 0));
+    assert_eq!(depth_and_children(&analysis, "m2/a.py", "Config"), (0, 0));
+}
+
+#[test]
+fn test_a_base_is_a_class_of_the_same_language() {
+    let sources = [
+        ("java/A.java", "class Base {}\nclass P extends Base {}\n"),
+        ("js/a.js", "class Base {}\nclass P extends Base {}\n"),
+        ("ts/a.ts", "class Base {}\nclass P extends Base {}\n"),
+        ("tsx/a.tsx", "class Base {}\nclass P extends Base {}\n"),
+        ("jsx/a.jsx", "class Base {}\nclass P extends Base {}\n"),
+        ("py/a.py", "class Base: pass\nclass P(Base): pass\n"),
+        ("rb/a.rb", "class Base\nend\n\nclass P < Base\nend\n"),
+        (
+            "php/a.php",
+            "<?php\nclass Base {}\nclass P extends Base {}\n",
+        ),
+        ("cs/a.cs", "class Base {}\nclass P : Base {}\n"),
+        ("cpp/a.cpp", "class Base {};\nclass P : public Base {};\n"),
+    ];
+    let analysis = analyze(
+        &sources
+            .iter()
+            .copied()
+            .chain([
+                // Go and Rust have no inheritance. An embedded struct is a field.
+                (
+                    "go/a.go",
+                    "package a\n\ntype Base struct{}\n\ntype P struct{ Base }\n",
+                ),
+                (
+                    "rs/a.rs",
+                    "pub struct Base;\n\npub struct P {\n    base: Base,\n}\n",
+                ),
+            ])
+            .collect::<Vec<_>>(),
+    );
+    for (file, _) in sources {
+        assert_eq!(
+            depth_and_children(&analysis, file, "Base"),
+            (0, 1),
+            "{file}"
+        );
+        assert_eq!(depth_and_children(&analysis, file, "P"), (1, 0), "{file}");
+    }
+    for file in ["go/a.go", "rs/a.rs"] {
+        assert_eq!(
+            depth_and_children(&analysis, file, "Base"),
+            (0, 0),
+            "{file}"
+        );
+        assert_eq!(depth_and_children(&analysis, file, "P"), (0, 0), "{file}");
+    }
+}
+
+#[test]
+fn test_the_import_selects_the_base() {
+    let deep = "class Root: pass\nclass Base(Root): pass\n";
+    let flat = "class Base: pass\n";
+    let use_deep = "from deep import Base\n\nclass Uses(Base): pass\n";
+    let use_flat = "from flat import Base\n\nclass Uses(Base): pass\n";
+    let analysis = analyze(&[
+        ("deep.py", deep),
+        ("flat.py", flat),
+        ("a.py", use_deep),
+        ("b.py", use_flat),
+    ]);
+    assert_eq!(depth_and_children(&analysis, "a.py", "Uses"), (2, 0));
+    assert_eq!(depth_and_children(&analysis, "b.py", "Uses"), (1, 0));
+    assert_eq!(depth_and_children(&analysis, "deep.py", "Base"), (1, 1));
+    assert_eq!(depth_and_children(&analysis, "flat.py", "Base"), (0, 1));
+}
+
+/// A class of the repository with the name of a base outside the repository
+/// is not the base, also when it is the class itself.
+#[test]
+fn test_a_base_outside_the_repository_is_a_root() {
+    let django = "from django.db import models\n\nclass Model(models.Model): pass\nclass Leaf(Model): pass\n";
+    let analysis = analyze(&[("a.py", django), ("b.py", "class Model: pass\n")]);
+    assert_eq!(depth_and_children(&analysis, "a.py", "Model"), (1, 1));
+    assert_eq!(depth_and_children(&analysis, "a.py", "Leaf"), (2, 0));
+    assert_eq!(depth_and_children(&analysis, "b.py", "Model"), (0, 0));
+}
+
+/// The parts of one class are one node that has the bases of all the parts.
+#[test]
+fn test_the_parts_of_a_class_are_one_class_of_the_hierarchy() {
+    let analysis = analyze(&[
+        (
+            "a.rb",
+            "class Root\nend\n\nclass Base < Root\nend\n\nclass Leaf < Base\nend\n",
+        ),
+        ("b.rb", "class Base\n  def run\n  end\nend\n"),
+    ]);
+    assert_eq!(depth_and_children(&analysis, "a.rb", "Base"), (1, 1));
+    assert_eq!(depth_and_children(&analysis, "b.rb", "Base"), (1, 1));
+    assert_eq!(depth_and_children(&analysis, "a.rb", "Leaf"), (2, 0));
+
+    let analysis = analyze(&[
+        (
+            "a.cs",
+            "namespace Shop\n{\n    class Root {}\n    partial class Base : Root {}\n}\n",
+        ),
+        (
+            "b.cs",
+            "namespace Shop;\n\npartial class Base\n{\n    void Run() {}\n}\n\nclass Leaf : Base {}\n",
+        ),
+        ("c.cs", "namespace Other;\n\nclass Base {}\n"),
+    ]);
+    assert_eq!(depth_and_children(&analysis, "a.cs", "Base"), (1, 1));
+    assert_eq!(depth_and_children(&analysis, "b.cs", "Base"), (1, 1));
+    assert_eq!(depth_and_children(&analysis, "b.cs", "Leaf"), (2, 0));
+    assert_eq!(depth_and_children(&analysis, "c.cs", "Base"), (0, 0));
+}
+
+#[test]
+fn test_rust_variants_and_associated_functions_do_not_couple_to_their_names() {
+    let source = "mod kinds {\n    pub enum Other { Q, W { x: u32 } }\n}\n\npub enum Kind { V0, V1 { x: u32 }, V2(u32) }\n\nimpl Kind {\n    pub fn own(&self) -> u32 {\n        match self {\n            Kind::V0 => 0,\n            Kind::V1 { x } => *x,\n            Self::V2(x) => *x + Self::zero(),\n        }\n    }\n\n    pub fn zero() -> u32 {\n        0\n    }\n}\n\npub struct User;\n\nimpl User {\n    pub fn other(other: &kinds::Other) -> u32 {\n        match other {\n            kinds::Other::Q => Vec::<u8>::new().len() as u32,\n            kinds::Other::W { x } => std::cmp::max(*x, String::new().len() as u32),\n        }\n    }\n}\n";
+    let analysis = analyze(&[("a.rs", source)]);
+    let kind = class(&analysis, "Kind");
+    assert_eq!(kind.coupled_classes, [] as [&str; 0]);
+    assert_eq!(kind.cbo, 0);
+    assert_eq!(class(&analysis, "User").coupled_classes, ["Other", "Vec"]);
+}
+
+#[test]
+fn test_a_static_field_connects_the_methods() {
+    let cases = [
+        ("a.php", "<?php\nclass St {\n    private static $n = 0;\n    public static function a() { self::$n++; }\n    public static function b() { return self::$n; }\n    public static function c() { return static::$n; }\n    public static function d() { return St::$n; }\n}\n", 4),
+        ("a.py", "class St:\n    n = 0\n\n    @classmethod\n    def a(cls):\n        cls.n += 1\n\n    @classmethod\n    def b(cls):\n        return cls.n\n\n    @staticmethod\n    def c():\n        return St.n\n\n    def d(self):\n        return self.n\n", 4),
+        ("a.cs", "class St\n{\n    static int n;\n    static void A() { n++; }\n    static int B() { return St.n; }\n}\n", 2),
+        ("A.java", "class St {\n    static int n;\n    static void a() { n++; }\n    static int b() { return St.n; }\n    int c() { return this.n; }\n}\n", 3),
+        ("a.cpp", "class St {\n    static int n;\n    static void a() { n++; }\n    static int b() { return St::n; }\n};\n", 2),
+        ("a.js", "class St {\n    static n = 0;\n    static a() { St.n++; }\n    static b() { return this.n; }\n}\n", 2),
+        ("a.ts", "class St {\n    static n = 0;\n    static a() { St.n++; }\n    static b() { return this.n; }\n}\n", 2),
+        ("a.rb", "class St\n  @@n = 0\n\n  def a\n    @@n += 1\n  end\n\n  def b\n    @@n\n  end\nend\n", 2),
+    ];
+    for (file, source, methods) in cases {
+        let analysis = analyze(&[(file, source)]);
+        let st = class(&analysis, "St");
+        assert_eq!(st.nom, methods, "{file}");
+        assert_eq!(st.lcom, 1, "{file}");
+        assert_eq!(st.nof, 1, "{file}: {:?}", st.fields);
+    }
+}
+
+/// The name of a different class is not the object itself.
+#[test]
+fn test_a_static_field_of_a_different_class_does_not_connect_the_methods() {
+    let python = "class St:\n    n = 0\n\n    def a(self):\n        return self.n\n\n    def b(self, cls):\n        return cls.n\n\n    def c(self):\n        return Other.n\n";
+    let analysis = analyze(&[("a.py", python)]);
+    assert_eq!(class(&analysis, "St").lcom, 3);
+    let java = "class St {\n    static int n;\n    static void a() { n++; }\n    static int b() { return Other.n; }\n}\n";
+    let analysis = analyze(&[("A.java", java)]);
+    assert_eq!(class(&analysis, "St").lcom, 2);
+}
+
+#[test]
+fn test_python_assignments_in_the_class_body_are_fields() {
+    let source = "class Row:\n    a = b = 0\n    c, (d, *e) = make()\n    name: str = ''\n\n    def run(self):\n        local = 1\n        return local\n";
+    let analysis = analyze(&[("a.py", source)]);
+    assert_eq!(
+        class(&analysis, "Row").fields,
+        ["a", "b", "c", "d", "e", "name"]
+    );
+}
+
+#[test]
+fn test_csharp_primary_constructor_parameter_connects_the_methods() {
+    for keyword in ["class", "struct"] {
+        let source = format!("{keyword} Pc(int x, int y)\n{{\n    int A() {{ return x; }}\n    int B() {{ return x + 1; }}\n    int C(int y) {{ return y; }}\n}}\n");
+        let analysis = analyze(&[("a.cs", &source)]);
+        let class = class(&analysis, "Pc");
+        assert_eq!(class.fields, ["x", "y"], "{keyword}");
+        // `C` reads its own parameter, not the parameter of the class.
+        assert_eq!(class.lcom, 2, "{keyword}");
+    }
 }
 
 #[test]

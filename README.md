@@ -98,12 +98,7 @@ omen stubs --gate warn
 <details>
 <summary><strong>Dead Code Detection</strong> - Code that exists but never runs</summary>
 
-Dead code includes:
-
-- Functions that are never called
-- Variables that are assigned but never used
-- Classes that are never instantiated
-- Code after a `return` statement that can never execute
+Omen finds the functions and the methods that no entry point reaches. It does not examine variables, classes, or the statements in a function.
 
 **Why it matters:** Dead code isn't just clutter. It confuses new developers who think it must be important. It increases build times and binary sizes. Worst of all, it can hide bugs - if someone "fixes" dead code thinking it runs, they've wasted time. [Romano et al. (2020)](https://ieeexplore.ieee.org/document/8370748) found that dead code is a strong predictor of other code quality problems.
 
@@ -504,6 +499,10 @@ The Chidamber-Kemerer (CK) metrics suite measures object-oriented design quality
 
 **LCOM (Lack of Cohesion)** is particularly important. Low LCOM means methods in a class use similar instance variables - the class is focused. High LCOM means the class is doing unrelated things and should probably be split.
 
+Two methods share a field also when they read it through the class: `cls.n` in Python, `self::$n` in PHP, or `Name.n` in Java, C#, JavaScript, and TypeScript. A parameter of a C# primary constructor and an assignment in the body of a Python class are fields. A Rust path such as `Kind::Empty` couples a class to `Kind`, and a class does not couple to itself.
+
+DIT and NOC follow each base type to its definition, with the imports of the file. Two classes with the same name are two classes, but a Ruby class that a file opens again and the parts of a C# partial class are one class. A base type that omen cannot find, or that can be more than one class, is a root of the inheritance tree.
+
 **Why it matters:** [Chidamber and Kemerer's 1994 paper](https://ieeexplore.ieee.org/document/295895) established these metrics as the foundation of OO quality measurement. [Basili et al. (1996)](https://ieeexplore.ieee.org/document/544352) validated them empirically, finding that WMC and CBO strongly correlate with fault-proneness. These metrics have been cited thousands of times and remain the standard for OO design analysis.
 
 > [!TIP]
@@ -569,7 +568,7 @@ For each flag, Omen reports:
 - **Flag key** - The identifier used in code
 - **Provider** - Which SDK is being used
 - **References** - All locations where the flag is checked
-- **Staleness** - When the flag was first and last modified (with git history)
+- **Staleness** - When a commit of `HEAD` first added a reference to the flag, and when a commit last added or removed one. The text of the key in a different place, such as a README file, does not count.
 
 **Custom providers:** For in-house feature flag systems, define custom tree-sitter queries in your `omen.toml`:
 
@@ -588,6 +587,8 @@ query = '''
     (simple_symbol) @flag_key))
 '''
 ```
+
+The capture `@flag_key` (or `@key`) is the key of the flag. A provider or a language that does not exist, a query that does not compile for each of its languages, and a query without that capture are errors.
 
 **Why it matters:** [Meinicke et al. (2020)](https://dl.acm.org/doi/10.1145/3379597.3387463) studied feature flags across open-source projects and found that flag ownership (the developer who introduces a flag also removes it) correlates with shorter flag lifespans, helping keep technical debt in check. [Rahman et al. (2018)](https://link.springer.com/article/10.1007/s10664-018-9639-0) studied Google Chrome's 12,000+ feature toggles and found that while they enable rapid releases and flexible deployment, they also introduce technical debt and additional maintenance burden. Regular flag audits prevent your codebase from becoming a maze of unused toggles.
 
@@ -880,7 +881,7 @@ Omen includes a Model Context Protocol (MCP) server that exposes all analyzers a
 - `complexity` - Cyclomatic and cognitive complexity
 - `satd` - Self-admitted technical debt detection
 - `stubs` - Incomplete/placeholder implementation detection (read-only; does not gate)
-- `deadcode` - Unused functions and variables
+- `deadcode` - Unused functions and methods
 - `churn` - Git file change frequency
 - `clones` - Code clones detection
 - `defect` - File-level defect probability (PMAT)

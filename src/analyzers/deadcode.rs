@@ -1,13 +1,12 @@
 //! Dead code detection analyzer.
 //!
-//! Finds unreachable/unused functions, variables, and classes using
+//! Finds the functions and the methods that no entry point reaches, using
 //! reference graph analysis.
 //!
 //! ## Limitations
 //!
-//! Currently only function definitions and usages are tracked.
-//! Variable declarations, class/struct definitions, module-level
-//! constants, and type aliases are not yet analyzed.
+//! The analyzer does not examine variables, classes, constants, type
+//! aliases, or the statements of a function.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -73,7 +72,7 @@ impl AnalyzerTrait for Analyzer {
     }
 
     fn description(&self) -> &'static str {
-        "Find unreachable/unused functions and variables"
+        "Find functions and methods that no code reaches"
     }
 
     fn analyze(&self, ctx: &AnalysisContext<'_>) -> Result<Self::Output> {
@@ -202,6 +201,11 @@ impl AnalyzerTrait for Analyzer {
         }
         for keys in keys_by_name.values_mut() {
             keys.sort();
+        }
+        for key in overrides_of_outside_types(&index.files) {
+            if let Some(def) = all_definitions.get_mut(&key) {
+                def.runtime_entry = true;
+            }
         }
 
         // Phase 3: Build the edges for reachability. An edge goes from the
@@ -663,6 +667,8 @@ fn collect_file_data(result: &parser::ParseResult, facts: &FileSymbols) -> FileD
         HashMap::new()
     };
 
+    let overrides = marked_overrides(result);
+
     // For Python, extract __all__, if __name__ calls, and decorators
     let python_ctx = if result.language == Language::Python {
         Some(extract_python_context(result))
@@ -693,7 +699,10 @@ fn collect_file_data(result: &parser::ParseResult, facts: &FileSymbols) -> FileD
             && func.name.ends_with('_')
             && (func.name.starts_with("__") == func.name.ends_with("__"))
             && (func.name.starts_with("__") || func.kind == SymbolKind::Method);
-        let runtime_entry = is_python_special_method || info.is_some_and(|i| i.runtime_entry);
+        let runtime_entry = is_python_special_method
+            || info.is_some_and(|i| i.runtime_entry)
+            || overrides.contains(&func.name_range.start_byte)
+            || is_called_by_name(func, result.language);
 
         // Apply Python-specific context
         if let Some(ref py_ctx) = python_ctx {
@@ -764,6 +773,251 @@ fn collect_file_data(result: &parser::ParseResult, facts: &FileSymbols) -> FileD
     collect_usages_and_calls(result, &mut fdc);
 
     fdc
+}
+
+/// The words of the signature of a definition. A keyword such as `static` is a word.
+fn has_word(symbol: &Symbol, word: &str) -> bool {
+    symbol
+        .signature
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|part| part == word)
+}
+
+/// The start bytes of the names of the methods that the source marks as
+/// overrides: `@Override` in Java, and `override` or an explicit interface in
+/// C# and TypeScript. The caller of such a method can have only the base type.
+fn marked_overrides(result: &parser::ParseResult) -> HashSet<usize> {
+    let method_kind = match result.language {
+        Language::Java | Language::CSharp => "method_declaration",
+        Language::TypeScript | Language::Tsx => "method_definition",
+        _ => return HashSet::new(),
+    };
+    let source = &result.source;
+    let is_mark = |child: tree_sitter::Node<'_>| match child.kind() {
+        "modifiers" => {
+            let mut cursor = child.walk();
+            let marked = child.named_children(&mut cursor).any(|annotation| {
+                annotation
+                    .child_by_field_name("name")
+                    .and_then(|name| name.utf8_text(source).ok())
+                    .is_some_and(|name| name == "Override" || name == "java.lang.Override")
+            });
+            marked
+        }
+        "modifier" => child.utf8_text(source) == Ok("override"),
+        "explicit_interface_specifier" | "override_modifier" => true,
+        _ => false,
+    };
+    let mut found = HashSet::new();
+    parser::walk_preorder(result.root_node(), |node| {
+        if node.kind() == method_kind {
+            let mut cursor = node.walk();
+            let marked = node.children(&mut cursor).any(is_mark);
+            if let Some(name) = node.child_by_field_name("name").filter(|_| marked) {
+                found.insert(name.start_byte());
+            }
+        }
+        parser::Walk::Children
+    });
+    found
+}
+
+/// The methods that the runtime or the standard library calls by a fixed
+/// name, and no base type or keyword shows it.
+fn runtime_methods(language: Language) -> &'static [&'static str] {
+    match language {
+        // The first methods override `Object`, and `@Override` is optional.
+        // The serialization calls the other methods, which are private.
+        Language::Java => &[
+            "toString",
+            "equals",
+            "hashCode",
+            "clone",
+            "finalize",
+            "readObject",
+            "writeObject",
+            "readObjectNoData",
+            "readResolve",
+            "writeReplace",
+        ],
+        // `foreach`, `await`, and a deconstruction find the method by its name.
+        Language::CSharp => &[
+            "GetEnumerator",
+            "GetAsyncEnumerator",
+            "GetAwaiter",
+            "Deconstruct",
+        ],
+        // A `for` statement over a range finds the method by its name.
+        Language::Cpp => &["begin", "end"],
+        Language::JavaScript | Language::Jsx | Language::TypeScript | Language::Tsx => &[
+            "toString",
+            "toLocaleString",
+            "toJSON",
+            "valueOf",
+            "then",
+            "connectedCallback",
+            "disconnectedCallback",
+            "attributeChangedCallback",
+            "adoptedCallback",
+            "formAssociatedCallback",
+            "formDisabledCallback",
+            "formResetCallback",
+            "formStateRestoreCallback",
+        ],
+        Language::Ruby => &[
+            "method_missing",
+            "respond_to_missing?",
+            "inherited",
+            "included",
+            "extended",
+            "prepended",
+            "method_added",
+            "method_removed",
+            "method_undefined",
+            "singleton_method_added",
+            "const_missing",
+            "initialize_copy",
+            "initialize_dup",
+            "initialize_clone",
+            "marshal_dump",
+            "marshal_load",
+        ],
+        _ => &[],
+    }
+}
+
+/// Tells if the runtime or a framework calls the function by its name, and no
+/// call site names it.
+///
+/// A template, a designer file, or a manifest names an event handler in a
+/// string. That is a convention of the browser frameworks, of Java, of C#,
+/// and of the C++ user interface libraries. In the other languages, the
+/// source that installs a handler names it.
+fn is_called_by_name(symbol: &Symbol, language: Language) -> bool {
+    let name = symbol.name.as_str();
+    let is_method = symbol.container.is_some();
+    // `onSave` and `on_save` are event names. `one` and `once` are not.
+    let is_event = |prefix: &str| {
+        name.strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with(|c: char| c == '_' || c.is_uppercase()))
+    };
+    let is_handler = name.ends_with("Handler") || name.ends_with("_handler") || name == "handler";
+    let by_convention = match language {
+        Language::JavaScript | Language::Jsx | Language::TypeScript | Language::Tsx => {
+            is_event("on") || is_handler
+        }
+        Language::Java => is_method && is_event("on"),
+        Language::CSharp => is_method && (is_event("On") || is_handler || name == "Handle"),
+        Language::Cpp => is_method && (is_event("on") || is_event("On")),
+        _ => false,
+    };
+    let by_syntax = match language {
+        // A destructor, an operator, and a conversion have no call that names them.
+        Language::Cpp => {
+            name.starts_with('~')
+                || name.strip_prefix("operator").is_some_and(|rest| {
+                    !rest.starts_with(|c: char| c == '_' || c.is_alphanumeric())
+                })
+                || has_word(symbol, "override")
+                || has_word(symbol, "final")
+        }
+        Language::CSharp => name.starts_with('~'),
+        Language::JavaScript | Language::Jsx | Language::TypeScript | Language::Tsx => {
+            name.starts_with("[Symbol.")
+        }
+        Language::Php => name.starts_with("__"),
+        _ => false,
+    };
+    by_convention || by_syntax || is_method && runtime_methods(language).contains(&name)
+}
+
+/// The keys of the methods that can override a member of a type outside the
+/// repository. That type, for example `Runnable`, `IDisposable`, or
+/// `HTMLElement`, can call the method, and omen cannot read it. A type has
+/// such a base when a name in its bases, or in the bases of its bases, is not
+/// a type of the repository.
+fn overrides_of_outside_types(files: &[FileSymbols]) -> Vec<SharedStr> {
+    let applies = |language: Language| {
+        matches!(
+            language,
+            Language::Java
+                | Language::CSharp
+                | Language::Cpp
+                | Language::JavaScript
+                | Language::Jsx
+                | Language::TypeScript
+                | Language::Tsx
+        )
+    };
+    let files: Vec<&FileSymbols> = files
+        .iter()
+        .filter(|facts| applies(facts.language))
+        .collect();
+    // A type and its name. The key has the group of languages of the name.
+    let types = || {
+        files.iter().flat_map(|facts| {
+            let group = language_group(facts.language);
+            facts
+                .symbols
+                .iter()
+                .filter(|symbol| !symbol.is_callable())
+                .map(move |symbol| (group, symbol))
+        })
+    };
+    let known: HashSet<(u8, &str)> = types()
+        .map(|(group, symbol)| (group, symbol.name.as_str()))
+        .collect();
+    let mut derived: HashMap<(u8, String), Vec<&str>> = HashMap::new();
+    for (group, symbol) in types() {
+        for supertype in &symbol.supertypes {
+            let (_, base) = crate::index::calls::split_type(supertype);
+            // Each type has the members of `Object`, and they are not a
+            // reason to keep a different method.
+            if !["", "Object", "object"].contains(&base.as_str()) {
+                derived.entry((group, base)).or_default().push(&symbol.name);
+            }
+        }
+    }
+    let mut pending: Vec<(u8, String)> = derived
+        .keys()
+        .filter(|(group, base)| !known.contains(&(*group, base.as_str())))
+        .cloned()
+        .collect();
+    let mut outside: HashSet<(u8, &str)> = HashSet::new();
+    while let Some(base) = pending.pop() {
+        for name in derived.get(&base).into_iter().flatten() {
+            if outside.insert((base.0, name)) {
+                pending.push((base.0, name.to_string()));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for facts in files {
+        let group = language_group(facts.language);
+        for (symbol, link) in facts.symbols.iter().zip(&facts.link_facts) {
+            let in_outside_type = symbol.is_callable()
+                && link
+                    .container_path
+                    .last()
+                    .is_some_and(|container| outside.contains(&(group, container.as_str())));
+            if in_outside_type && can_override(symbol, facts.language) {
+                found.push(symbol.key.clone());
+            }
+        }
+    }
+    found
+}
+
+/// Tells if the modifiers of a method permit that it overrides a member of a
+/// type outside the repository. In Java and C#, such a method is `public` or
+/// `protected`. C++ code marks the method with `virtual`.
+fn can_override(symbol: &Symbol, language: Language) -> bool {
+    let has = |word: &str| has_word(symbol, word);
+    match language {
+        Language::Java | Language::CSharp => (has("public") || has("protected")) && !has("static"),
+        Language::Cpp => has("virtual"),
+        _ => !has("private") && !has("static") && !symbol.name.starts_with('#'),
+    }
 }
 
 /// Info about a Rust function extracted from the AST.
@@ -1391,6 +1645,41 @@ fn collect_usages_and_calls(result: &parser::ParseResult, fdc: &mut FileDeadCode
             }
         }
 
+        // A Go method expression `(*S).run` and the callee of the C++ call
+        // `a.convert<int>()` name a method.
+        let names_a_method = kind == "field_identifier"
+            && ancestors.last().is_some_and(|parent| match lang {
+                Language::Go => {
+                    parent.kind() == "selector_expression"
+                        && parent
+                            .child_by_field_name("operand")
+                            .is_some_and(|operand| operand.kind() == "parenthesized_expression")
+                }
+                Language::Cpp => parent.kind() == "template_method",
+                _ => false,
+            });
+        if names_a_method {
+            if let Ok(name) = node.utf8_text(source) {
+                fdc.usages.insert(name.to_string());
+                let (caller, module_scope) = match &current_function {
+                    Some(caller) => (caller.clone(), from_module_scope),
+                    None => (MODULE_SCOPE.to_string(), true),
+                };
+                value_uses.insert((caller, name.to_string(), module_scope, false));
+            }
+        }
+
+        // The body of a C macro is one text. The macro can expand in each
+        // file, thus its names are uses at module scope.
+        if matches!(lang, Language::C | Language::Cpp)
+            && matches!(kind, "preproc_def" | "preproc_function_def")
+        {
+            for name in macro_body_names(node, source) {
+                fdc.usages.insert(name.to_string());
+                value_uses.insert((MODULE_SCOPE.to_string(), name.to_string(), true, true));
+            }
+        }
+
         // `Util.replacer` reads the function `replacer` as a property.
         if kind == "property_identifier" && is_read_as_property(&node, &ancestors) {
             if let Ok(name) = node.utf8_text(source) {
@@ -1433,6 +1722,53 @@ fn collect_usages_and_calls(result: &parser::ParseResult, fdc: &mut FileDeadCode
             ancestors.pop();
         }
     }
+}
+
+/// The names in the body of a C macro: the identifiers that are not in a
+/// string or a comment, and that are not parameters of the macro.
+fn macro_body_names<'a>(definition: tree_sitter::Node<'_>, source: &'a [u8]) -> BTreeSet<&'a str> {
+    let text = |node: tree_sitter::Node<'_>| -> &'a str {
+        std::str::from_utf8(&source[node.byte_range()]).unwrap_or("")
+    };
+    let mut names = BTreeSet::new();
+    let Some(body) = definition.child_by_field_name("value").map(text) else {
+        return names;
+    };
+    let mut rest = body;
+    while let Some(first) = rest.chars().next() {
+        let length = if first.is_alphabetic() || first == '_' {
+            let is_part = |c: char| c.is_alphanumeric() || c == '_';
+            let end = rest.find(|c| !is_part(c)).unwrap_or(rest.len());
+            names.insert(&rest[..end]);
+            end
+        } else if first.is_ascii_digit() {
+            // `0xab` and `10UL` have letters that are not a name.
+            let is_part = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
+            rest.find(|c| !is_part(c)).unwrap_or(rest.len())
+        } else if first == '"' || first == '\'' {
+            let mut escaped = false;
+            let end = rest[1..].char_indices().find(|(_, c)| {
+                let ends = *c == first && !escaped;
+                escaped = *c == '\\' && !escaped;
+                ends
+            });
+            end.map_or(rest.len(), |(at, _)| at + 2)
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            comment.find("*/").map_or(rest.len(), |at| at + 4)
+        } else if rest.starts_with("//") {
+            rest.len()
+        } else {
+            first.len_utf8()
+        };
+        rest = &rest[length..];
+    }
+    if let Some(parameters) = definition.child_by_field_name("parameters") {
+        let mut cursor = parameters.walk();
+        for parameter in parameters.named_children(&mut cursor) {
+            names.remove(text(parameter));
+        }
+    }
+    names
 }
 
 /// The keys of a serde attribute whose string is the path of a function. For `with`, the
@@ -1787,6 +2123,10 @@ fn is_definition_context(
 ) -> bool {
     if let Some(parent) = ancestors.last() {
         let parent_kind = parent.kind();
+        // The parameters of a C macro are not uses.
+        if parent_kind == "preproc_params" {
+            return true;
+        }
         // C and C++ put the name of a function in a declarator.
         if parent_kind == "function_declarator"
             && parent
@@ -1975,12 +2315,7 @@ fn is_nameable_from_other_files(
     exported: bool,
     visibility: &str,
 ) -> bool {
-    let has_word = |word: &str| {
-        symbol
-            .signature
-            .split(|c: char| !c.is_alphanumeric() && c != '_')
-            .any(|part| part == word)
-    };
+    let has_word = |word: &str| has_word(symbol, word);
     if has_word("pub") {
         return true;
     }
@@ -2246,20 +2581,6 @@ fn is_entry_point(name: &str, def: &Definition) -> bool {
         }
     }
 
-    // HTTP handlers
-    if name.ends_with("Handler")
-        || name.ends_with("handler")
-        || name == "ServeHTTP"
-        || name == "Handle"
-    {
-        return true;
-    }
-
-    // Event handlers
-    if name.starts_with("On") || name.starts_with("on") || name.starts_with("Handle") {
-        return true;
-    }
-
     // Exported symbols in Go/Rust are often entry points
     if def.exported {
         return true;
@@ -2354,7 +2675,9 @@ struct Definition {
     /// site names it. A Rust function with `#[ctor]`, with `#[no_mangle]`,
     /// or with a foreign ABI is such a definition, and a Python special
     /// method is one. A Rust function for which the author permits the lint
-    /// `dead_code` is one too, as it is for the compiler.
+    /// `dead_code` is one too, as it is for the compiler. For the other
+    /// languages, see `marked_overrides`, `is_called_by_name`, and
+    /// `overrides_of_outside_types`.
     runtime_entry: bool,
     /// Attributes on this definition (e.g., "test", "tokio::test", "bench")
     attributes: Vec<String>,
@@ -2376,8 +2699,9 @@ struct CallReference {
     /// function. Structural rather than a reserved caller name, which a
     /// property binding could otherwise collide with.
     from_module_scope: bool,
-    /// The name is a token of a Rust macro call. The syntax does not show if
-    /// a receiver or a path comes before it.
+    /// The name is a token of a Rust macro call or of the body of a C macro.
+    /// The syntax does not show if a receiver or a path comes before it, and
+    /// the body of a C macro can name a definition of a different file.
     in_macro_tokens: bool,
 }
 
@@ -3729,31 +4053,6 @@ func RegisterConductorServiceServer() {
     }
 
     #[test]
-    fn test_handler_patterns_are_entry_points() {
-        let base_def = Definition {
-            key: SharedStr::default(),
-            nameable_from_other_files: false,
-            is_free_function: false,
-            name: "".to_string(),
-            kind: "function".to_string(),
-            file: "handler.go".to_string(),
-            line: 1,
-            end_line: 10,
-            visibility: "private".to_string(),
-            exported: false,
-            test_role: TestRole::None,
-            runtime_entry: false,
-            attributes: vec![],
-            is_trait_impl: false,
-        };
-
-        assert!(is_entry_point("myHandler", &base_def));
-        assert!(is_entry_point("ServeHTTP", &base_def));
-        assert!(is_entry_point("OnClick", &base_def));
-        assert!(is_entry_point("HandleRequest", &base_def));
-    }
-
-    #[test]
     fn test_confidence_reduces_for_test_files() {
         let test_def = Definition {
             key: SharedStr::default(),
@@ -4123,6 +4422,162 @@ mod index_tests {
             .collect();
         names.sort();
         names
+    }
+
+    /// The handlers of a Go server are method values, also under more than
+    /// one wrapper.
+    #[test]
+    fn test_go_handlers_that_a_mux_registers_are_alive() {
+        let server = "package admin\n\nimport \"net/http\"\n\ntype API struct{}\n\nfunc (a *API) authenticate(next http.Handler) http.Handler { return next }\n\nfunc (a *API) csrf(next http.Handler) http.Handler { return next }\n\nfunc (a *API) Routes() http.Handler {\n\tmux := http.NewServeMux()\n\tmux.Handle(\"POST /api/api-keys\", a.authenticate(a.csrf(http.HandlerFunc(a.handleCreateAPIKey))))\n\tmux.Handle(\"PATCH /api/api-keys/{id}\", a.authenticate(a.csrf(http.HandlerFunc(a.handleUpdateAPIKey))))\n\tmux.HandleFunc(\"GET /api/api-keys\", a.handleList)\n\treturn mux\n}\n";
+        let handlers = "package admin\n\nimport \"net/http\"\n\nfunc (a *API) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) { a.store() }\n\nfunc (a *API) handleUpdateAPIKey(w http.ResponseWriter, r *http.Request) {}\n\nfunc (a *API) handleList(w http.ResponseWriter, r *http.Request) {}\n\nfunc (a *API) handleForgotten(w http.ResponseWriter, r *http.Request) {}\n\nfunc (a *API) store() {}\n";
+        let dead = dead_names(&[
+            ("internal/admin/server.go", server),
+            ("internal/admin/api_keys.go", handlers),
+        ]);
+        assert_eq!(dead, ["handleForgotten"]);
+    }
+
+    /// The runtime or a library calls these methods, and no call site names
+    /// them. The definitions that they call are alive too.
+    #[test]
+    fn test_a_method_that_the_runtime_calls_is_alive_in_each_language() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "Money.java",
+                "class Money extends Base {\n  public static void main(String[] a) { System.out.println(new Money()); }\n  @Override public String toString() { return fmt(); }\n  private String fmt() { return \"\"; }\n  @java.lang.Override protected void area() {}\n  private void readObject(java.io.ObjectInputStream in) {}\n  public int hashCode() { return 1; }\n  public void unusedPublic() {}\n  private void unusedOne() {}\n}\nclass Base {}\n",
+                &["unusedOne", "unusedPublic"],
+            ),
+            (
+                "Job.java",
+                "class Job implements Comparable<Job> {\n  public static void main(String[] a) { sort(new Job()); }\n  public int compareTo(Job o) { return helper(); }\n  int helper() { return 0; }\n  private void unusedOne() {}\n  public static void unusedTwo() {}\n}\nclass Sub extends Job {\n  public void run() {}\n}\n",
+                &["unusedOne", "unusedTwo"],
+            ),
+            (
+                "M.cs",
+                "using System;\nclass M : Plain { static void Main() { using (var s = new Res()) { Console.WriteLine(s); } } public void UnusedTwo() {} }\nclass Plain {}\nclass Res : IDisposable, IShape {\n  public void Dispose() { Clean(); }\n  private void Clean() {}\n  public override string ToString() { return \"\"; }\n  void IShape.Draw() {}\n  ~Res() { Finish(); }\n  void Finish() {}\n  private void UnusedOne() {}\n}\ninterface IShape { void Draw(); }\n",
+                &["UnusedOne", "UnusedTwo"],
+            ),
+            (
+                "m.cpp",
+                "class File {\npublic:\n  ~File() { close_it(); }\n  bool operator<(const File& o) const { return less(); }\n  operator bool() const { return ok(); }\n  int* begin() { return 0; }\n  int* end() { return 0; }\n  void unusedOne() {}\n  void operatorCount() {}\nprivate:\n  void close_it() {}\n  bool less() const { return true; }\n  bool ok() const { return true; }\n};\nclass Window : public QWidget {\nprotected:\n  void paintEvent(int e) override { draw(); }\n  virtual void closeEvent(int e) {}\n  void draw() {}\n  void unusedTwo() {}\n};\nint main() { File f; File g; for (int i : f) {} Window w; return f < g; }\n",
+                &["operatorCount", "unusedOne", "unusedTwo"],
+            ),
+            (
+                "a.js",
+                "class Badge extends HTMLElement {\n  connectedCallback() { this.draw(); }\n  formatLabel() {}\n  draw() {}\n  #unusedOne() {}\n}\ncustomElements.define('x-badge', Badge);\nclass Money {\n  toString() { return fmt(); }\n  toJSON() { return 1; }\n  unusedTwo() {}\n}\nfunction fmt() {}\nconsole.log(`${new Money()}`);\n",
+                &["#unusedOne", "unusedTwo"],
+            ),
+            (
+                "a.ts",
+                "class Badge extends HTMLElement {\n  connectedCallback() { this.draw(); }\n  render() {}\n  private draw() {}\n  private unusedOne() {}\n}\ncustomElements.define('x-badge', Badge);\nclass Money extends Base {\n  valueOf() { return 1; }\n  override area() { return 1; }\n  unusedTwo() {}\n}\nclass Base {}\nconsole.log(+new Money());\n",
+                &["unusedOne", "unusedTwo"],
+            ),
+            (
+                "a.rb",
+                "class A\n  def run; end\n\n  private\n\n  def method_missing(name)\n    other\n  end\n\n  def respond_to_missing?(name, all)\n    true\n  end\n\n  def other; end\n  def unused_one; end\nend\n",
+                &["unused_one"],
+            ),
+            (
+                "a.php",
+                "<?php\nclass A {\n  private function __clone() { $this->other(); }\n  private function other() {}\n  private function unusedOne() {}\n}\n",
+                &["unusedOne"],
+            ),
+        ];
+        for (name, text, expected) in cases {
+            assert_eq!(dead_names(&[(name, text)]), *expected, "{name}");
+        }
+    }
+
+    /// A template or a designer file names an event handler only in some
+    /// languages. A name that has only the letters of the prefix is not one.
+    #[test]
+    fn test_event_handler_names_are_alive_only_where_a_framework_calls_them() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "m.go",
+                "package main\nfunc main() {}\nfunc one() {}\nfunc onSave() {}\nfunc saveHandler() {}\nfunc panhandler() {}\n",
+                &["onSave", "one", "panhandler", "saveHandler"],
+            ),
+            (
+                "m.rs",
+                "fn main() {}\nfn one() {}\nfn on_save() {}\nfn save_handler() {}\n",
+                &["on_save", "one", "save_handler"],
+            ),
+            (
+                "m.py",
+                "def _once_more():\n    pass\n\ndef _save_handler():\n    pass\n",
+                &["_once_more", "_save_handler"],
+            ),
+            (
+                "m.js",
+                "function one() {}\nfunction onSave() {}\nfunction saveHandler() {}\nfunction panhandler() {}\n",
+                &["one", "panhandler"],
+            ),
+            (
+                "m.ts",
+                "class Form {\n  once() {}\n  onSave() {}\n  saveHandler() {}\n}\nnew Form();\n",
+                &["once"],
+            ),
+            (
+                "M.java",
+                "class M {\n  void one() {}\n  void onSave() {}\n  void saveHandler() {}\n}\n",
+                &["one", "saveHandler"],
+            ),
+            (
+                "M.cs",
+                "class M {\n  void One() {}\n  void Once() {}\n  void OnSave() {}\n  void SaveHandler() {}\n  void Handle() {}\n  void HandleIt() {}\n}\n",
+                &["HandleIt", "Once", "One"],
+            ),
+            (
+                "m.cpp",
+                "static void on_free() {}\nclass M {\n  void one() {}\n  void on_save_clicked() {}\n  void OnPaint() {}\n};\nint main() { return 0; }\n",
+                &["on_free", "one"],
+            ),
+            (
+                "m.c",
+                "static void one(void) {}\nstatic void on_save(void) {}\nstatic void save_handler(void) {}\nint main(void) { return 0; }\n",
+                &["on_save", "one", "save_handler"],
+            ),
+            (
+                "m.rb",
+                "class M\n  private\n\n  def one; end\n  def on_save; end\nend\n",
+                &["on_save", "one"],
+            ),
+            (
+                "m.php",
+                "<?php\nclass M {\n  private function one() {}\n  private function onSave() {}\n}\n",
+                &["onSave", "one"],
+            ),
+        ];
+        for (name, text, expected) in cases {
+            assert_eq!(dead_names(&[(name, text)]), *expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn test_a_name_in_the_body_of_a_macro_is_a_use() {
+        for (name, text) in [
+            ("m.c", "#define HELP(value) helper(value) + 0xfeL /* unused_comment */\n#define NAME \"unused_text\"\nstatic int helper(int x) { return deeper(x); }\nstatic int deeper(int x) { return x; }\nstatic int value(void) { return 0; }\nstatic int unused_comment(void) { return 0; }\nstatic int unused_text(void) { return 0; }\nint main(void) { return HELP(1); }\n"),
+            ("m.cpp", "#define HELP(value) helper(value) // unused_comment\n#define NAME \"\\\"unused_text\"\nstatic int deeper(int x) { return x; }\nstatic int helper(int x) { return deeper(x); }\nstatic int value() { return 0; }\nstatic int unused_comment() { return 0; }\nstatic int unused_text() { return 0; }\nint main() { return HELP(1); }\n"),
+        ] {
+            let dead = dead_names(&[(name, text)]);
+            assert_eq!(dead, ["unused_comment", "unused_text", "value"], "{name}");
+        }
+        // The macro of a header can name a static function of each file that
+        // includes the header.
+        let dead = dead_names(&[
+            ("run.h", "#define RUN() helper()\n"),
+            ("m.c", "#include \"run.h\"\nstatic int helper(void) { return 0; }\nstatic int unused_one(void) { return 0; }\nint main(void) { return RUN(); }\n"),
+        ]);
+        assert_eq!(dead, ["unused_one"]);
+    }
+
+    #[test]
+    fn test_a_method_expression_and_a_template_method_call_are_uses() {
+        let go = "package main\n\ntype S struct{}\n\nfunc (s *S) expr() {}\nfunc (s S) value() {}\nfunc (s *S) unusedOne() {}\n\nfunc apply(f func(*S)) { f(&S{}) }\n\nfunc main() {\n\tapply((*S).expr)\n\tf := S.value\n\tf(S{})\n}\n";
+        assert_eq!(dead_names(&[("m.go", go)]), ["unusedOne"]);
+        let cpp = "class A {\npublic:\n  template <typename T> T conv() { return T(); }\n  template <typename T> T down() { return T(); }\n  template <typename T> T unusedOne() { return T(); }\n};\nint main() {\n  A a;\n  A* p = &a;\n  return a.conv<int>() + p->down<int>();\n}\n";
+        assert_eq!(dead_names(&[("m.cpp", cpp)]), ["unusedOne"]);
     }
 
     #[test]
