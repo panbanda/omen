@@ -331,7 +331,8 @@ impl AnalyzerTrait for Analyzer {
             .collect();
 
         // The highest risk score is first. Of two commits with the same
-        // score, the newer one is first. The hash breaks a tie.
+        // score, the newer one is first, and a commit without a date is last.
+        // The hash breaks a tie.
         commit_risks.sort_by(|a, b| {
             b.risk_score
                 .total_cmp(&a.risk_score)
@@ -417,7 +418,7 @@ struct CommitFeatures {
     commit_hash: String,
     author: String,
     message: String,
-    timestamp: Timestamp,
+    timestamp: Option<Timestamp>,
     is_fix: bool,
     is_automated: bool,
     entropy: f64,
@@ -477,7 +478,10 @@ pub struct CommitRisk {
     pub commit_hash: String,
     pub author: String,
     pub message: String,
-    pub timestamp: Timestamp,
+    /// The date of the author. It is absent for a commit without a date. See
+    /// `crate::git::commit_date`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<Timestamp>,
     pub risk_score: f64,
     pub risk_level: RiskLevel,
     pub contributing_factors: HashMap<String, f64>,
@@ -636,7 +640,6 @@ fn commits_to_raw_commits(commits: &[crate::git::Commit]) -> Result<Vec<RawCommi
     let mut raw_commits = Vec::new();
 
     for commit in commits {
-        let timestamp = Timestamp::from_second(commit.timestamp).ok();
         let message = truncate_message(&commit.message);
 
         let mut lines_per_file: HashMap<String, i32> = HashMap::new();
@@ -662,7 +665,7 @@ fn commits_to_raw_commits(commits: &[crate::git::Commit]) -> Result<Vec<RawCommi
                 commit_hash: commit.sha.clone(),
                 author: commit.author.clone(),
                 message: message.clone(),
-                timestamp: timestamp.unwrap_or_else(Timestamp::now),
+                timestamp: crate::git::commit_date(commit.timestamp),
                 is_fix: is_bug_fix_commit(&commit.message),
                 is_automated: is_automated_commit(&message),
                 entropy,
@@ -705,7 +708,7 @@ fn parse_git_log(output: &str) -> Result<Vec<RawCommit>> {
             if parts.len() >= 4 {
                 let hash = parts[0].to_string();
                 let author = parts[1].to_string();
-                let timestamp = parts[2].parse().unwrap_or_else(|_| Timestamp::now());
+                let timestamp = parts[2].parse().ok();
                 let message = truncate_message(parts[3]);
 
                 current = Some(RawCommit {

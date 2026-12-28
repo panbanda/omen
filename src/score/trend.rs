@@ -13,7 +13,7 @@ use crate::config::Config;
 use crate::core::{
     AnalysisContext, Analyzer as AnalyzerTrait, ContentSource, Error, FileSet, Result, TreeSource,
 };
-use crate::git::{Commit, GitRepo};
+use crate::git::{commit_date, Commit, GitRepo};
 use crate::report::{ComponentTrendStats, TrendData, TrendPoint};
 
 use super::Analyzer as ScoreAnalyzer;
@@ -35,9 +35,9 @@ pub fn analyze_trend(
     let Some(anchor) = repo.head_commit_time()? else {
         return Ok(TrendData::default());
     };
-    let Ok(anchor) = Timestamp::from_second(anchor) else {
-        return Ok(TrendData::default());
-    };
+    // The anchor is the upper limit of the window. A revision without a date is
+    // after each date.
+    let anchor = commit_date(anchor).unwrap_or(Timestamp::MAX);
 
     // Parse the "since" parameter to determine how far back to go
     let start_time = parse_since_to_datetime(since, anchor)?;
@@ -48,7 +48,9 @@ pub fn analyze_trend(
     } else {
         Some(since)
     };
-    let commits = repo.log(since_arg, None, None)?;
+    let mut commits = repo.log(since_arg, None, None)?;
+    // A commit without a date has no place in the trend.
+    commits.retain(|commit| commit_date(commit.commit_time).is_some());
 
     // Sample across the span the repository actually covers. Using `now` as the
     // window end would stretch the grid over commit-less time (for `--since all`
@@ -249,8 +251,8 @@ fn trend_window(
     let first = commits.iter().map(|c| c.commit_time).min()?;
     let last = commits.iter().map(|c| c.commit_time).max()?;
 
-    let start = Timestamp::from_second(first).ok()?.max(since);
-    let end = Timestamp::from_second(last).ok()?.min(anchor);
+    let start = commit_date(first)?.max(since);
+    let end = commit_date(last)?.min(anchor);
 
     if end < start {
         return None;

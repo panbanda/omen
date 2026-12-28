@@ -62,6 +62,7 @@ new behaviour, and the necessary change in a client.
 |---|---|---|---|
 | `-p` with a directory of a repository | `hotspot`, `defect`, `temporal`, `ownership`, `changes`, and `score trend` gave empty or incorrect results. | The history of that directory, with paths relative to it. | None. |
 | A renamed file in `churn`, `hotspot`, `defect`, `temporal`, `changes`, and `diff` | The history started at the rename. | The history includes the changes before the rename. | None. |
+| A commit with a time at the end of the year 9999 or later | `changes`, `churn`, and `score trend` gave that date. | `timestamp` of the commit in `changes` is absent. `first_commit` and `last_commit` of `churn`, and the points of `score trend`, use the commits that have a date. `anchor_date` is `null` when `HEAD` has no date. | Accept an absent `timestamp`. |
 | The author names of the history | The names of the commits. | The names of the `.mailmap`. | None. |
 | `ownership` with changes that are not in a commit | The author `Not Committed Yet` had those lines. | The lines of `HEAD`. `summary.files_without_blame` counts the files for which git gives an error. | None. |
 | An automated commit in `changes` | It could have a high risk, and it moved the percentiles. | It always has a low risk. | None. |

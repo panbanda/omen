@@ -110,6 +110,14 @@ impl GitLogData {
     }
 }
 
+/// The date of a commit time in seconds, or `None` for a time that is out of
+/// the range of `jiff::Timestamp`, which stops one day before the end of the
+/// year 9999. Git accepts such a time, and it is an error of a person or of a
+/// tool. A different date, such as the date of the run, would be a guess.
+pub fn commit_date(seconds: i64) -> Option<jiff::Timestamp> {
+    jiff::Timestamp::from_second(seconds).ok()
+}
+
 /// The churn window an analyzer actually used.
 ///
 /// Emitted so an empty window reads as "no data" rather than as "nothing to
@@ -119,7 +127,7 @@ pub struct ChurnWindow {
     /// Window width in days. `None` means all of history.
     pub days: Option<u32>,
     /// Date of the revision the window ends at (RFC 3339), or `None` when the
-    /// repository has no commits.
+    /// repository has no commits or the revision has no date (`commit_date`).
     pub anchor_date: Option<String>,
     /// Commits the window actually matched.
     pub commits_matched: usize,
@@ -165,9 +173,7 @@ impl ChurnWindow {
     ) -> Self {
         Self {
             days: (days != u32::MAX).then_some(days),
-            anchor_date: anchor
-                .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
-                .map(crate::core::rfc3339),
+            anchor_date: anchor.and_then(commit_date).map(crate::core::rfc3339),
             commits_matched,
             history_complete,
             history_note: (!history_complete).then(|| SHALLOW_WINDOW_NOTE.to_string()),

@@ -37,15 +37,17 @@ impl TestRepo {
     /// Runs git and gives its output. The date is one day later in each call
     /// of `commit`.
     pub fn git(&self, args: &[&str]) -> String {
-        let date = format!(
-            "@{} +0000",
-            1_704_067_200 + self.days.load(Ordering::Relaxed) * 86_400
-        );
+        let date = 1_704_067_200 + self.days.load(Ordering::Relaxed) * 86_400;
+        self.git_at(args, date, date)
+    }
+
+    /// Runs git with an author date and a committer date, in seconds.
+    fn git_at(&self, args: &[&str], author: i64, committer: i64) -> String {
         let output = Command::new("git")
             .args(args)
             .current_dir(self.path())
-            .env("GIT_AUTHOR_DATE", &date)
-            .env("GIT_COMMITTER_DATE", &date)
+            .env("GIT_AUTHOR_DATE", format!("@{author} +0000"))
+            .env("GIT_COMMITTER_DATE", format!("@{committer} +0000"))
             .output()
             .expect("git runs");
         assert!(
@@ -68,6 +70,13 @@ impl TestRepo {
         self.days.fetch_add(1, Ordering::Relaxed);
         self.git(&["add", "-A"]);
         self.git(&["commit", "-q", "--allow-empty", "-m", message]);
+        self.git(&["rev-parse", "HEAD"])
+    }
+
+    /// Commits each change of the working tree with the given dates, in seconds.
+    pub fn commit_at(&self, message: &str, author: i64, committer: i64) -> String {
+        self.git(&["add", "-A"]);
+        self.git_at(&["commit", "-q", "-m", message], author, committer);
         self.git(&["rev-parse", "HEAD"])
     }
 

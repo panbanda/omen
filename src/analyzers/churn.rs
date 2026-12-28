@@ -118,7 +118,7 @@ fn commits_to_file_metrics(commits: &[crate::git::Commit]) -> HashMap<String, Fi
 
     for commit in commits {
         let author = commit.author.clone();
-        let timestamp = Timestamp::from_second(commit.timestamp).ok();
+        let timestamp = crate::git::commit_date(commit.timestamp);
 
         for file_change in &commit.files {
             let path_str = file_change.path.to_string_lossy().to_string();
@@ -455,6 +455,8 @@ pub struct FileMetrics {
     #[serde(rename = "deletions")]
     pub lines_deleted: u32,
     pub churn_score: f64,
+    /// The date of the first commit and of the last commit that have a date.
+    /// See `crate::git::commit_date`.
     pub first_commit: Option<Timestamp>,
     pub last_commit: Option<Timestamp>,
     #[serde(skip_serializing_if = "is_zero_u32")]

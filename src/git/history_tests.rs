@@ -592,3 +592,73 @@ fn an_automated_commit_has_a_low_risk_in_each_window() {
         }
     }
 }
+
+/// The second after which `jiff` has no date, and a date that git accepts.
+const DATES_THAT_ARE_TOO_LARGE: [i64; 2] = [253_402_300_799, 300_000_000_000];
+
+#[test]
+fn a_commit_with_a_date_that_is_too_large_has_no_date() {
+    let repo = TestRepo::new();
+    let day = 1_704_067_200;
+    repo.write("a.py", &lines(10));
+    repo.commit_at("feat: start", 1000, day);
+    for (step, author) in DATES_THAT_ARE_TOO_LARGE.into_iter().enumerate() {
+        repo.write("a.py", &lines(11 + step));
+        repo.commit_at("feat: far", author, day + step as i64);
+    }
+
+    let analyze = || repo.analyze(&changes::Analyzer::new().with_days(365), "");
+    let result = analyze();
+    let commits = result["commits"].as_array().unwrap();
+    assert_eq!(commits.len(), 3);
+    for commit in commits {
+        if commit["message"] == "feat: start" {
+            assert_eq!(commit["timestamp"], "1970-01-01T00:16:40Z");
+        } else {
+            assert!(commit.get("timestamp").is_none(), "{commit}");
+        }
+    }
+    assert_eq!(analyze()["commits"], result["commits"]);
+    // The analysis of the JSON reads its own output.
+    let parsed: changes::Analysis = serde_json::from_value(result.clone()).unwrap();
+    assert_eq!(parsed.commits.len(), 3);
+
+    // Such a commit counts, but the dates of the file come from the others.
+    let file = &repo.churn("")["files"][0];
+    assert_eq!(file["commits"], 3);
+    assert_eq!(file["first_commit"], "1970-01-01T00:16:40Z");
+    assert_eq!(file["last_commit"], "1970-01-01T00:16:40Z");
+    assert_eq!(file["days_active"], 1);
+}
+
+#[test]
+fn a_trend_has_the_commits_that_have_a_date() {
+    let repo = TestRepo::new();
+    let day = 86_400;
+    let start = 1_704_067_200;
+    for step in 0..3 {
+        let source = format!("def run():\n    return {step}\n");
+        repo.write("a.py", &source);
+        repo.commit_at("feat: change", start, start + step * day);
+    }
+    repo.write("a.py", "def run():\n    return 9\n");
+    repo.commit_at("feat: far", start, DATES_THAT_ARE_TOO_LARGE[1]);
+
+    let trend = crate::score::analyze_trend(
+        repo.path(),
+        &Config::default(),
+        "all",
+        crate::cli::TrendPeriod::Daily,
+        None,
+    )
+    .unwrap();
+    let dates: Vec<&str> = trend
+        .points
+        .iter()
+        .map(|point| point.date.as_str())
+        .collect();
+    assert_eq!(dates, ["2024-01-01", "2024-01-02", "2024-01-03"]);
+    let window = repo.churn("")["churn_window"].clone();
+    assert_eq!(window["anchor_date"], Value::Null);
+    assert_eq!(window["commits_matched"], 4);
+}
