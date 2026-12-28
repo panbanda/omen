@@ -4125,6 +4125,19 @@ mod index_tests {
         names
     }
 
+    /// The handlers of a Go server are method values, also under more than
+    /// one wrapper.
+    #[test]
+    fn test_go_handlers_that_a_mux_registers_are_alive() {
+        let server = "package admin\n\nimport \"net/http\"\n\ntype API struct{}\n\nfunc (a *API) authenticate(next http.Handler) http.Handler { return next }\n\nfunc (a *API) csrf(next http.Handler) http.Handler { return next }\n\nfunc (a *API) Routes() http.Handler {\n\tmux := http.NewServeMux()\n\tmux.Handle(\"POST /api/api-keys\", a.authenticate(a.csrf(http.HandlerFunc(a.handleCreateAPIKey))))\n\tmux.Handle(\"PATCH /api/api-keys/{id}\", a.authenticate(a.csrf(http.HandlerFunc(a.handleUpdateAPIKey))))\n\tmux.HandleFunc(\"GET /api/api-keys\", a.handleList)\n\treturn mux\n}\n";
+        let handlers = "package admin\n\nimport \"net/http\"\n\nfunc (a *API) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) { a.store() }\n\nfunc (a *API) handleUpdateAPIKey(w http.ResponseWriter, r *http.Request) {}\n\nfunc (a *API) handleList(w http.ResponseWriter, r *http.Request) {}\n\nfunc (a *API) handleForgotten(w http.ResponseWriter, r *http.Request) {}\n\nfunc (a *API) store() {}\n";
+        let dead = dead_names(&[
+            ("internal/admin/server.go", server),
+            ("internal/admin/api_keys.go", handlers),
+        ]);
+        assert_eq!(dead, ["handleForgotten"]);
+    }
+
     #[test]
     fn test_a_called_helper_is_alive_in_each_language() {
         let sources: [(&str, &str); 14] = [
