@@ -1,7 +1,8 @@
 //! MCP (Model Context Protocol) server implementation.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -13,6 +14,7 @@ use crate::git::GitRepo;
 mod compact;
 mod envelope;
 mod error;
+mod stdio;
 mod tools;
 
 /// Reference decoder for the `omen.tables.v1` compact encoding.
@@ -22,7 +24,13 @@ pub(crate) use tools::validate::nearest;
 use error::{ErrorCode, ToolError};
 use tools::{Arguments, HandlerResult, ToolData, ToolOutput};
 
-const MAX_STDIO_LINE_SIZE: usize = 10 * 1024 * 1024;
+/// The versions of the protocol that the server obeys, the latest first. The
+/// version 2025-03-26 is not here, because it needs JSON-RPC batches.
+const PROTOCOL_VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2024-11-05"];
+
+/// A method that stops with a panic, for the test of the transport.
+#[cfg(test)]
+const PANIC_METHOD: &str = "test/panic";
 
 /// The text that `initialize` gives to an agent. Keep it below 1200 characters.
 const INSTRUCTIONS: &str = "\
@@ -45,38 +53,6 @@ When a suggestion has `arguments`, send the same call again and use those `argum
 
 The call graph comes from names. A compiler does not prove it.";
 
-fn discard_until_newline(reader: &mut impl BufRead) -> std::io::Result<()> {
-    loop {
-        let buffer = reader.fill_buf()?;
-        if buffer.is_empty() {
-            return Ok(());
-        }
-        if let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
-            reader.consume(position + 1);
-            return Ok(());
-        }
-        let length = buffer.len();
-        reader.consume(length);
-    }
-}
-
-fn write_parse_error(writer: &mut impl Write, detail: &str) -> Result<()> {
-    let response = JsonRpcResponse {
-        jsonrpc: "2.0".to_string(),
-        id: None,
-        result: None,
-        error: Some(JsonRpcError {
-            code: -32700,
-            message: format!("Parse error: {detail}"),
-            data: None,
-        }),
-    };
-    serde_json::to_writer(&mut *writer, &response)?;
-    writeln!(writer)?;
-    writer.flush()?;
-    Ok(())
-}
-
 fn text_result(text: String) -> Value {
     json!({"content": [{"type": "text", "text": text}]})
 }
@@ -92,9 +68,9 @@ pub struct McpServer {
     config: Config,
     root_path: PathBuf,
     allow_external_paths: bool,
-    index_cache: std::sync::Mutex<crate::task_context::cache::IndexCache>,
+    index_cache: parking_lot::Mutex<crate::task_context::cache::IndexCache>,
     /// The view of the shared index for `get_symbol` and `impact`.
-    view_cache: std::sync::Mutex<crate::index::view::ViewCache>,
+    view_cache: parking_lot::Mutex<crate::index::view::ViewCache>,
     /// The fitted engines of `search`.
     search_engines: parking_lot::Mutex<crate::semantic::multi_repo::EngineCache>,
 }
@@ -111,86 +87,24 @@ impl McpServer {
     ) -> Self {
         Self {
             config,
-            root_path,
+            // Each path of a call is from the root. A relative root would be
+            // from the current directory and from itself.
+            root_path: root_path.canonicalize().unwrap_or(root_path),
             allow_external_paths,
-            index_cache: std::sync::Mutex::new(crate::task_context::cache::IndexCache::default()),
-            view_cache: std::sync::Mutex::new(crate::index::view::ViewCache::default()),
+            index_cache: parking_lot::Mutex::default(),
+            view_cache: parking_lot::Mutex::default(),
             search_engines: parking_lot::Mutex::default(),
         }
     }
 
     /// Run the MCP server with stdio transport.
-    pub fn run_stdio(&self) -> Result<()> {
-        let stdin = std::io::stdin();
-        let stdout = std::io::stdout();
-        let reader = BufReader::new(stdin.lock());
-        let mut writer = stdout.lock();
-
-        self.run_stream(reader, &mut writer)
-    }
-
-    fn run_stream<R: BufRead, W: Write>(&self, mut reader: R, mut writer: W) -> Result<()> {
-        loop {
-            let mut bytes = Vec::new();
-            let read = match (&mut reader)
-                .take((MAX_STDIO_LINE_SIZE + 2) as u64)
-                .read_until(b'\n', &mut bytes)
-            {
-                Ok(read) => read,
-                Err(error) => {
-                    return Err(error.into());
-                }
-            };
-            if read == 0 {
-                break;
-            }
-
-            let has_newline = bytes.last() == Some(&b'\n');
-            let content_len = bytes.len().saturating_sub(usize::from(has_newline));
-            if content_len > MAX_STDIO_LINE_SIZE {
-                if !has_newline {
-                    discard_until_newline(&mut reader)?;
-                }
-                write_parse_error(&mut writer, "request line exceeds size limit")?;
-                continue;
-            }
-
-            if has_newline {
-                bytes.pop();
-                if bytes.last() == Some(&b'\r') {
-                    bytes.pop();
-                }
-            }
-            if bytes.is_empty() {
-                continue;
-            }
-
-            let line = match std::str::from_utf8(&bytes) {
-                Ok(line) => line,
-                Err(error) => {
-                    write_parse_error(&mut writer, &format!("invalid UTF-8: {error}"))?;
-                    continue;
-                }
-            };
-
-            match serde_json::from_str::<JsonRpcRequest>(line) {
-                Ok(request) => {
-                    // JSON-RPC notifications have no `id` field; no response expected.
-                    if request.id.is_none() {
-                        continue;
-                    }
-                    let response = self.handle_request(request);
-                    serde_json::to_writer(&mut writer, &response)?;
-                    writeln!(writer)?;
-                    writer.flush()?;
-                }
-                Err(e) => {
-                    write_parse_error(&mut writer, &e.to_string())?;
-                }
-            }
-        }
-
-        Ok(())
+    pub fn run_stdio(self) -> Result<()> {
+        stdio::serve(
+            &Arc::new(self),
+            BufReader::new(std::io::stdin()),
+            std::io::stdout(),
+            stdio::stdout_is_closed,
+        )
     }
 
     /// Makes `requested` absolute and makes sure that it is in the MCP root.
@@ -260,10 +174,13 @@ impl McpServer {
 
     fn handle_request(&self, request: JsonRpcRequest) -> JsonRpcResponse {
         let (result, error_code) = match request.method.as_str() {
-            "initialize" => (self.handle_initialize(), -32603),
+            "initialize" => (self.handle_initialize(request.params.as_ref()), -32603),
+            "ping" => (Ok(json!({})), -32603),
             "tools/list" => (self.handle_tools_list(), -32603),
             "tools/call" => (self.handle_tool_call(request.params), -32602),
             "shutdown" => (Ok(json!({})), -32603),
+            #[cfg(test)]
+            PANIC_METHOD => panic!("a defect"),
             _ => (Err(format!("Unknown method: {}", request.method)), -32601),
         };
 
@@ -287,9 +204,18 @@ impl McpServer {
         }
     }
 
-    fn handle_initialize(&self) -> std::result::Result<Value, String> {
+    /// The server uses the version that the client requests. For a version that
+    /// it does not know, it offers its latest version.
+    fn handle_initialize(&self, params: Option<&Value>) -> std::result::Result<Value, String> {
+        let requested = params
+            .and_then(|params| params.get("protocolVersion"))
+            .and_then(Value::as_str);
+        let version = PROTOCOL_VERSIONS
+            .into_iter()
+            .find(|version| Some(*version) == requested)
+            .unwrap_or(PROTOCOL_VERSIONS[0]);
         Ok(json!({
-            "protocolVersion": "2025-11-25",
+            "protocolVersion": version,
             "capabilities": {
                 "tools": {}
             },
@@ -401,7 +327,8 @@ impl McpServer {
             Ok(repository) => (Some(repository.root().to_path_buf()), None),
             Err(error) => (None, Some(error.to_string())),
         };
-        let mut context = AnalysisContext::new(&scope.file_set, config, Some(&scope.path));
+        let mut context = AnalysisContext::new(&scope.file_set, config, Some(&scope.path))
+            .with_cancellation(stdio::cancellation());
         if let Some(git_root) = &git_root {
             context = context.with_git_path(git_root);
         }
@@ -424,11 +351,7 @@ impl McpServer {
         root: &Path,
         files: &[PathBuf],
     ) -> std::result::Result<crate::task_context::cache::Snapshot, ToolError> {
-        let mut cache = self
-            .index_cache
-            .lock()
-            .map_err(|_| ToolError::internal("The lock of the index cache is poisoned."))?;
-        Ok(cache.load(root, files)?)
+        Ok(self.index_cache.lock().load(root, files)?)
     }
 
     fn load_view(
@@ -436,11 +359,7 @@ impl McpServer {
         root: &Path,
         files: &[PathBuf],
     ) -> std::result::Result<std::sync::Arc<crate::index::view::CallView>, ToolError> {
-        let mut cache = self
-            .view_cache
-            .lock()
-            .map_err(|_| ToolError::internal("The lock of the view cache is poisoned."))?;
-        Ok(cache.load(root, files)?)
+        Ok(self.view_cache.lock().load(root, files)?)
     }
 }
 
@@ -475,6 +394,17 @@ struct JsonRpcError {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    use std::io::{BufRead, Read, Write};
+
+    /// Answers the lines of `reader` for a client that stays.
+    fn run_stream(
+        server: McpServer,
+        reader: impl BufRead + Send + 'static,
+        writer: impl Write,
+    ) -> Result<()> {
+        stdio::serve(&Arc::new(server), reader, writer, || false)
+    }
 
     struct AlwaysErrorReader {
         attempts: usize,
@@ -719,6 +649,38 @@ mod tests {
         std::fs::write(dir.path().join("lonely.rs"), "pub fn lonely() {}\n").unwrap();
         let lonely = envelope_of(&server, "get_symbol", json!({"name": "lonely"}));
         assert_eq!(lonely["hints"], json!([]));
+    }
+
+    /// A hint is a call that works. The keys of a call with `path` are from
+    /// that path, thus the hint needs it also.
+    #[test]
+    fn the_hints_of_a_call_with_a_path_work_as_calls() {
+        let (server, dir) = create_test_server();
+        let project = dir.path().join("sub");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(
+            project.join("a.py"),
+            "def f():\n    return 1\n\n\ndef g():\n    return f()\n",
+        )
+        .unwrap();
+        for (tool, mut arguments) in [
+            ("get_symbol", json!({"name": "a.py:f"})),
+            ("impact", json!({"symbol": "a.py:f"})),
+        ] {
+            arguments["path"] = json!("sub");
+            arguments["min_basis"] = json!("same_file");
+            let envelope = envelope_of(&server, tool, arguments);
+            let hint = &envelope["hints"][0];
+            assert_eq!(hint["arguments"]["path"], "sub");
+            assert_eq!(hint["arguments"]["min_basis"], "same_file");
+            let followed = envelope_of(
+                &server,
+                hint["tool"].as_str().unwrap(),
+                hint["arguments"].clone(),
+            );
+            assert!(followed["error"].is_null(), "{followed}");
+            assert!(followed["result"].to_string().contains("a.py#f"));
+        }
     }
 
     #[test]
@@ -1594,7 +1556,7 @@ mod tests {
     #[test]
     fn initialize_gives_instructions_for_an_agent() {
         let (server, _dir) = create_test_server();
-        let result = server.handle_initialize().unwrap();
+        let result = server.handle_initialize(None).unwrap();
         let instructions = result["instructions"].as_str().expect("instructions");
         assert!(
             instructions.len() < 1200,
@@ -1839,7 +1801,7 @@ mod tests {
         input.push(b'\n');
         let mut output = Vec::new();
 
-        server.run_stream(input.as_slice(), &mut output).unwrap();
+        run_stream(server, std::io::Cursor::new(input), &mut output).unwrap();
 
         let responses: Vec<Value> = String::from_utf8(output)
             .unwrap()
@@ -1857,7 +1819,7 @@ mod tests {
         let input = br#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
         let mut output = Vec::new();
 
-        server.run_stream(input.as_slice(), &mut output).unwrap();
+        run_stream(server, std::io::Cursor::new(input), &mut output).unwrap();
 
         let response: Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(response["id"], 1);
@@ -1871,7 +1833,7 @@ mod tests {
         let reader = AlwaysErrorReader { attempts: 0 };
         let mut output = Vec::new();
 
-        let error = server.run_stream(reader, &mut output).unwrap_err();
+        let error = run_stream(server, reader, &mut output).unwrap_err();
 
         assert!(error.to_string().contains("persistent read failure"));
         assert!(output.is_empty());
@@ -1880,13 +1842,13 @@ mod tests {
     #[test]
     fn test_stdio_rejects_oversized_line_and_continues() {
         let (server, _root) = create_test_server();
-        let mut input = vec![b'x'; MAX_STDIO_LINE_SIZE + 1];
+        let mut input = vec![b'x'; stdio::MAX_LINE_SIZE + 1];
         input.push(b'\n');
         input.extend_from_slice(br#"{"jsonrpc":"2.0","id":2,"method":"initialize"}"#);
         input.push(b'\n');
         let mut output = Vec::new();
 
-        server.run_stream(input.as_slice(), &mut output).unwrap();
+        run_stream(server, std::io::Cursor::new(input), &mut output).unwrap();
 
         let responses: Vec<Value> = String::from_utf8(output)
             .unwrap()
@@ -1939,16 +1901,43 @@ mod tests {
     #[test]
     fn test_handle_initialize() {
         let (server, _temp_dir) = create_test_server();
-        let result = server.handle_initialize().unwrap();
+        let result = server.handle_initialize(None).unwrap();
         assert_eq!(result["protocolVersion"], "2025-11-25");
         assert!(result.get("capabilities").is_some());
         assert!(result.get("serverInfo").is_some());
     }
 
     #[test]
+    fn initialize_uses_the_version_of_the_client_when_the_server_obeys_it() {
+        let (server, _temp_dir) = create_test_server();
+        for (requested, answered) in [
+            ("2024-11-05", "2024-11-05"),
+            ("2025-06-18", "2025-06-18"),
+            ("2025-11-25", "2025-11-25"),
+            // This version needs JSON-RPC batches, and the server has none.
+            ("2025-03-26", "2025-11-25"),
+            ("1999-01-01", "2025-11-25"),
+        ] {
+            let result = server
+                .handle_initialize(Some(&json!({"protocolVersion": requested})))
+                .unwrap();
+            assert_eq!(result["protocolVersion"], answered, "{requested}");
+        }
+    }
+
+    #[test]
+    fn ping_has_an_empty_result() {
+        let (server, _temp_dir) = create_test_server();
+        let request = json!({"jsonrpc": "2.0", "id": "p", "method": "ping"});
+        let response = server.handle_request(serde_json::from_value(request).unwrap());
+        assert!(response.error.is_none());
+        assert_eq!(response.result, Some(json!({})));
+    }
+
+    #[test]
     fn test_handle_initialize_has_tools_capability() {
         let (server, _temp_dir) = create_test_server();
-        let result = server.handle_initialize().unwrap();
+        let result = server.handle_initialize(None).unwrap();
         let capabilities = result.get("capabilities").unwrap();
         assert!(capabilities.get("tools").is_some());
     }
@@ -1956,7 +1945,7 @@ mod tests {
     #[test]
     fn test_handle_initialize_server_info() {
         let (server, _temp_dir) = create_test_server();
-        let result = server.handle_initialize().unwrap();
+        let result = server.handle_initialize(None).unwrap();
         let server_info = result.get("serverInfo").unwrap();
         assert_eq!(server_info.get("name").unwrap(), "omen");
     }

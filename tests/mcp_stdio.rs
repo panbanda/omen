@@ -152,3 +152,70 @@ fn a_verbose_mcp_server_answers_a_tool_call() {
         }
     }
 }
+
+fn text_of(answer: &Value) -> Value {
+    let text = answer["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no text: {answer}"));
+    serde_json::from_str(text).expect("the text is JSON")
+}
+
+#[test]
+fn the_server_answers_ping_and_uses_the_version_of_the_client() {
+    let directory = repository_with_ignored_files();
+    let mut server = Server::start(omen(directory.path()));
+    server.send(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                   "clientInfo": {"name": "t", "version": "1"}},
+    }));
+    assert_eq!(server.next()["result"]["protocolVersion"], "2025-06-18");
+    server.send(&json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}));
+    let answer = server.next();
+    assert_eq!((&answer["id"], &answer["result"]), (&json!(2), &json!({})));
+}
+
+/// `-p sub mcp` starts the server with a relative root.
+#[test]
+fn a_server_with_a_relative_root_reads_that_root() {
+    let directory = repository_with_ignored_files();
+    let parent = directory.path().parent().expect("parent");
+    let name = directory.path().file_name().expect("name");
+    let mut command = omen(Path::new(name));
+    command.current_dir(parent);
+    let mut server = Server::start(command);
+    server.send(&call(1, "satd", json!({"limit": 0})));
+    assert_eq!(text_of(&server.next())["total_items"], 30);
+}
+
+#[test]
+fn a_request_before_the_end_of_stdin_gets_an_answer() {
+    let directory = repository_with_ignored_files();
+    let mut server = Server::start(omen(directory.path()));
+    for id in 1..=3 {
+        server.send(&call(id, "satd", json!({})));
+    }
+    server.stdin = None;
+    for id in 1..=3 {
+        assert_eq!(server.next()["id"], id);
+    }
+    assert!(server.child.wait().expect("the server ends").success());
+}
+
+#[test]
+fn the_risks_of_context_have_the_most_severe_risk_first() {
+    let directory = TempDir::new().expect("temporary directory");
+    let mut source = "# TODO: tidy this line\n".repeat(30);
+    source.push_str("def heavy(x):\n");
+    source.push_str(&"    if x:\n        x = x + 1\n".repeat(40));
+    std::fs::write(directory.path().join("a.py"), source).expect("write a.py");
+    let mut server = Server::start(omen(directory.path()));
+    server.send(&call(1, "context", json!({})));
+    let from_server = text_of(&server.next())["result"]["risks"][0].clone();
+    let result = output(omen(directory.path()).args(["-f", "json", "context"]));
+    let report: Value = serde_json::from_slice(&result.stdout).expect("JSON");
+    for risk in [&from_server, &report["risks"][0]] {
+        assert_eq!(risk["kind"], "complexity", "{risk}");
+        assert_eq!(risk["severity"], "high", "{risk}");
+    }
+}

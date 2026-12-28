@@ -270,7 +270,7 @@ expression: "responses[0]"
         "name": "churn"
       },
       {
-        "description": "Finds code clones with MinHash and LSH.",
+        "description": "Finds code clones. The similarity of two functions is the exact Jaccard similarity of their token shingles.",
         "inputSchema": {
           "additionalProperties": false,
           "properties": {
@@ -795,7 +795,7 @@ expression: "responses[0]"
               "type": "array"
             },
             "include_projects": {
-              "description": "The roots of more projects in which to search.",
+              "description": "The roots of more projects in which to search. The tool updates the search index of each project in its `.omen` directory.",
               "items": {
                 "type": "string"
               },

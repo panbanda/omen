@@ -1,6 +1,7 @@
 //! Analyzer trait and common types.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -50,6 +51,8 @@ pub struct AnalysisContext<'a> {
     pub on_progress: Option<Box<dyn Fn(usize, usize) + Send + Sync + 'a>>,
     /// Optional content source for reading files (e.g., from git tree).
     pub content_source: Option<Arc<dyn ContentSource>>,
+    /// True when nobody waits for the result.
+    cancelled: Arc<AtomicBool>,
     git_log_data: OnceLock<std::result::Result<Arc<GitLogData>, String>>,
     code_index: OnceLock<Arc<CodeIndex>>,
 }
@@ -64,6 +67,7 @@ impl<'a> AnalysisContext<'a> {
             config,
             on_progress: None,
             content_source: None,
+            cancelled: Arc::default(),
             git_log_data: OnceLock::new(),
             code_index: OnceLock::new(),
         }
@@ -168,8 +172,19 @@ impl<'a> AnalysisContext<'a> {
         self.git_log_data()?.query(since, limit)
     }
 
+    /// Set the flag that stops the analysis. After the caller sets it to true,
+    /// each read of a file fails. The analysis then ends soon, and its result
+    /// has no value.
+    pub fn with_cancellation(mut self, cancelled: Arc<AtomicBool>) -> Self {
+        self.cancelled = cancelled;
+        self
+    }
+
     /// Read file contents using the content source if available, otherwise from filesystem.
     pub fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(super::Error::analysis("The analysis is cancelled."));
+        }
         if let Some(ref source) = self.content_source {
             source.read(path)
         } else {

@@ -103,7 +103,8 @@ pub(super) static CHURN: ToolSpec = ToolSpec {
 
 pub(super) static CLONES: ToolSpec = ToolSpec {
     name: "clones",
-    description: "Finds code clones with MinHash and LSH.",
+    description: "Finds code clones. The similarity of two functions is the exact Jaccard \
+        similarity of their token shingles.",
     params: &[
         PATH,
         EXCLUDE_TESTS,
