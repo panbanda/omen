@@ -7,9 +7,11 @@ use std::time::Instant;
 use rayon::prelude::*;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use tree_sitter::Node;
 
 use crate::core::{AnalysisContext, Analyzer as AnalyzerTrait, Language, Result, SourceFile};
-use crate::parser::queries::satd;
+use crate::parser::queries::{get_comment_node_types, satd};
+use crate::parser::{walk_preorder, ParseResult, Parser, Walk};
 
 /// SATD analyzer.
 pub struct Analyzer {
@@ -54,53 +56,116 @@ impl Analyzer {
 
     /// Analyze a single file for SATD.
     pub fn analyze_file(&self, file: &SourceFile) -> Vec<SatdItem> {
-        let content = file.content_str();
-        let mut items = Vec::new();
-
-        for (line_num, line) in content.lines().enumerate() {
-            // Check if line is a comment
-            if !is_comment_line(line) {
+        let Ok(parsed) = Parser::new().parse_source(file) else {
+            return Vec::new();
+        };
+        let lines: Vec<&[u8]> = parsed.source.split(|byte| *byte == b'\n').collect();
+        let mut items: Vec<SatdItem> = Vec::new();
+        for comment in comment_lines(&parsed) {
+            // One item for each line, also when the line has two comments.
+            if items.last().is_some_and(|item| item.line == comment.line) {
                 continue;
             }
-
-            // Skip lines with omen:ignore directive
-            if has_ignore_directive(line) {
+            let whole_line = lines.get(comment.line as usize - 1).copied();
+            if has_ignore_directive(&String::from_utf8_lossy(whole_line.unwrap_or_default())) {
                 continue;
             }
-
-            for (category, regex, weight) in &self.patterns {
-                if let Some(mat) = regex.find(line) {
-                    let marker = mat.as_str().to_uppercase();
-
-                    // A marker of the configuration is always debt. The tag rule
-                    // of a built-in security marker does not apply to it.
-                    let tag_rule =
-                        category != "custom" && satd::SECURITY.contains(&marker.as_str());
-                    let valid = if tag_rule {
-                        is_tag_at_comment_start(line, &mat, file.language)
-                    } else {
-                        is_valid_satd_marker(line, mat.start(), &marker)
-                    };
-                    if !valid {
-                        continue;
-                    }
-
-                    items.push(SatdItem {
-                        file: file.path.to_string_lossy().to_string(),
-                        line: line_num as u32 + 1,
-                        category: category.clone(),
-                        severity: severity_from_weight(*weight),
-                        marker,
-                        text: line.trim().chars().take(200).collect(),
-                        weight: *weight,
-                    });
-                    break; // One category per line
-                }
-            }
+            items.extend(self.item_of(file, &comment));
         }
-
         items
     }
+
+    /// The item of the first category that has a marker in the text.
+    fn item_of(&self, file: &SourceFile, comment: &CommentLine) -> Option<SatdItem> {
+        self.patterns.iter().find_map(|(category, regex, weight)| {
+            let mat = regex.find(&comment.text)?;
+            let marker = mat.as_str().to_uppercase();
+
+            // A marker of the configuration is always debt. The tag rule
+            // of a built-in security marker does not apply to it.
+            let tag_rule = category != "custom" && satd::SECURITY.contains(&marker.as_str());
+            let valid = if tag_rule {
+                is_tag_at_comment_start(comment, &mat, file.language)
+            } else {
+                is_valid_satd_marker(&comment.text, mat.start(), &marker)
+            };
+            valid.then(|| SatdItem {
+                file: file.path.to_string_lossy().to_string(),
+                line: comment.line,
+                category: category.clone(),
+                severity: severity_from_weight(*weight),
+                marker,
+                text: comment.text.chars().take(200).collect(),
+                weight: *weight,
+            })
+        })
+    }
+}
+
+/// The part of a comment that is on one line.
+struct CommentLine {
+    /// The line in the file. Lines start at 1.
+    line: u32,
+    /// The text without the spaces around it.
+    text: String,
+    /// The comment starts on this line, so the text starts with a delimiter.
+    first: bool,
+}
+
+/// The lines of each comment, in the order of the source. The syntax tree
+/// gives the comments, so the text of a string is not a comment.
+fn comment_lines(parsed: &ParseResult) -> Vec<CommentLine> {
+    let kinds = get_comment_node_types(parsed.language);
+    let mut lines = Vec::new();
+    walk_preorder(parsed.root_node(), |node| {
+        let range = if kinds.contains(&node.kind()) || is_string_statement(&node, parsed.language) {
+            node.byte_range()
+        } else if node.kind() == "preproc_arg" {
+            // The text of a C macro contains the `//` comment after it.
+            match line_comment_start(&parsed.source[node.byte_range()]) {
+                Some(start) => node.start_byte() + start..node.end_byte(),
+                None => return Walk::SkipChildren,
+            }
+        } else {
+            return Walk::Children;
+        };
+        let before = &parsed.source[node.start_byte()..range.start];
+        let first_line = node.start_position().row + before.iter().filter(|b| **b == b'\n').count();
+        let text = String::from_utf8_lossy(&parsed.source[range]);
+        lines.extend(text.lines().enumerate().map(|(offset, line)| CommentLine {
+            line: (first_line + offset) as u32 + 1,
+            text: line.trim().to_string(),
+            first: offset == 0,
+        }));
+        Walk::SkipChildren
+    });
+    lines
+}
+
+/// A Python statement that is only a string: a docstring, or a string that
+/// the source uses as a comment. The string has no effect.
+fn is_string_statement(node: &Node<'_>, language: Language) -> bool {
+    language == Language::Python
+        && node.kind() == "expression_statement"
+        && node.child_count() == 1
+        && node.child(0).is_some_and(|child| child.kind() == "string")
+}
+
+/// The first `//` in the text of a C macro that is not in a literal.
+fn line_comment_start(text: &[u8]) -> Option<usize> {
+    let mut quote = None;
+    let mut position = 0;
+    while position < text.len() {
+        match (quote, text[position]) {
+            (Some(_), b'\\') => position += 1,
+            (Some(open), byte) if byte == open => quote = None,
+            (None, byte @ (b'"' | b'\'')) => quote = Some(byte),
+            (None, b'/') if text.get(position + 1) == Some(&b'/') => return Some(position),
+            _ => {}
+        }
+        position += 1;
+    }
+    None
 }
 
 /// Markers that are commonly false positives when not at the start of a comment.
@@ -155,30 +220,40 @@ fn is_valid_satd_marker(line: &str, match_start: usize, marker: &str) -> bool {
     false
 }
 
-/// The prefixes that start a comment line in the language, longest first.
+/// The delimiters that start a comment in the language, longest first.
 fn comment_prefixes(lang: Language) -> &'static [&'static str] {
     match lang {
         Language::Python => &["'''", "\"\"\"", "#"],
-        Language::Ruby | Language::Bash => &["#"],
-        Language::Php => &["/**", "//", "/*", "#", "*"],
-        Language::Rust => &["///", "//!", "//", "/**", "/*!", "/*", "*"],
-        _ => &["///", "//", "/**", "/*", "*"],
+        Language::Ruby => &["=begin", "#"],
+        Language::Bash => &["#"],
+        Language::Php => &["/**", "//", "/*", "#"],
+        Language::Rust => &["///", "//!", "//", "/**", "/*!", "/*"],
+        _ => &["///", "//", "/**", "/*"],
     }
 }
 
 /// Whether the marker is a tag at the start of the comment text: `XXX:`,
 /// `UNSAFE(name)`, or an uppercase `XXX` alone. omen:ignore
-fn is_tag_at_comment_start(line: &str, found: &regex::Match<'_>, lang: Language) -> bool {
-    let trimmed = line.trim_start();
-    let Some(prefix) = comment_prefixes(lang)
-        .iter()
-        .find(|prefix| trimmed.starts_with(*prefix))
-    else {
-        return false;
+fn is_tag_at_comment_start(
+    comment: &CommentLine,
+    found: &regex::Match<'_>,
+    lang: Language,
+) -> bool {
+    let line = comment.text.as_str();
+    let text = if comment.first {
+        let Some(text) = comment_prefixes(lang)
+            .iter()
+            .find_map(|prefix| line.strip_prefix(prefix))
+        else {
+            return false;
+        };
+        text
+    } else {
+        // A line in a block comment can start with `*`.
+        line.strip_prefix('*').unwrap_or(line)
     };
-    let text = trimmed[prefix.len()..].trim_start();
-    let text_start = line.len() - text.len();
-    if found.start() != text_start {
+    let text = text.trim_start();
+    if found.start() != line.len() - text.len() {
         return false;
     }
     // The match span, not the uppercase marker: `\u{17f}` (long s) is two
@@ -347,19 +422,6 @@ fn rank_items(items: &mut [SatdItem]) {
     });
 }
 
-/// Check if a line is a comment.
-fn is_comment_line(line: &str) -> bool {
-    let trimmed = line.trim();
-    trimmed.starts_with("//")
-        || trimmed.starts_with('#')
-        || trimmed.starts_with("/*")
-        || trimmed.starts_with('*')
-        || trimmed.starts_with("'''")
-        || trimmed.starts_with("\"\"\"")
-        || trimmed.starts_with("--")
-        || trimmed.starts_with(';')
-}
-
 /// Convert weight to severity level.
 fn severity_from_weight(weight: f64) -> Severity {
     if weight >= 4.0 {
@@ -502,11 +564,11 @@ mod tests {
             (Language::Python, "# XXX fix the lock order"),
             (Language::Ruby, "# UNSAFE: no escape of the name"),
             (Language::Bash, "# VULN: the argument is not quoted"),
-            (Language::Php, "# XXX(jo): the buffer can overflow"),
+            (Language::Php, "<?php # XXX(jo): the buffer can overflow"),
             (Language::Java, "/* VULN: the input is not escaped */"),
             (
                 Language::Java,
-                " * INSECURE: the token goes over plain HTTP",
+                "/*\n * INSECURE: the token goes over plain HTTP\n */",
             ),
             (Language::Rust, "/// XXX: check the bounds"),
             (Language::Rust, "//! UNSAFE(review): raw pointer"),
@@ -530,7 +592,7 @@ mod tests {
             (Language::Go, "// findLdapSecurityProtocolByName finds security protocol by its name ignoring case."),
             (Language::Python, "# ignore update to refs/pull/xxx/head, so we don't need to output any information"),
             (Language::Go, "/* keep the old \"octicon-xxx\" class name */"),
-            (Language::Java, " * Security settings"),
+            (Language::Java, "/*\n * Security settings\n */"),
             (Language::JavaScript, "// 'unsafe-inline' is needed by inline script"),
             (Language::Go, "// Xxx returns the value"),
             (Language::Rust, "/// The security facts of the first resolved symbol."),
@@ -545,6 +607,123 @@ mod tests {
             .filter(|(lang, line)| !security_items(*lang, line).is_empty())
             .collect();
         assert!(found.is_empty(), "{found:?}");
+    }
+
+    fn found_lines(path: &str, code: &str) -> Vec<(u32, String, String)> {
+        let language = Language::detect(std::path::Path::new(path)).unwrap();
+        Analyzer::new()
+            .analyze_file(&SourceFile::from_content(
+                path,
+                language,
+                code.as_bytes().to_vec(),
+            ))
+            .into_iter()
+            .map(|item| (item.line, item.marker, item.text))
+            .collect()
+    }
+
+    /// The syntax tree gives the comments: a comment after code, each line of
+    /// a block comment, and no text of a string, of a directive, or of code.
+    #[test]
+    fn test_comments_come_from_the_syntax_in_each_language() {
+        let c = "/*\n  text\n  TODO: body\n*/\nint f(int *p) {\n  int HACK = 1; // TODO: after\n  int y = 3; /* FIXME: block */\n  *p = HACK;\n  char *s = \"// BUG in a string\";\n  return y;\n}\n";
+        let class = "class A {\n  /*\n    TODO: body\n  */\n  int x = 1; // TODO: after\n  String s = \"// BUG in a string\";\n}\n";
+        let script = "/*\n  TODO: body\n*/\nfoo(); // TODO: after\nconst s = `\n# BUG in a string\n// FIXME in a string\n`;\n";
+        let hash = "x = 1 # TODO: after\ny = \"\n# BUG in a string\n\"\n";
+        type Case<'a> = (&'a str, &'a str, &'a [(u32, &'a str)]);
+        let cases: &[Case<'_>] = &[
+            ("a.c", c, &[(3, "TODO"), (6, "TODO"), (7, "FIXME")]),
+            ("a.h", c, &[(3, "TODO"), (6, "TODO"), (7, "FIXME")]),
+            ("a.cpp", c, &[(3, "TODO"), (6, "TODO"), (7, "FIXME")]),
+            ("A.java", class, &[(3, "TODO"), (5, "TODO")]),
+            ("A.cs", class, &[(3, "TODO"), (5, "TODO")]),
+            ("a.js", script, &[(2, "TODO"), (4, "TODO")]),
+            ("a.jsx", script, &[(2, "TODO"), (4, "TODO")]),
+            ("a.ts", script, &[(2, "TODO"), (4, "TODO")]),
+            ("a.tsx", script, &[(2, "TODO"), (4, "TODO")]),
+            (
+                "a.go",
+                "package a\n\n/*\n  TODO: body\n*/\nvar x = 1 // TODO: after\nvar s = `\n// BUG in a string\n`\n",
+                &[(4, "TODO"), (6, "TODO")],
+            ),
+            (
+                "a.rs",
+                "/*\n  TODO: body\n*/\nconst X: u8 = 1; // TODO: after\nconst S: &str = \"\n// BUG in a string\n\";\nfn f() { println!(\n  \"a\", // FIXME: argument\n  1); }\n",
+                &[(2, "TODO"), (4, "TODO"), (9, "FIXME")],
+            ),
+            (
+                "a.php",
+                "TODO text\n<?php\n/*\n  TODO: body\n*/\n$x = 1; // TODO: after\n$y = 2; # FIXME: after\n$s = \"\n# BUG in a string\n\";\n",
+                &[(4, "TODO"), (6, "TODO"), (7, "FIXME")],
+            ),
+            (
+                "a.rb",
+                &format!("=begin\nTODO: body\n=end\n{hash}"),
+                &[(2, "TODO"), (4, "TODO")],
+            ),
+            (
+                "a.sh",
+                "x=1 # TODO: after\ncat <<EOF\n# BUG in a heredoc\nEOF\n",
+                &[(1, "TODO")],
+            ),
+            (
+                "a.py",
+                "\"\"\"Text.\n\nTODO: docstring\n\"\"\"\nx = 1  # TODO: after\ns = \"\"\"\n# BUG in a string\n\"\"\"\nd = {\"a\": 1}\nd[\"hack\"]\n",
+                &[(3, "TODO"), (5, "TODO")],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (path, code, expected) in cases {
+            let found = found_lines(path, code);
+            let short: Vec<(u32, &str)> = found
+                .iter()
+                .map(|(line, marker, _)| (*line, marker.as_str()))
+                .collect();
+            if short != *expected {
+                failures.push(format!("{path}: {found:?}, expected {expected:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn test_a_macro_line_is_debt_only_in_its_comment() {
+        let code = "#define HACK 1\n#define URL \"http://TODO\"\n#define LIMIT 10 // TODO: raise\n#define LONG 1 + \\\n  2 // FIXME: shorten\n#define SIZE 4 /* BUG: too small */\n";
+        for path in ["a.c", "a.cpp"] {
+            assert_eq!(
+                found_lines(path, code),
+                [
+                    (3, "TODO".to_string(), "// TODO: raise".to_string()),
+                    (5, "FIXME".to_string(), "// FIXME: shorten".to_string()),
+                    (6, "BUG".to_string(), "/* BUG: too small */".to_string()),
+                ],
+                "{path}"
+            );
+        }
+    }
+
+    /// The directive applies to the whole line, and a line with two comments
+    /// gives one item.
+    #[test]
+    fn test_one_item_for_each_line_with_comments() {
+        let code = "f(/* TODO: a */ 1); // FIXME: b\ng(\"omen:ignore\"); // TODO: c\n/* x */ h(); // TODO: d\r\n";
+        assert_eq!(
+            found_lines("a.js", code),
+            [
+                (1, "TODO".to_string(), "/* TODO: a */".to_string()),
+                (3, "TODO".to_string(), "// TODO: d".to_string()),
+            ]
+        );
+    }
+
+    /// A tag on its own line of a block comment is debt, with or without `*`.
+    #[test]
+    fn test_security_tag_in_the_body_of_a_block_comment() {
+        for body in ["INSECURE: plain HTTP", " * INSECURE: plain HTTP", "XXX"] {
+            let code = format!("/*\n{body}\n*/\n");
+            assert_eq!(found_lines("a.c", &code).len(), 1, "{body}");
+        }
+        assert!(found_lines("a.c", "/*\n  the INSECURE: mode\n*/\n").is_empty());
     }
 
     /// A marker of the configuration is always debt, also in the middle of a
