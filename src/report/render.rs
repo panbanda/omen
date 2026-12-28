@@ -144,6 +144,7 @@ impl Renderer {
 
         let security_json = data.security.as_ref().map(build_security_json);
         let event_descriptions = event_descriptions(&data);
+        let event_months = event_months(&data);
 
         let tmpl = self.env.get_template("report")?;
         let rendered = tmpl.render(context! {
@@ -166,6 +167,7 @@ impl Renderer {
             SATDInsight => Serde(data.satd_insight),
             TrendsInsight => Serde(data.trends_insight),
             EventDescriptions => event_descriptions,
+            EventMonths => event_months,
             ChurnInsight => Serde(data.churn_insight),
             DuplicationInsight => Serde(data.duplication_insight),
             ComponentsInsight => Serde(data.components_insight),
@@ -555,6 +557,16 @@ fn event_descriptions(data: &RenderData) -> Vec<String> {
                 .map(|annotation| annotation.description.clone())
                 .unwrap_or_default()
         })
+        .collect()
+}
+
+/// The month of each notable event, for the attribute `data-month`. The script
+/// of the report uses it to find the notable commits of the month.
+fn event_months(data: &RenderData) -> Vec<String> {
+    data.trends_insight
+        .iter()
+        .flat_map(|insight| &insight.historical_events)
+        .map(|event| month_of_period(&event.period))
         .collect()
 }
 
@@ -1473,6 +1485,45 @@ mod tests {
         assert!(cell.contains("<strong>bold</strong>"), "{cell}");
         assert!(!cell.contains("onerror"), "{cell}");
         assert!(!cell.contains("javascript:"), "{cell}");
+    }
+
+    /// The script gives an event without an annotation the notable commits of
+    /// its month. The row and the table of the commits must have the same key.
+    #[test]
+    fn test_the_row_of_an_event_has_the_month_of_its_notable_commits() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let insights_dir = data_dir.path().join("insights");
+        fs::create_dir(&insights_dir).unwrap();
+        write_fixture(
+            &data_dir.path().join("trend.json"),
+            json!({"points": [
+                {"date": "2026-09-01", "score": 65, "notable_commits": ["sep commit"]}
+            ]}),
+        );
+        write_fixture(
+            &insights_dir.join("trends.json"),
+            json!({
+                "section_insight": "text",
+                "historical_events": [
+                    {"period": "Sep 2026", "change": -15, "primary_driver": "complexity"},
+                    {"period": "2026-09", "change": -15, "primary_driver": "complexity"},
+                    {"period": "Jan 2026", "change": 3, "primary_driver": "satd"}
+                ]
+            }),
+        );
+        let html = render_directory(data_dir.path());
+        let months: Vec<&str> = html
+            .split("data-month=")
+            .skip(1)
+            .map(|rest| rest.trim_start_matches('"').get(..7).unwrap())
+            .collect();
+        assert_eq!(months, ["2026-09", "2026-09", "2026-01"]);
+        // The key of the commits is the month of the date, `2026-09`.
+        assert!(html.contains("sep commit"));
+        assert!(html.contains("pt.date.substring(0, 7)"));
+        assert!(html.contains("commits = notableCommitsByPeriod[month]"));
+        assert!(html.contains("month = row.getAttribute('data-month')"));
+        assert!(!html.contains("notableCommitsByPeriod[period]"));
     }
 
     /// The report does not show a missing score as the score 0 with the grade F.

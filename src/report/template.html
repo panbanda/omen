@@ -1282,7 +1282,7 @@
                     </thead>
                     <tbody>
                         {% for item in TrendsInsight.historical_events %}
-                        <tr class="{% if item.change < 0 %}event-negative{% else %}event-positive{% endif %}" data-period="{{ item.period }}" data-driver="{{ item.primary_driver }}">
+                        <tr class="{% if item.change < 0 %}event-negative{% else %}event-positive{% endif %}" data-month="{{ EventMonths[loop.index0] }}" data-driver="{{ item.primary_driver }}">
                             <td><strong>{{ item.period }}</strong></td>
                             <td class="num"><span class="badge {% if item.change < -5 %}badge-danger{% elif item.change < 0 %}badge-warning{% else %}badge-success{% endif %}">{% if item.change > 0 %}+{% endif %}{{ item.change }} pts</span></td>
                             <td>{{ item.primary_driver }}</td>
@@ -2109,12 +2109,12 @@
             notableCommitsByPeriod[key] = notableCommitsByPeriod[key].concat(pt.commits);
         });
 
-        // An event without a description of its component shows the commits of its period
-        document.querySelectorAll('#notable-events-table tbody tr[data-period]').forEach(function(row) {
-            var period = row.getAttribute('data-period');
+        // An event without a description of its component shows the commits of its month
+        document.querySelectorAll('#notable-events-table tbody tr[data-month]').forEach(function(row) {
+            var month = row.getAttribute('data-month');
             var descCell = row.querySelector('.event-description');
             if (!descCell || descCell.textContent.trim()) return;
-            var commits = notableCommitsByPeriod[period];
+            var commits = notableCommitsByPeriod[month];
             if (commits && commits.length > 0) {
                 descCell.classList.add('event-commits');
                 descCell.title = commits.join('\n');
