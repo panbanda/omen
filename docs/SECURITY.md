@@ -316,7 +316,7 @@ Do not conclude that an entry point is not authenticated when `guards_complete` 
 | `conditional_callback` | Rails | A callback for the action has `if:` or `unless:`, or it is in a branch that omen cannot evaluate. |
 | `around_callback` | Rails | A class of the chain has an `around_action` callback. Omen reads only the `before_action` callbacks. |
 | `imported_router` | FastAPI | An import binds the router of the route, or the router that includes it. |
-| `unresolved_router` | FastAPI, Go router types | FastAPI: the router is not one name with one assignment of a `FastAPI` call or an `APIRouter` call. Go: a part of the path is not known. The path starts with `<unresolved>`. |
+| `unresolved_router` | FastAPI, chi, echo, gin, gorilla/mux, Go router types | FastAPI: the router is not one name with one assignment of a `FastAPI` call or an `APIRouter` call. Go: a part of the path is not known, as for a function that makes a router and that omen cannot place. The path starts with `<unresolved>`. |
 | `included_elsewhere` | FastAPI | The file does not include the `APIRouter` in an application. A different file can include it with more dependencies. |
 | `unreadable_include` | FastAPI | The file includes the router two times, in a condition, after the route, or in a loop of routers. |
 | `unreadable_dependency` | FastAPI | A dependency is not a name, or the `dependencies` value is not a literal list. Or the file uses the `dependencies` attribute of an object, as `router.dependencies.clear()`, which can change the dependencies that a later route gets. |
@@ -1078,19 +1078,30 @@ index, and the other commands, do not know the symbol.
   factory has one call, and the call is in the file of the factory, the routes of the
   factory come first. The routes of the caller follow, and the rules of the framework for
   the same key apply to them all. When the factory has more than one call, or a call in
-  another file registers a route, omen cannot order the routes. Then the factory and the
-  callers give no entry for them. A factory without routes of its own gives the entries of
-  the caller. This rule holds only when the factory returns the router of the framework.
-- These factories give no entry, and omen does not mark the loss:
-  - A factory whose result a call mounts, as `root.Mount("/api", newAPI())`, also through a
-    variable. Its routes give no entry (issue #646).
-  - A chi factory that returns the result of `Route`, as `return r.Route("/sub", fn)`. The
-    routes of the callback and the routes that a caller registers on the result give no entry
-    (issue #651).
-  - A chain of nested factories at the depth limit of the walk, 1000 levels of evaluation.
-    Each factory of the chain uses one level. A chain of 999 factories still gives the entry,
-    and a chain of 1000 is the first that loses it.
-    The registration on the result gives no entry (issue #652).
+  another file registers a route, omen cannot order the routes. Then the routes of the
+  factory and of the callers are unresolved. A factory without routes of its own gives the
+  entries of the caller. This rule holds only when the factory returns the router of the
+  framework.
+- A chi `Mount` can attach the result of a factory, as `root.Mount("/api", newAPI())`, also
+  through a local variable. The routes of the factory have the path of the mount, as
+  `/api/users`, and the guards of the routers above, when all of these are true:
+  - The factory has one use in the repository, and it is that call, in the file of the factory.
+  - The factory returns a router that it made with a constructor, and not a group.
+  - Omen knows the prefix and the router that mounts it, and can read each registration on
+    that router.
+- A route that omen cannot place is unresolved: the entry has a path that starts with
+  `<unresolved>`, as `<unresolved>/users`, and guards that are not complete, with the reason
+  `unresolved_router`. The rest of the path and the guards are the ones that omen knows. This
+  holds for:
+  - the routes of a factory with a use of the second or the third kind, unless the rule for
+    `Mount` gives the path;
+  - the routes of a chi sub-router that a function returns, as `return r.Route("/sub", fn)`, and
+    the routes that a caller registers on the result. chi returns only the sub-router. It
+    does not know the prefix `/sub`, so the path of its routes depends on the caller. The
+    guards of the parent `r` do not run.
+- A chain of factories can have any length, as `f0` that returns the result of `f1`. Omen reads
+  1000 factories one inside the other. For a longer chain, it first reads the last factory of
+  the chain, then the factories before it. The result is the same.
 - A factory can return a literal that holds a router, as `&Server{Mux: router}`. The
   type of the literal can define a method that hides a method of the router. Thus each
   use of the result that is not serving is a use of the second kind.
@@ -1107,14 +1118,14 @@ index, and the other commands, do not know the symbol.
 - A value of a type that is not a type of the framework is not a router. This holds for a
   struct that embeds or holds a router or a multiplexer. A wrapper type can define a
   method with the name of a method of the framework, or the method `ServeHTTP`. Then its
-  values are not routers, and the routes of its factory give no entry, also when a call
+  values are not routers, and the routes of its factory are unresolved, also when a call
   serves the result as the root. Omen compares the name of the type without a pointer,
   a package, and type arguments, so `Server[int]` and `Server[T]` are the type `Server`.
   Omen follows a type alias, as in `type Alias = Server`, and a chain of aliases, to the
   base type. A type has the key of its package, which is a directory, and its name. An
-  alias and its base type are in the same package. A key that two declarations have gives
-  no entry. An alias to a type of another package, or to a type that is not a name, gives
-  no entry when a factory uses it as a wrapper. A cycle of aliases gives no entry too.
+  alias and its base type are in the same package. The routes of the factory are unresolved
+  when two declarations have the key, when the alias is to a type of another package or to a
+  type that is not a name, and when the aliases are a cycle.
 - A branch that never runs gives no entry. This holds for the body of `if false`, the
   `else` branch of `if true`, and the body of `for false`. This holds for the routes of
   `net/http` too. A route under another condition or another loop keeps its entry.
@@ -1230,11 +1241,12 @@ index, and the other commands, do not know the symbol.
 - Any mention of the name of a factory that is not a call is a use of the third kind. A
   function value, a method value, and an argument that is a function are examples. A
   mention of another function with the same name also counts.
-- If one use is of the second or the third kind, omen gives no entry for the routes of
-  the factory. A factory that no use in the repository mentions keeps its routes at the
-  paths of the function. The function can be an entry of a library.
-- A function without a summary that returns a router it made gives no entry for these
-  routes. A function that returns a group or a sub-router gives none either.
+- If one use is of the second or the third kind, the routes of the factory are unresolved,
+  unless the rule for `Mount` gives the path. A factory that no use in the repository
+  mentions keeps its routes at the paths of the function. The function can be an entry of a
+  library.
+- The routes of a function without a summary that returns a router it made are unresolved.
+  The routes of a function that returns a group or a sub-router are unresolved too.
 - These values have no proof, and the routes on them give no entry:
   - the result of a function without a summary
   - the result of a recursive function
@@ -1317,7 +1329,8 @@ index, and the other commands, do not know the symbol.
   made. A bare `return` gives the value of each named result. Each return statement
   counts, so the walk takes the union of the routers.
 - Omen does not recognise these forms. They are coverage gaps, and they give no entry:
-  - a route that a caller registers on the result of a factory of another file
+  - a route that a caller registers on the result of a factory of another file. The routes of
+    the factory itself are unresolved.
   - an echo group that `Host` makes
   - a gorilla/mux route that `NewRoute()` builds
   - the gin methods `Static`, `StaticFile`, `StaticFileFS`, and `StaticFS`

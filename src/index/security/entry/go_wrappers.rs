@@ -306,6 +306,14 @@ impl Prefix {
 /// The text in place of the part of a path that the walk cannot read.
 const UNRESOLVED_PREFIX: &str = "<unresolved>";
 
+/// The path of a route when the walk cannot read the place of its router.
+pub(super) fn unresolved_path(path: &str) -> String {
+    match path {
+        "/" => UNRESOLVED_PREFIX.to_string(),
+        _ => format!("{UNRESOLVED_PREFIX}{path}"),
+    }
+}
+
 struct RouterType {
     inner: Inner,
     methods: HashMap<String, Shape>,
@@ -2806,10 +2814,8 @@ impl WrapperRoutes {
                             (method, path, parameters)
                         }
                     };
-                    let path = if unresolved && path == "/" {
-                        UNRESOLVED_PREFIX.to_string()
-                    } else if unresolved {
-                        format!("{UNRESOLVED_PREFIX}{path}")
+                    let path = if unresolved {
+                        unresolved_path(&path)
                     } else {
                         path
                     };

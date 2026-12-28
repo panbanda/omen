@@ -17,11 +17,13 @@
 //! of the function gives a new router with these prefixes and guards. The routes that
 //! the function registers on its own routers give their entries in the function, with
 //! the paths of the function. A call can attach the returned router to a parent, so the
-//! paths of these routes can depend on the call. When a call anywhere in the repository
-//! attaches the result, or when the use of the result is not known, these routes give
-//! no entry. A call that serves the result as the root does not attach it. A function
-//! that no call in the repository uses keeps its routes. The analysis reads the calls of
-//! the repository one time, with the references of the index, and shares the result.
+//! paths of these routes can depend on the call. When one call mounts the result on a chi
+//! router of the same file, these routes have the path of the mount. When a call anywhere in
+//! the repository attaches the result in another way, or when the use of the result is not
+//! known, their paths start with `<unresolved>`. A call that serves the result as the root
+//! does not attach it. A function that no call in the repository uses keeps its routes. The
+//! analysis reads the calls of the repository one time, with the references of the index, and
+//! shares the result.
 //!
 //! When the syntax does not prove a fact, the walk gives no entry. These values have
 //! no proof: the result of a function without a summary, a package-level router that a
@@ -39,6 +41,7 @@ use std::sync::Arc;
 
 use tree_sitter::Node;
 
+use super::go_wrappers::unresolved_path;
 use super::{
     syntax, Context, Draft, EntryBasis, EntryKind, GuardsUnknownReason, Route, TreeRef, TreeSource,
 };
@@ -61,8 +64,9 @@ const GIN_ANY: [&str; 9] = [
     "GET", "POST", "PUT", "PATCH", "HEAD", "OPTIONS", "DELETE", "CONNECT", "TRACE",
 ];
 
-/// The depth of a chain of calls that the walk reads.
-pub(super) const EVAL_DEPTH_LIMIT: usize = 1000;
+/// The number of factories that the walk reads one inside the other. A longer chain of factories
+/// starts again from its last function. See `Routes::read_callees`.
+pub(super) const FACTORY_DEPTH_LIMIT: usize = 1000;
 
 /// The interpreter of the routes is a walk with recursion: `closure` reads a nested function
 /// literal, `walk_declared` reads a called factory, and `eval` reads the operand of a call,
@@ -684,6 +688,34 @@ enum Step<'t> {
     LeaveBranch,
 }
 
+/// The prefix that a summary gives to a router. The factories of a chain share its list.
+#[derive(Clone)]
+struct Base {
+    /// None means that the library rejects the prefix.
+    state: Option<PrefixState>,
+    /// A group or a sub-router gave a prefix.
+    given: bool,
+}
+
+impl Default for Base {
+    fn default() -> Self {
+        Self {
+            state: Some(PrefixState::default()),
+            given: false,
+        }
+    }
+}
+
+impl Base {
+    fn extend(&mut self, framework: Framework, part: &str) {
+        self.state = self
+            .state
+            .as_ref()
+            .and_then(|state| framework.extend(state, part));
+        self.given |= !part.is_empty();
+    }
+}
+
 #[derive(Clone)]
 struct Router {
     framework: Framework,
@@ -703,8 +735,11 @@ struct Router {
     owner: usize,
     /// A parameter gave the router. The function that changes it is not pure.
     external: bool,
-    /// The prefixes of the router in the function that made it, from a summary.
-    base: Vec<String>,
+    /// The prefix of the router in the function that made it, from a summary.
+    base: Base,
+    /// The router has routes, and omen does not know where the code places it. The entries of its
+    /// routes, and of the routers below it, have a path that starts with `<unresolved>`.
+    unplaced: bool,
     /// The innermost branch at the place that made the router.
     created_in: BranchId,
     /// The bodies of the functions of the calls that added middleware.
@@ -748,14 +783,16 @@ struct Record {
 #[derive(Clone)]
 struct Summary {
     framework: Framework,
-    prefixes: Vec<String>,
+    base: Base,
     guards: Vec<String>,
+    /// The router is a sub-router that chi gives to the caller without its parent.
+    unplaced: bool,
     /// The function adds a guard in a branch that does not run whenever the router exists.
     conditional: bool,
 }
 
 struct Lineage {
-    prefixes: Vec<String>,
+    base: Base,
     guards: Vec<String>,
 }
 
@@ -1662,16 +1699,15 @@ impl<'a> Context<'a> {
             .is_referenced(key)
     }
 
-    /// Tells if a call anywhere in the repository attaches the result of the function, or
-    /// uses it in a way that the walk cannot classify. The analysis computes the facts
-    /// one time for all files.
-    fn go_factory_blocked(&self, key: &str) -> bool {
+    /// The use of the result of the function in the whole repository. The analysis computes the
+    /// facts one time for all files.
+    fn go_factory_use(&self, key: &str) -> FactoryUse {
         self.all_parsed
             .shared()
             .go_packages
             .get_or_init(|| CallSites::build(self.all, self.all_parsed))
             .call_sites
-            .is_blocked(key)
+            .factory_use(key)
     }
 
     /// The name of a guard that a call or an identifier gives, as `auth` or `middleware.Auth`.
@@ -2871,21 +2907,56 @@ const HANDLER_METHODS: [&str; 7] = [
     "Pre",
 ];
 
+/// The use of the result of a factory, from the weakest to the strongest.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(super) enum FactoryUse {
+    /// Each call serves the result as the root, or only registers on it.
+    Served,
+    /// A call gives the result to `Mount`, and no call is `Attached`.
+    Mounted,
+    /// A call attaches the result in another way, or the walk cannot classify the call.
+    Attached,
+}
+
+impl FactoryUse {
+    fn from_attached(attached: bool) -> Self {
+        if attached {
+            Self::Attached
+        } else {
+            Self::Served
+        }
+    }
+}
+
+/// The mounted handler of a call `router.Mount(pattern, handler)`.
+fn mount_argument<'t, 's>(call: Node<'t>, text: &dyn Fn(Node<'t>) -> &'s str) -> Option<Node<'t>> {
+    let function = call
+        .child_by_field_name("function")
+        .filter(|function| function.kind() == "selector_expression")?;
+    if text(function.child_by_field_name("field")?) != "Mount" {
+        return None;
+    }
+    match syntax::items(call.child_by_field_name("arguments")?).as_slice() {
+        [_, mounted] => Some(*mounted),
+        _ => None,
+    }
+}
+
 /// The factories of the repository with a call that attaches the result, or that the
 /// walk cannot classify. A factory is a function or a method that returns a router. A call
 /// serves the result as the root, or it attaches it to a parent. One pass over the files
 /// that call a factory gives the facts for the whole analysis.
 #[derive(Default)]
 pub(super) struct CallSites {
-    /// The keys of the symbols of the factories.
-    blocked: HashSet<String>,
+    /// The use of each factory that a call attaches, by the key of its symbol.
+    uses: HashMap<String, FactoryUse>,
     /// The keys of the functions that a reference names anywhere in the repository.
     referenced: HashSet<String>,
 }
 
 impl CallSites {
-    pub(super) fn is_blocked(&self, key: &str) -> bool {
-        self.blocked.contains(key)
+    fn factory_use(&self, key: &str) -> FactoryUse {
+        self.uses.get(key).copied().unwrap_or(FactoryUse::Served)
     }
 
     pub(super) fn is_referenced(&self, key: &str) -> bool {
@@ -2998,7 +3069,7 @@ impl CallSites {
             let directory = directory_of(key.split('#').next().unwrap_or("")).to_string();
             let bare = kind.trim_start_matches(['*', '&']);
             let bare = bare.split('[').next().unwrap_or(bare);
-            // A type of another package is not read, so a value of it gives no entry.
+            // A type of another package is not read, so the use of its values is not known.
             let resolved = if bare.contains('.') {
                 None
             } else {
@@ -3053,6 +3124,7 @@ impl CallSites {
                 by_name.entry(&symbol.name).or_default().push(&symbol.key);
             }
         }
+        let mut mounted: HashSet<String> = HashSet::new();
         let mut blocked_names: HashSet<&str> = HashSet::new();
         for (position, file) in files.iter().enumerate() {
             if factories.is_empty() || file.language != Language::Go {
@@ -3130,11 +3202,14 @@ impl CallSites {
                             FileUses::new(tree.root_node(), &tree.source, file, &context, true)
                         })
                     };
-                    if index.is_blocked(
+                    let found = index.use_of(
                         reference.name_range.start_byte,
                         reference.name_range.end_byte,
                         strict,
-                    ) {
+                    );
+                    if found == FactoryUse::Mounted {
+                        mounted.extend(keys.into_iter().map(str::to_string));
+                    } else if found == FactoryUse::Attached {
                         blocked.extend(keys.into_iter().map(str::to_string));
                     }
                 }
@@ -3148,12 +3223,14 @@ impl CallSites {
                 blocked.extend(keys.iter().map(|key| key.to_string()));
             }
         }
+        let uses = mounted
+            .into_iter()
+            .map(|key| (key, FactoryUse::Mounted))
+            .chain(blocked.into_iter().map(|key| (key, FactoryUse::Attached)))
+            .collect();
         GoPackages {
             names,
-            call_sites: Self {
-                blocked,
-                referenced,
-            },
+            call_sites: Self { uses, referenced },
             wrappers: wrapper_walk.finish(),
         }
     }
@@ -3221,6 +3298,8 @@ struct FileUses<'t, 'c> {
     /// The same, when any method of the router counts as a bad use. A wrapper type can
     /// shadow a method of the router.
     bad_strict: HashMap<String, Vec<usize>>,
+    /// The start of each use of a name as the mounted handler of `Mount`, by name, in order.
+    mounts: HashMap<String, Vec<usize>>,
     /// A call that registers a route on the result is a use that the walk cannot order. A
     /// file that does not declare the factory uses this mode.
     registrations_block: bool,
@@ -3242,6 +3321,7 @@ impl<'t, 'c> FileUses<'t, 'c> {
             http: package_names(file, |module| module == "net/http", "http"),
             bad: HashMap::new(),
             bad_strict: HashMap::new(),
+            mounts: HashMap::new(),
         };
         // The walk keeps the ancestors of each node. `Node::parent` searches down from the root,
         // so a call for each name costs time in proportion to the depth.
@@ -3249,9 +3329,19 @@ impl<'t, 'c> FileUses<'t, 'c> {
         let mut pending = vec![(root, 0)];
         while let Some((node, depth)) = pending.pop() {
             ancestors.truncate(depth);
-            if node.kind() == "identifier" && uses.is_bad_use(node, &ancestors, true) {
+            let found = if node.kind() == "identifier" {
+                uses.variable_use(node, &ancestors, true)
+            } else {
+                FactoryUse::Served
+            };
+            if found == FactoryUse::Mounted {
+                uses.mounts
+                    .entry(uses.text(node).to_string())
+                    .or_default()
+                    .push(node.start_byte());
+            } else if found == FactoryUse::Attached {
                 let name = uses.text(node).to_string();
-                if uses.is_bad_use(node, &ancestors, false) {
+                if uses.variable_use(node, &ancestors, false) == FactoryUse::Attached {
                     uses.bad
                         .entry(name.clone())
                         .or_default()
@@ -3344,10 +3434,26 @@ impl<'t, 'c> FileUses<'t, 'c> {
             && !self.context.is_go_shadowed(package)
     }
 
-    /// Tells if a use of a name is not a use as a router that the walk understands. A router
-    /// that a variable holds is only a receiver of a call, or the root handler of a server.
+    /// The use of an argument of a call: the root handler of a server, the handler of a mount,
+    /// or a use that the walk does not follow.
+    fn argument_use(&self, argument: Node<'t>, call: Option<Node<'t>>) -> FactoryUse {
+        let mounted = || {
+            call.filter(|call| call.kind() == "call_expression")
+                .and_then(|call| mount_argument(call, &|name| self.text(name)))
+        };
+        if self.is_sink(call) {
+            FactoryUse::Served
+        } else if mounted() == Some(argument) {
+            FactoryUse::Mounted
+        } else {
+            FactoryUse::Attached
+        }
+    }
+
+    /// The use of a name, if the name holds a router. A use that the walk understands is a
+    /// receiver of a call, the root handler of a server, or the handler of a mount.
     /// `ancestors` holds the ancestors of the node, with its parent last.
-    fn is_bad_use(&self, node: Node<'t>, ancestors: &[Node<'t>], strict: bool) -> bool {
+    fn variable_use(&self, node: Node<'t>, ancestors: &[Node<'t>], strict: bool) -> FactoryUse {
         let mut child = node;
         let mut up = ancestors.iter().rev().copied();
         let mut parent = up.next();
@@ -3356,16 +3462,16 @@ impl<'t, 'c> FileUses<'t, 'c> {
             parent = up.next();
         }
         let Some(parent) = parent else {
-            return false;
+            return FactoryUse::Served;
         };
         let grand = up.next();
-        match parent.kind() {
+        let attached = match parent.kind() {
             "selector_expression" => strict || !self.is_router_call(parent, child, grand),
-            "argument_list" => !self.is_sink(grand),
+            "argument_list" => return self.argument_use(child, grand),
             "var_spec" => parent.child_by_field_name("value") == Some(child),
             "expression_list" => {
                 let Some(grand) = grand else {
-                    return false;
+                    return FactoryUse::Served;
                 };
                 match grand.kind() {
                     "short_var_declaration" | "assignment_statement" => {
@@ -3384,14 +3490,14 @@ impl<'t, 'c> FileUses<'t, 'c> {
             }
             "block" | "statement_list" | "expression_statement" | "source_file" => false,
             _ => true,
-        }
+        };
+        FactoryUse::from_attached(attached)
     }
 
-    /// Tells if the call site that has the name at these bytes attaches the result, or has
-    /// a use that the walk cannot classify.
-    fn is_blocked(&self, start: usize, end: usize, strict: bool) -> bool {
+    /// The use of the result of the call site that has the name at these bytes.
+    fn use_of(&self, start: usize, end: usize, strict: bool) -> FactoryUse {
         let Some(mut node) = self.root.descendant_for_byte_range(start, end) else {
-            return true;
+            return FactoryUse::Attached;
         };
         let call = loop {
             if node.kind() == "call_expression"
@@ -3403,7 +3509,7 @@ impl<'t, 'c> FileUses<'t, 'c> {
             }
             match node.parent() {
                 Some(parent) => node = parent,
-                None => return true,
+                None => return FactoryUse::Attached,
             }
         };
         let mut value = call;
@@ -3413,12 +3519,12 @@ impl<'t, 'c> FileUses<'t, 'c> {
             parent = found.parent();
         }
         let Some(parent) = parent else {
-            return true;
+            return FactoryUse::Attached;
         };
-        match parent.kind() {
+        let attached = match parent.kind() {
             "expression_statement" => false,
             "selector_expression" => strict || !self.is_router_call(parent, value, parent.parent()),
-            "argument_list" => !self.is_sink(parent.parent()),
+            "argument_list" => return self.argument_use(value, parent.parent()),
             "literal_element" | "keyed_element" => {
                 let mut up = parent.parent();
                 while let Some(found) = up.filter(|found| found.kind() != "composite_literal") {
@@ -3426,27 +3532,28 @@ impl<'t, 'c> FileUses<'t, 'c> {
                 }
                 !up.is_some_and(|literal| self.is_server_literal(literal))
             }
-            "expression_list" => self.is_blocked_assignment(value, parent, strict),
-            "var_spec" => true,
+            "expression_list" => return self.assignment_use(value, parent, strict),
             _ => true,
-        }
+        };
+        FactoryUse::from_attached(attached)
     }
 
-    /// A call in a list of values: a local variable that only receives calls, or the blank name.
-    fn is_blocked_assignment(&self, value: Node<'t>, list: Node<'t>, strict: bool) -> bool {
+    /// The use of a call in a list of values. A local variable that only receives calls, or the
+    /// blank name, does not attach the result.
+    fn assignment_use(&self, value: Node<'t>, list: Node<'t>, strict: bool) -> FactoryUse {
         let Some(declaration) = list.parent() else {
-            return true;
+            return FactoryUse::Attached;
         };
         let kind = declaration.kind();
         if !matches!(
             kind,
             "short_var_declaration" | "var_spec" | "assignment_statement"
         ) {
-            return true;
+            return FactoryUse::Attached;
         }
         let values = syntax::items(list);
         let Some(position) = values.iter().position(|candidate| *candidate == value) else {
-            return true;
+            return FactoryUse::Attached;
         };
         let mut cursor = declaration.walk();
         let names: Vec<Node<'t>> = if kind == "var_spec" {
@@ -3455,33 +3562,41 @@ impl<'t, 'c> FileUses<'t, 'c> {
                 .collect()
         } else {
             let Some(left) = declaration.child_by_field_name("left") else {
-                return true;
+                return FactoryUse::Attached;
             };
             syntax::items(left)
         };
         let Some(target) = names.get(position).filter(|_| names.len() == values.len()) else {
-            return true;
+            return FactoryUse::Attached;
         };
         let name = self.text(*target);
         if name == "_" {
-            return false;
+            return FactoryUse::Served;
         }
         if kind == "assignment_statement" {
-            return true;
+            return FactoryUse::Attached;
         }
         let mut block = declaration.parent();
         while let Some(found) = block.filter(|found| found.kind() != "block") {
             block = found.parent();
         }
         let Some(block) = block else {
-            return true;
+            return FactoryUse::Attached;
         };
         let (from, to) = (declaration.end_byte(), block.end_byte());
-        let bad = if strict { &self.bad_strict } else { &self.bad };
-        bad.get(name).is_some_and(|starts| {
-            let first = starts.partition_point(|start| *start <= from);
-            starts.get(first).is_some_and(|start| *start < to)
-        })
+        let is_used = |uses: &HashMap<String, Vec<usize>>| {
+            uses.get(name).is_some_and(|starts| {
+                let first = starts.partition_point(|start| *start <= from);
+                starts.get(first).is_some_and(|start| *start < to)
+            })
+        };
+        if is_used(if strict { &self.bad_strict } else { &self.bad }) {
+            FactoryUse::Attached
+        } else if is_used(&self.mounts) {
+            FactoryUse::Mounted
+        } else {
+            FactoryUse::Served
+        }
     }
 }
 
@@ -3547,6 +3662,9 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
             returned_of: HashMap::new(),
             components: HashMap::new(),
             attached: HashSet::new(),
+            mounted_factories: BTreeSet::new(),
+            returned_handlers: Vec::new(),
+            linked: HashSet::new(),
             owners: 0,
             frames: Vec::new(),
             mounts: HashSet::new(),
@@ -3556,7 +3674,8 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
             prefix_next: false,
             omit_next: false,
             mount_next: false,
-            eval_depth: 0,
+            factory_depth: 0,
+            reading_callees: false,
             eval_memo: HashMap::new(),
             scanned: HashSet::new(),
             dry,
@@ -3617,8 +3736,14 @@ struct Routes<'c, 'a, 't> {
     /// The routers of the returned router of each factory, and the routers that join to it.
     components: HashMap<String, Vec<usize>>,
     /// The factories whose result a call can attach to a parent. Their own routes have
-    /// paths that depend on the call.
+    /// paths that depend on the call. See `place_factories`.
     attached: HashSet<String>,
+    /// The factories whose result a `Mount` of chi attaches, and that no other use attaches.
+    mounted_factories: BTreeSet<String>,
+    /// The chi sub-routers that a function returns without their parent.
+    returned_handlers: Vec<usize>,
+    /// The arguments of the calls of `Mount` that joined a router to its parent, by node id.
+    linked: HashSet<usize>,
     owners: usize,
     frames: Vec<Frame>,
     /// The mounts that the walk made: the child, the parent, and the prefix.
@@ -3631,7 +3756,10 @@ struct Routes<'c, 'a, 't> {
     prefix_next: bool,
     omit_next: bool,
     mount_next: bool,
-    eval_depth: usize,
+    /// The number of factories around the current node that a call reads.
+    factory_depth: usize,
+    /// The walk is in `read_callees`.
+    reading_callees: bool,
     /// The router that each call gave, by the id of the node.
     eval_memo: HashMap<usize, Option<usize>>,
     /// The calls of the chains that the walk read from their last call.
@@ -4190,6 +4318,12 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
         for router in returned {
             if self.made_by(router, owner) {
                 made.push(router);
+                // chi gives a sub-router to the caller without its parent, so the path of its
+                // routes depends on the caller, and not on the pattern of `Route`.
+                self.returned_handlers.extend(
+                    self.chi_handler(router)
+                        .filter(|handler| !self.routers[*handler].links.is_empty()),
+                );
             }
         }
         let comp = (!made.is_empty()).then(|| {
@@ -4203,17 +4337,20 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
                 && !frame.wrapped
                 && summary
                     .as_ref()
-                    .is_none_or(|summary| !summary.prefixes.is_empty());
+                    .is_none_or(|summary| summary.base.given || summary.unplaced);
             if let Some(key) = &key {
                 self.factory_keys
                     .push((key.clone(), frame.wrapper_type.clone()));
             }
-            let attached_in_the_repository = !self.dry
-                && key
-                    .as_deref()
-                    .is_some_and(|key| self.context.go_factory_blocked(key));
-            if needs_a_summary || attached_in_the_repository {
+            let uses = key
+                .as_deref()
+                .filter(|_| !self.dry)
+                .map_or(FactoryUse::Served, |key| self.context.go_factory_use(key));
+            if needs_a_summary || uses == FactoryUse::Attached {
                 self.attached.insert(id.clone());
+            }
+            if uses == FactoryUse::Mounted {
+                self.mounted_factories.insert(id.clone());
             }
             if self.routed_owners.contains(&owner) {
                 self.routed_factories.insert(id.clone());
@@ -4248,8 +4385,7 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
     }
 
     /// A registration on the router that a call of a factory gave, or on a group of it, can
-    /// replace a route of the factory or be replaced by it. Then the routes of both give no
-    /// entry.
+    /// replace a route of the factory or be replaced by it. See `place_factories`.
     fn note_registration(&mut self, router: usize) {
         let root = self.find(router);
         let fresh = [root, router].into_iter().find(|id| {
@@ -4452,10 +4588,14 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
                 _ => break,
             }
         }
+        let unplaced = self
+            .chi_handler(router)
+            .is_some_and(|handler| !self.routers[handler].links.is_empty());
         Some(Summary {
             framework: self.routers[router].framework,
-            prefixes: place.prefixes,
+            base: place.base,
             guards: place.guards,
+            unplaced,
             conditional: conditional || inherited,
         })
     }
@@ -4469,7 +4609,17 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
             self.cyclic.insert(name.to_string());
             return None;
         }
+        if self.factory_depth >= FACTORY_DEPTH_LIMIT && !self.walked.contains(name) {
+            // `read_callees` reads each function before its callers, so only a cycle of functions
+            // comes here again. A cycle has no summary.
+            if self.reading_callees {
+                return None;
+            }
+            self.read_callees(name);
+        }
+        self.factory_depth += 1;
         self.walk_declared(node, Some(name));
+        self.factory_depth -= 1;
         let summary = self.summaries.get(name)?.clone()?;
         let id = self.make_root(summary.framework);
         let router = &mut self.routers[id];
@@ -4478,11 +4628,56 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
             router.pre_conditional = true;
             router.conditional_from = 0;
         }
-        router.mountable = summary.prefixes.is_empty();
-        router.base = summary.prefixes;
+        router.mountable = !summary.base.given;
+        router.base = summary.base;
+        router.unplaced = summary.unplaced;
         self.fresh_of.insert(id, name.to_string());
         *self.fresh_calls.entry(name.to_string()).or_default() += 1;
         Some(id)
+    }
+
+    /// Reads the functions that `name` calls, and the functions that those call, each before
+    /// its callers. The search has a stack of its own, so a chain of factories of any length
+    /// needs no recursion. Then the walk of each function finds its callees in place.
+    fn read_callees(&mut self, name: &str) {
+        enum Visit<'f> {
+            Enter(&'f str),
+            Leave(&'f str),
+        }
+        let depth = std::mem::take(&mut self.factory_depth);
+        self.reading_callees = true;
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut stack: Vec<Visit<'_>> = vec![Visit::Enter(name)];
+        while let Some(visit) = stack.pop() {
+            let (Visit::Enter(name) | Visit::Leave(name)) = visit;
+            let Some(node) = self.functions.get(name).copied() else {
+                continue;
+            };
+            if matches!(visit, Visit::Leave(_)) {
+                if !self.in_progress.contains(name) {
+                    self.walk_declared(node, Some(name));
+                }
+                continue;
+            }
+            if node.child_by_field_name("result").is_none()
+                || self.walked.contains(name)
+                || !seen.insert(name)
+            {
+                continue;
+            }
+            stack.push(Visit::Leave(name));
+            let mut pending = vec![node];
+            while let Some(current) = pending.pop() {
+                let callee = (current.kind() == "call_expression")
+                    .then(|| current.child_by_field_name("function"))
+                    .flatten()
+                    .filter(|function| function.kind() == "identifier");
+                stack.extend(callee.map(|callee| Visit::Enter(self.text(callee))));
+                pending.extend(Self::named_children(current));
+            }
+        }
+        self.reading_callees = false;
+        self.factory_depth = depth;
     }
 
     fn closure(&mut self, literal: Node<'t>, bound: Option<usize>) {
@@ -4628,7 +4823,8 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
             inline: false,
             owner: self.current_owner(),
             external: false,
-            base: Vec::new(),
+            base: Base::default(),
+            unplaced: false,
             created_in: self.current_branch(),
             guard_bodies: GuardBodies::None,
             conditional_place: GuardBodies::None,
@@ -4665,7 +4861,8 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
             inline: false,
             owner: self.current_owner(),
             external: false,
-            base: Vec::new(),
+            base: Base::default(),
+            unplaced: false,
             created_in: self.current_branch(),
             guard_bodies: GuardBodies::None,
             conditional_place: GuardBodies::None,
@@ -4837,72 +5034,66 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
 
     /// The router that an expression gives, when the syntax proves it.
     ///
-    /// A parenthesis and each call of a chain such as `r.Group("/a").Group("/b")` are one
-    /// level of `eval_depth` each. The levels wait on a stack and not in recursion, so a long
-    /// chain does not overflow the stack of the thread.
+    /// The parentheses and the calls of a chain such as `r.Group("/a").Group("/b")` wait on a
+    /// stack and not in recursion, so a long chain does not overflow the stack of the thread.
     fn eval(&mut self, expression: Node<'t>) -> Option<usize> {
         on_grown_stack(|| self.eval_levels(expression))
     }
 
     fn eval_levels(&mut self, expression: Node<'t>) -> Option<usize> {
-        enum Level<'tree> {
-            Parenthesis,
-            Call(Node<'tree>),
-        }
-        // A call has one result. A chain that is deeper than the limit gives no router, so each
-        // route on it gives no entry, and each call of it is read one time.
-        let mut levels: Vec<(Level<'t>, usize)> = Vec::new();
+        // A call has one result, and each call of a chain is read one time.
+        let mut calls: Vec<Node<'t>> = Vec::new();
         let mut expression = expression;
         let mut router = loop {
-            let is_call = expression.kind() == "call_expression";
-            if is_call {
-                if let Some(known) = self.eval_memo.get(&expression.id()) {
-                    break *known;
-                }
-            }
-            if self.eval_depth >= EVAL_DEPTH_LIMIT {
-                if is_call {
-                    self.eval_memo.insert(expression.id(), None);
-                }
-                break None;
-            }
-            let depth = self.eval_depth;
-            self.eval_depth += 1;
-            let found = match expression.kind() {
+            match expression.kind() {
                 "parenthesized_expression" => match syntax::first_item(expression) {
-                    Some(inner) => {
-                        levels.push((Level::Parenthesis, depth));
-                        expression = inner;
-                        continue;
-                    }
-                    None => None,
+                    Some(inner) => expression = inner,
+                    None => break None,
                 },
-                "identifier" => self.lookup(self.text(expression)).flatten(),
-                "call_expression" => match self.eval_call(expression) {
-                    CallStep::Done(found) => found,
-                    CallStep::Operand(operand) => {
-                        levels.push((Level::Call(expression), depth));
-                        expression = operand;
-                        continue;
+                "identifier" => break self.lookup(self.text(expression)).flatten(),
+                "call_expression" => {
+                    if let Some(known) = self.eval_memo.get(&expression.id()) {
+                        break *known;
                     }
-                },
-                _ => None,
-            };
-            self.eval_depth = depth;
-            if is_call {
-                self.eval_memo.insert(expression.id(), found);
+                    match self.eval_call(expression) {
+                        CallStep::Done(found) => {
+                            self.eval_memo.insert(expression.id(), found);
+                            break found;
+                        }
+                        CallStep::Operand(operand) => {
+                            calls.push(expression);
+                            expression = operand;
+                        }
+                    }
+                }
+                _ => break None,
             }
-            break found;
         };
-        while let Some((level, depth)) = levels.pop() {
-            if let Level::Call(call) = level {
-                self.eval_depth = depth + 1;
-                router = router.and_then(|parent| self.eval_method(call, parent));
-                self.eval_memo.insert(call.id(), router);
-            }
-            self.eval_depth = depth;
+        while let Some(call) = calls.pop() {
+            router = match self.subrouter_operand(call) {
+                Some(operand) => {
+                    let child = router.and_then(|parent| self.subrouter(parent, operand));
+                    if child.is_none() {
+                        self.push_unread_subrouter(operand, Span::of(&call));
+                    }
+                    child
+                }
+                None => router.and_then(|parent| self.eval_method(call, parent)),
+            };
+            self.eval_memo.insert(call.id(), router);
         }
         router
+    }
+
+    /// The operand of a call of `Subrouter`, as `router.PathPrefix("/api")` is in
+    /// `router.PathPrefix("/api").Subrouter()`.
+    fn subrouter_operand(&self, call: Node<'t>) -> Option<Node<'t>> {
+        let function = call
+            .child_by_field_name("function")
+            .filter(|function| function.kind() == "selector_expression")?;
+        (self.text(function.child_by_field_name("field")?) == "Subrouter")
+            .then(|| function.child_by_field_name("operand"))
+            .flatten()
     }
 
     /// The first part of the evaluation of a call: the result, or the operand that the
@@ -4934,11 +5125,11 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
             }
         }
         if name == "Subrouter" {
-            let child = self.subrouter(operand);
-            if child.is_none() {
+            let parent = self.path_prefix_router(operand);
+            if parent.is_none() {
                 self.push_unread_subrouter(operand, Span::of(&call));
             }
-            return CallStep::Done(child);
+            return parent.map_or(CallStep::Done(None), CallStep::Operand);
         }
         CallStep::Operand(operand)
     }
@@ -5165,11 +5356,24 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
     }
 
     fn call(&mut self, node: Node<'t>) {
+        let mounted = mount_argument(node, &|name| self.text(name));
         if !self.is_root_sink(node) {
             for argument in Context::arguments_of(node) {
-                self.escape(argument);
+                if Some(argument) != mounted {
+                    self.escape(argument);
+                }
             }
         }
+        self.router_call(node);
+        // A `Mount` that omen reads gives a place to the router. Another call is a use that
+        // omen does not follow.
+        if let Some(mounted) = mounted.filter(|mounted| !self.linked.contains(&mounted.id())) {
+            self.escape(mounted);
+        }
+    }
+
+    /// Reads a call of a method of a router.
+    fn router_call(&mut self, node: Node<'t>) {
         let Some(function) = node.child_by_field_name("function") else {
             return;
         };
@@ -5347,9 +5551,13 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
     /// registration of the router that the chain starts from.
     fn push_unread_subrouter(&mut self, operand: Node<'t>, range: Span) {
         let mut current = operand;
-        for _ in 0..EVAL_DEPTH_LIMIT {
+        loop {
             if let Some(router) = self.eval(current) {
                 self.push_opaque(router, range);
+                return;
+            }
+            // The evaluation of an inner call of `Subrouter` read the rest of the chain.
+            if self.subrouter_operand(current).is_some() {
                 return;
             }
             let Some(next) = current
@@ -5363,16 +5571,18 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
         }
     }
 
-    /// `router.PathPrefix("/api").Subrouter()`: `operand` is the call of `PathPrefix`.
-    fn subrouter(&mut self, operand: Node<'t>) -> Option<usize> {
-        let function = operand.child_by_field_name("function")?;
-        if operand.kind() != "call_expression"
-            || function.kind() != "selector_expression"
-            || self.text(function.child_by_field_name("field")?) != "PathPrefix"
-        {
-            return None;
-        }
-        let parent = self.eval(function.child_by_field_name("operand")?)?;
+    /// The router expression of `router.PathPrefix("/api")`.
+    fn path_prefix_router(&self, call: Node<'t>) -> Option<Node<'t>> {
+        let function = call.child_by_field_name("function")?;
+        (call.kind() == "call_expression"
+            && function.kind() == "selector_expression"
+            && self.text(function.child_by_field_name("field")?) == "PathPrefix")
+            .then(|| function.child_by_field_name("operand"))
+            .flatten()
+    }
+
+    /// `parent.PathPrefix("/api").Subrouter()`: `operand` is the call of `PathPrefix`.
+    fn subrouter(&mut self, parent: usize, operand: Node<'t>) -> Option<usize> {
         if self.routers[parent].framework != Framework::Mux {
             return None;
         }
@@ -5785,6 +5995,7 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
             return;
         }
         self.mounts.insert((child, parent, prefix.to_string()));
+        self.linked.insert(mounted.id());
         let link = Link {
             parent,
             parent_len: self.routers[parent].guards.len(),
@@ -5906,8 +6117,10 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
         }
     }
 
-    /// The prefixes and the guards of a router at this time. The walk goes up from the
-    /// router one time. A router that has no place that the file proves gives none.
+    /// The prefix and the guards of a router at this time. The walk goes up from the router
+    /// one time. A router that has no place that the file proves gives none. A chi router that
+    /// `With` or `Group` did not make is a handler of its own: its parent sends requests to it,
+    /// and it does not know the prefix or the middleware of its parent. The walk ends there.
     fn place_now(&self, id: usize, limit: Option<usize>) -> Option<Lineage> {
         let mut chain = vec![id];
         let mut current = id;
@@ -5918,6 +6131,7 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
             }
             match router.links.as_slice() {
                 [] => break,
+                _ if router.framework == Framework::Chi && !router.inline => break,
                 [link] => {
                     current = link.parent;
                     chain.push(current);
@@ -5926,7 +6140,7 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
             }
         }
         let root = *chain.last()?;
-        let mut prefixes = self.routers[root].base.clone();
+        let mut base = self.routers[root].base.clone();
         let mut guards: Vec<String> = Vec::new();
         for pair in chain.windows(2).rev() {
             let (child, parent) = (pair[0], pair[1]);
@@ -5936,15 +6150,27 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
             extend_capped(&mut guards, above.pre.iter());
             let count = Self::visible_guards(above, above_limit);
             extend_capped(&mut guards, above.guards[..count].iter());
-            if !link.prefix.is_empty() {
-                prefixes.push(link.prefix.clone());
-            }
+            base.extend(above.framework, &link.prefix);
         }
         let router = &self.routers[id];
         extend_capped(&mut guards, router.pre.iter());
         let count = Self::visible_guards(router, limit);
         extend_capped(&mut guards, router.guards[..count].iter());
-        Some(Lineage { prefixes, guards })
+        Some(Lineage { base, guards })
+    }
+
+    /// The chi router that serves the requests of a router: the router itself, or the router
+    /// that `With` or `Group` made it from.
+    fn chi_handler(&self, router: usize) -> Option<usize> {
+        let mut current = router;
+        loop {
+            let found = &self.routers[current];
+            match found.links.as_slice() {
+                _ if found.framework != Framework::Chi => return None,
+                [link] if found.inline => current = link.parent,
+                _ => return Some(current),
+            }
+        }
     }
 
     /// Tells if the branch is the top of a function body or the level of the package: no
@@ -5999,14 +6225,10 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
         let router = &self.routers[node];
         match router.links.as_slice() {
             [] => Up {
-                state: router
-                    .base
-                    .iter()
-                    .try_fold(PrefixState::default(), |state, part| {
-                        router.framework.extend(&state, part)
-                    }),
+                state: router.base.state.clone(),
                 guards: Rc::default(),
                 conditional: false,
+                unplaced: router.unplaced,
                 dead: false,
             },
             [link] => {
@@ -6036,6 +6258,7 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
                         || above.pre_conditional
                         || count > above.conditional_from
                         || Self::unordered(above, link.body),
+                    unplaced: router.unplaced || parent.unplaced,
                     dead: parent.dead || above.partial,
                 }
             }
@@ -6043,11 +6266,158 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
         }
     }
 
-    fn finish(self, out: &mut Vec<Draft>) {
+    /// Tells for each router if `own` holds for it or for a router above it. The mounts form a
+    /// forest, so each router has one walk up to a router that is known.
+    fn inherited(&self, own: impl Fn(usize) -> bool) -> Vec<bool> {
+        let mut known: Vec<Option<bool>> = vec![None; self.routers.len()];
+        for start in 0..self.routers.len() {
+            let mut path = Vec::new();
+            let mut current = start;
+            let result = loop {
+                if let Some(known) = known[current] {
+                    break known;
+                }
+                path.push(current);
+                if own(current) {
+                    break true;
+                }
+                match self.routers[current].links.as_slice() {
+                    [link] => current = link.parent,
+                    _ => break false,
+                }
+            };
+            for node in path {
+                known[node] = Some(result);
+            }
+        }
+        known.into_iter().map(|known| known == Some(true)).collect()
+    }
+
+    /// The tree of each router. The tree of a chi router is the tree of the router that `With` or
+    /// `Group` came from. A parent has a lower number than its child.
+    fn trees(&self) -> Vec<usize> {
+        let mut trees: Vec<usize> = Vec::with_capacity(self.routers.len());
+        for (id, router) in self.routers.iter().enumerate() {
+            trees.push(match router.links.as_slice() {
+                [link] if router.inline && link.parent < id => trees[link.parent],
+                _ => id,
+            });
+        }
+        trees
+    }
+
+    /// Places the routers of the factories, and gives the router of each factory that stands for
+    /// the router of its one call.
+    ///
+    /// A call of a factory gives a new router, and the routes of the factory are on the router
+    /// that the factory returns. The two are one router when the factory has one call. Then the
+    /// routes of both are in one order, the order of the registrations, and the rules of the
+    /// framework apply to them. When that call mounts the router, and the repository has no
+    /// other use of the factory, the router has the place of the mount. Otherwise the place of
+    /// the routes, or their order, depends on the calls, so omen marks the routers.
+    fn place_factories(&mut self) -> HashMap<usize, usize> {
+        let mut fresh: Vec<(usize, String)> =
+            std::mem::take(&mut self.fresh_of).into_iter().collect();
+        fresh.sort_unstable();
+        let in_repository = std::mem::take(&mut self.mounted_factories);
+        let mut names = in_repository.clone();
+        names.extend(self.registered_fresh.iter().cloned());
+        let mut call_of: HashMap<&str, usize> = HashMap::new();
+        for (router, name) in &fresh {
+            if !self.routers[*router].links.is_empty() {
+                names.insert(name.clone());
+            }
+            call_of.insert(name, *router);
+        }
+        // A registration that omen cannot read can replace a mount on the same tree that runs only
+        // when the registration runs.
+        let order = self.branch_tree.order();
+        let trees = self.trees();
+        let mut unread: HashMap<usize, Vec<BranchId>> = HashMap::new();
+        for record in self.records.iter().filter(|record| record.opaque) {
+            let branches = unread.entry(trees[record.router]).or_default();
+            branches.push(record.branch);
+        }
+        let unread: HashMap<usize, BranchCover> = unread
+            .into_iter()
+            .map(|(tree, branches)| (tree, order.cover(branches)))
+            .collect();
+        let closed = self.inherited(|id| {
+            let router = &self.routers[id];
+            router.partial
+                || match router.links.as_slice() {
+                    [] => false,
+                    [link] => unread
+                        .get(&trees[link.parent])
+                        .is_some_and(|cover| cover.runs_whenever(&order, link.branch)),
+                    _ => true,
+                }
+        });
+        let mut joined: HashMap<usize, usize> = HashMap::new();
+        for name in &names {
+            let one = call_of
+                .get(name.as_str())
+                .copied()
+                .filter(|_| self.fresh_calls.get(name) == Some(&1) && !self.attached.contains(name))
+                .zip(self.returned_of.get(name).copied())
+                .filter(|(call, _)| {
+                    let call = &self.routers[*call];
+                    !call.base.given && !call.partial
+                });
+            let place = one.map_or(&[][..], |(call, _)| self.routers[call].links.as_slice());
+            let is_mounted = in_repository.contains(name) || !place.is_empty();
+            match (one, place) {
+                (Some((call, returned)), _) if !is_mounted => {
+                    joined.insert(call, returned);
+                }
+                (Some((call, returned)), [link]) => {
+                    let link = link.clone();
+                    let root = &self.routers[returned];
+                    let is_root = root.links.is_empty() && !root.base.given && !root.partial;
+                    let one_use = self
+                        .functions
+                        .get(name)
+                        .and_then(|function| function.child_by_field_name("name"))
+                        .and_then(|name| self.context.symbol_at(name))
+                        .is_some_and(|key| self.context.go_use_count(&key) == Some(1));
+                    if is_root
+                        && one_use
+                        && !closed[call]
+                        && self.find(link.parent) != self.find(returned)
+                    {
+                        self.join(link.parent, returned);
+                        self.routers[returned].links.push(link);
+                        joined.insert(call, returned);
+                    } else {
+                        self.attached.insert(name.clone());
+                    }
+                }
+                _ => {
+                    self.attached.insert(name.clone());
+                }
+            }
+        }
+        for name in &self.attached {
+            for router in self.components.get(name).into_iter().flatten() {
+                self.routers[*router].unplaced = true;
+            }
+        }
+        for (router, name) in &fresh {
+            if self.attached.contains(name) && self.registered_fresh.contains(name) {
+                self.routers[*router].unplaced = true;
+            }
+        }
+        for router in std::mem::take(&mut self.returned_handlers) {
+            self.routers[router].links.clear();
+        }
+        joined
+    }
+
+    fn finish(mut self, out: &mut Vec<Draft>) {
+        let joined = self.place_factories();
         let mut memo: Vec<Option<Up>> = (0..self.routers.len()).map(|_| None).collect();
-        // The tree of a chi router is the tree of the router that `With` or `Group` came
-        // from. A parent has a lower number than its child.
-        let mut tree_of: Vec<usize> = Vec::with_capacity(self.routers.len());
+        let tree_of = self.trees();
+        // A parent has a lower number than its child.
         let mut root_of: Vec<usize> = Vec::with_capacity(self.routers.len());
         for (id, router) in self.routers.iter().enumerate() {
             let parent = match router.links.as_slice() {
@@ -6055,57 +6425,27 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
                 _ => None,
             };
             root_of.push(parent.map_or(id, |parent| root_of[parent]));
-            tree_of.push(match parent {
-                Some(parent) if router.inline => tree_of[parent],
-                _ => id,
-            });
         }
-        let mut blocked: HashSet<usize> = self
-            .attached
-            .iter()
-            .filter_map(|name| self.components.get(name))
-            .flatten()
-            .copied()
+        // The router of the one call of a factory is the router that the factory returns.
+        let mapping: Vec<usize> = (0..self.routers.len())
+            .map(|id| joined.get(&id).copied().unwrap_or(id))
             .collect();
-        // A caller that registers on the result of a factory adds routes to the router of the
-        // factory. When the factory has one call, the routes of both are in one order, the order
-        // of the registrations, and the rules of the framework apply to them. Otherwise omen
-        // cannot order them, so the routes of both give no entry.
-        let mut mapping: Vec<usize> = (0..self.routers.len()).collect();
-        let mut members: HashMap<usize, Vec<usize>> = HashMap::new();
-        if !self.registered_fresh.is_empty() {
-            for (router, root) in root_of.iter().enumerate() {
-                if self.fresh_of.contains_key(root) {
-                    members.entry(*root).or_default().push(router);
-                }
-            }
-        }
-        for (fresh, name) in &self.fresh_of {
-            if !self.registered_fresh.contains(name) {
-                continue;
-            }
-            let own: Vec<usize> = members.get(fresh).cloned().unwrap_or_default();
-            let returned = self.returned_of.get(name).copied();
-            let exact = self.fresh_calls.get(name) == Some(&1)
-                && !self.attached.contains(name)
-                && self.routers[*fresh].base.is_empty()
-                && !self.routers[*fresh].partial;
-            match returned.filter(|_| exact) {
-                Some(returned) => {
-                    mapping[*fresh] = returned;
-                    for router in own {
-                        root_of[router] = root_of[returned];
-                        if tree_of[router] == *fresh {
-                            tree_of[router] = tree_of[returned];
-                        }
-                    }
-                }
-                None => {
-                    blocked.extend(self.components.get(name).into_iter().flatten().copied());
-                    blocked.extend(own);
-                }
-            }
-        }
+        let root_of: Vec<usize> = root_of
+            .iter()
+            .map(|root| {
+                joined
+                    .get(root)
+                    .map_or(*root, |returned| root_of[*returned])
+            })
+            .collect();
+        let tree_of: Vec<usize> = tree_of
+            .iter()
+            .map(|tree| {
+                joined
+                    .get(tree)
+                    .map_or(*tree, |returned| tree_of[*returned])
+            })
+            .collect();
         // chi's `Mount` registers the pattern, the pattern and a slash, and the pattern and `/*`
         // for all methods. A route that has one of these keys on the same tree replaces the
         // mount, or the mount panics. Then the routers below the mount give no entry.
@@ -6208,32 +6548,7 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
                     });
             }
         });
-        // The mounts form a forest, so each router has one walk up to a router that is known.
-        let mut mount_replaced: Vec<Option<bool>> = vec![None; self.routers.len()];
-        for start in 0..self.routers.len() {
-            let mut path = Vec::new();
-            let mut current = start;
-            let result = loop {
-                if let Some(known) = mount_replaced[current] {
-                    break known;
-                }
-                path.push(current);
-                if own_replaced[current] {
-                    break true;
-                }
-                match self.routers[current].links.as_slice() {
-                    [link] => current = link.parent,
-                    _ => break false,
-                }
-            };
-            for node in path {
-                mount_replaced[node] = Some(result);
-            }
-        }
-        let mount_replaced: Vec<bool> = mount_replaced
-            .into_iter()
-            .map(|known| known == Some(true))
-            .collect();
+        let mount_replaced = self.inherited(|id| own_replaced[id]);
         // The draft of each record, and the key that decides which records replace each other.
         let mut drafts: Vec<Option<(Draft, Duplicate)>> = Vec::new();
         // The records of a router that omen marks partial still replace routes, and omen omits
@@ -6241,7 +6556,7 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
         let mut forced: HashSet<usize> = HashSet::new();
         for record in &self.records {
             drafts.push(None);
-            if record.opaque || blocked.contains(&record.router) || mount_replaced[record.router] {
+            if record.opaque || mount_replaced[record.router] {
                 continue;
             }
             let router = &self.routers[record.router];
@@ -6316,7 +6631,9 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
                 basis: EntryBasis::Registered,
                 variant: None,
                 inline_handler: None,
-                unknown: if conditional {
+                unknown: if up.unplaced {
+                    Some(GuardsUnknownReason::UnresolvedRouter)
+                } else if conditional {
                     Some(GuardsUnknownReason::ConditionalMiddleware)
                 } else {
                     record
@@ -6374,7 +6691,12 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
             }
         }
         for (index, draft) in drafts.into_iter().enumerate() {
-            if let (Some((draft, _)), true) = (draft, kept[index]) {
+            if let (Some((mut draft, _)), true) = (draft, kept[index]) {
+                if draft.unknown == Some(GuardsUnknownReason::UnresolvedRouter) {
+                    if let Some(path) = draft.route.as_mut().and_then(|route| route.path.as_mut()) {
+                        *path = unresolved_path(path);
+                    }
+                }
                 out.push(draft);
             }
         }
@@ -6863,6 +7185,8 @@ struct Up {
     guards: Rc<Vec<String>>,
     /// A guard of a router above can run or not run.
     conditional: bool,
+    /// The place of the router or of a router above it is not known. See `Router::unplaced`.
+    unplaced: bool,
     /// A router above is not known, or a router has more than one place.
     dead: bool,
 }
@@ -6873,6 +7197,7 @@ impl Up {
             state: None,
             guards: Rc::default(),
             conditional: false,
+            unplaced: false,
             dead: true,
         }
     }
