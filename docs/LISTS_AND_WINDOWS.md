@@ -172,10 +172,15 @@ not use it as the bus factor of the repository.
 - A window with 20 or more commits has percentile thresholds: `high` is the
   95th percentile of the scores of the window, and `medium` is the 80th.
   `risk_thresholds.basis` is then `percentile`.
+- An automated commit, such as a merge or a version bump, always has the level
+  `low`. It is not one of the 20 commits, and its score has no part in the
+  percentiles.
 - A window with fewer commits has the fixed thresholds 0.6 and 0.3, and
   `risk_thresholds.basis` is `absolute`. A percentile of a few scores is one of
   those scores: with one commit, each threshold is the score of that commit,
   and the commit would be a high risk whatever its score is.
+- A window in which the 80th percentile is the lowest score also has the fixed
+  thresholds, because each commit would then be at the threshold.
 
 ## The values of a hotspot row
 
