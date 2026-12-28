@@ -1,12 +1,11 @@
 //! The files that a command reads, and the context that an analyzer gets.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 
 use crate::cli::AnalyzerArgs;
 use crate::config::Config;
-use crate::core::{AnalysisContext, ContentSource, Error, FileSet, Result, TreeSource};
+use crate::core::{AnalysisContext, ContentSource, FileSet, Result, TreeSource};
 
 /// The options that select files, and the page of the result.
 #[derive(Clone, Debug, Default)]
@@ -104,44 +103,15 @@ pub fn changed_files_since(path: &Path, base: &str) -> Result<Vec<PathBuf>> {
 }
 
 /// The files that changed between `base` and `target`. Without a target, the
-/// files that changed between `base` and the working tree.
+/// files that changed between `base` and the working tree. The paths are from
+/// the directory `path`, as the paths of a `FileSet` are, and only the files in
+/// that directory count.
 pub fn changed_files_between(
     path: &Path,
     base: &str,
     target: Option<&str>,
 ) -> Result<Vec<PathBuf>> {
-    if base.starts_with('-') || target.is_some_and(|target| target.starts_with('-')) {
-        return Err(Error::git(
-            "changed-since reference must not start with '-'",
-        ));
-    }
-
-    let output = Command::new("git")
-        .args([
-            "diff",
-            "--name-only",
-            "--diff-filter=ACMR",
-            "--end-of-options",
-        ])
-        .arg(base)
-        .args(target)
-        .arg("--")
-        .current_dir(path)
-        .output()
-        .map_err(Error::Io)?;
-
-    if !output.status.success() {
-        return Err(Error::git(format!(
-            "failed to list files changed since {base}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(PathBuf::from)
-        .collect())
+    crate::git::changed_files(path, base, target)
 }
 
 /// The files of a scope and the source of their content. With a reference in

@@ -1,6 +1,7 @@
 //! Git operations for repository analysis.
 
 mod blame;
+mod changed_files;
 mod log;
 mod remote;
 
@@ -12,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::core::{Error, Result};
 
 pub use blame::BlameInfo;
+pub use changed_files::changed_files;
 pub use log::{
     is_since_all, parse_since_to_days, since_to_days, ChangeType, Commit, CommitStats, FileChange,
     FileChurnEntry,
