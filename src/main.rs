@@ -116,6 +116,7 @@ fn run_with_path(cli: &Cli, path: &PathBuf) -> omen::core::Result<()> {
         Some(config_path) => Config::from_file(config_path)?,
         None => Config::load_default(path)?,
     };
+    config.languages.h.set_for_process();
 
     let format = match (cli.format, cli.compact) {
         (OutputFormat::Json, true) => Format::JsonCompact,

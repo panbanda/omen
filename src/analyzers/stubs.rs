@@ -120,11 +120,11 @@ impl Analyzer {
         walk(
             parsed.root_node(),
             &parsed.source,
-            file.language,
+            parsed.language,
             &file.path,
             &mut raws,
         );
-        finalize(raws, &parsed.source, file.language, &file.path)
+        finalize(raws, &parsed.source, parsed.language, &file.path)
     }
 }
 

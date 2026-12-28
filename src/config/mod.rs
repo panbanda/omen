@@ -8,7 +8,7 @@ use figment::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::core::Result;
+use crate::core::{HeaderLanguage, Result};
 
 /// The keys that 5.0 removed or renamed, each with the text that gives the
 /// replacement. A table comes after its keys, thus the error names the key.
@@ -46,6 +46,8 @@ pub struct Config {
     /// Exclude patterns (glob).
     #[serde(rename = "exclude")]
     pub exclude_patterns: Vec<String>,
+    /// The language of a file extension that languages share.
+    pub languages: LanguagesConfig,
     /// Complexity thresholds.
     pub complexity: ComplexityConfig,
     /// SATD configuration.
@@ -80,6 +82,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             exclude_patterns: Vec::new(),
+            languages: LanguagesConfig::default(),
             complexity: ComplexityConfig::default(),
             satd: SatdConfig::default(),
             churn: ChurnConfig::default(),
@@ -224,6 +227,15 @@ impl From<HistoryWindow> for String {
     fn from(window: HistoryWindow) -> Self {
         window.text
     }
+}
+
+/// The language of the file extensions that more than one language uses.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LanguagesConfig {
+    /// The language of the `.h` files: `auto`, `c`, or `cpp`. With `auto`, the
+    /// content of each file selects C or C++.
+    pub h: HeaderLanguage,
 }
 
 /// Complexity analyzer configuration.

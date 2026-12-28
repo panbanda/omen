@@ -240,6 +240,8 @@ Omen is a code analysis tool where accuracy is paramount. When making changes:
 
 Go, Rust, Python, TypeScript, JavaScript, TSX/JSX, Java, C, C++, C#, Ruby, PHP, Bash
 
+The path does not give the language of a `.h` file. `src/parser/header.rs` selects C or C++ from the content, and the key `h` of the `[languages]` table replaces the rule. After a parse, read `ParseResult::language` and not `Language::detect`.
+
 ### Multi-language requirements
 
 Any analyzer feature that operates on source code must be implemented and tested for all supported languages where the feature applies. This includes:

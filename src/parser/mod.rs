@@ -1,5 +1,6 @@
 //! Tree-sitter based multi-language parser.
 
+pub mod header;
 pub mod queries;
 pub mod vue;
 
@@ -16,7 +17,7 @@ use std::sync::Arc;
 
 use tree_sitter::{Language as TsLanguage, Parser as TsParser, Tree};
 
-use crate::core::{Error, Language, Result, SourceFile};
+use crate::core::{Error, HeaderLanguage, Language, Result, SourceFile};
 
 // Thread-local parser cache to avoid lock contention in parallel parsing.
 // Each rayon worker thread gets its own set of parsers.
@@ -52,15 +53,25 @@ impl Parser {
     }
 
     /// Parse content with explicit language.
+    ///
+    /// For a `.h` file, C means that the content selects C or C++, see
+    /// `header`. `ParseResult::language` is the language of the tree.
     pub fn parse(&self, content: &[u8], lang: Language, path: &Path) -> Result<ParseResult> {
         if vue::is_component(path) {
             return self.parse_component(content, path);
         }
-        let tree = Self::parse_text(content, lang, path)?;
+        let mut tree = Self::parse_text(content, lang, path)?;
+        let mut language = lang;
+        if lang == Language::C {
+            let setting = HeaderLanguage::of_process();
+            (tree, language) = header::select(setting, path, content, tree, || {
+                Self::parse_text(content, Language::Cpp, path)
+            })?;
+        }
         Ok(ParseResult {
             tree: Arc::new(tree),
             source: content.to_vec(),
-            language: lang,
+            language,
             path: path.to_path_buf(),
             component: None,
         })

@@ -200,7 +200,11 @@ fn collect(value: &Value, lists: &[RowList], ctx: &AnalysisContext<'_>) -> TestC
                     let parsed = crate::parser::Parser::new()
                         .parse(&content, language, path)
                         .ok()?;
-                    Some(test_lines_of_tree(parsed.root_node(), &content, language))
+                    Some(test_lines_of_tree(
+                        parsed.root_node(),
+                        &content,
+                        parsed.language,
+                    ))
                 })
                 .flatten();
             (file, false, lines)

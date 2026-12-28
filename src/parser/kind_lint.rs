@@ -132,6 +132,13 @@ fn analyzer_tables(language: Language) -> Vec<(&'static str, Vec<&'static str>)>
             "constant",
             queries::get_constant_node_types(language).to_vec(),
         ),
+        (
+            "cpp_construct",
+            match language {
+                Language::Cpp => super::header::CPP_CONSTRUCTS.to_vec(),
+                _ => Vec::new(),
+            },
+        ),
     ]
 }
 

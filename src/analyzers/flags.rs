@@ -439,6 +439,7 @@ impl Analyzer {
                     Ok(result) => result,
                     Err(_) => return file_refs,
                 };
+                let language = parse_result.language;
 
                 // Apply built-in providers using pre-compiled queries
                 for builtin in builtin_providers.iter() {
