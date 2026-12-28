@@ -374,15 +374,16 @@ TDG combines multiple metrics into a single score (0-100 scale, higher is better
 
 | Component             | Max Points | What it measures                        |
 | --------------------- | ---------- | --------------------------------------- |
-| Structural Complexity | 20         | Cyclomatic complexity and nesting depth |
-| Semantic Complexity   | 15         | Cognitive complexity                    |
+| Structural Complexity | 20         | Largest cyclomatic value of a function  |
+| Semantic Complexity   | 15         | Largest nesting depth of a function     |
 | Duplication           | 15         | Amount of cloned code                   |
-| Coupling              | 15         | Dependencies on other modules           |
+| Coupling              | 15         | Number of different imported modules    |
 | Hotspot               | 10         | Churn x complexity interaction          |
 | Temporal Coupling     | 10         | Co-change patterns with other files     |
 | Consistency           | 10         | Code style and pattern adherence        |
-| Entropy               | 10         | Pattern entropy and code uniformity     |
-| Documentation         | 5          | Comment coverage                        |
+| Documentation         | 5          | Part of the lines that have a comment   |
+
+The structural complexity loses points above a cyclomatic complexity of 30, the semantic complexity above a nesting depth of 4, and the coupling above 20 modules. The code outside the functions counts as one function. A Python docstring is a comment, and a shebang line is not. A file with a critical defect, such as `eval` of a variable or `.unwrap()` in Rust, has the score 0. Test code has no critical defect.
 
 **Why it matters:** Technical debt is like financial debt - a little is fine, too much kills you. [Cunningham coined the term in 1992](http://c2.com/doc/oopsla92.html), and [Kruchten et al. (2012)](https://ieeexplore.ieee.org/document/6336722) formalized how to measure and manage it. TDG gives you a single number to track over time and compare across files.
 

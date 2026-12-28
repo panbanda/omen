@@ -66,7 +66,8 @@ These conditions are not test code:
 | `diff` | A caller that is test code has `is_test: true`, and the column `Tests` counts these callers. |
 | `impact`, `symbol` | Each caller and each callee has `is_test`. |
 | `task_context` | A symbol that is test code has the role hint `test_candidate`, with the basis `test_syntax_or_path`. |
-| `tdg`, `clones` | The critical defects and the clones of Rust test code are not in the result. |
+| `tdg` | The critical defects of test code are not in the result. |
+| `clones` | The clones of Rust test code are not in the result. |
 | Each list of files or of symbols | Each row has `is_test`, and `--exclude-tests` removes the test rows. See `docs/LISTS_AND_WINDOWS.md`. |
 
 ## Dead code
