@@ -34,7 +34,7 @@ impl IncrementalMutation {
 
     /// Get files changed since the base reference using git diff.
     ///
-    /// Returns absolute paths to changed files.
+    /// Returns absolute paths to the changed files in `repo_path`.
     pub fn get_changed_files(&self, repo_path: &Path) -> Result<Vec<PathBuf>> {
         if self.base_ref.starts_with('-') {
             return Err(Error::git("base reference must not start with '-'"));
@@ -44,37 +44,10 @@ impl IncrementalMutation {
             return Err(Error::git("Not a git repository"));
         }
 
-        let output = Command::new("git")
-            .args([
-                "diff",
-                "--name-only",
-                "--end-of-options",
-                &self.base_ref,
-                "--",
-            ])
-            .current_dir(repo_path)
-            .output()
-            .map_err(|e| Error::git(format!("Failed to run git diff: {}", e)))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            // Handle the case where base_ref doesn't exist
-            if stderr.contains("unknown revision") || stderr.contains("bad revision") {
-                return Err(Error::git(format!(
-                    "Unknown reference '{}': {}",
-                    self.base_ref, stderr
-                )));
-            }
-            return Err(Error::git(format!("git diff failed: {}", stderr)));
-        }
-
-        let files = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter(|line| !line.is_empty())
-            .map(|line| repo_path.join(line))
-            .collect();
-
-        Ok(files)
+        Ok(crate::git::changed_files(repo_path, &self.base_ref, None)?
+            .into_iter()
+            .map(|file| repo_path.join(file))
+            .collect())
     }
 
     /// Filter mutants to only those in changed files.
@@ -335,6 +308,22 @@ mod tests {
 
         assert_eq!(result.len(), 1);
         assert!(result[0].ends_with("file.rs"));
+    }
+
+    #[test]
+    fn test_filter_to_changes_in_a_subdirectory_keeps_the_changed_file() {
+        let temp = tempfile::tempdir().unwrap();
+        init_git_repo(temp.path());
+        let sub = temp.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let file = sub.join("caf\u{e9}.rs");
+        std::fs::write(&file, "fn a() {}").unwrap();
+        make_commit(temp.path(), "initial");
+        std::fs::write(&file, "fn a() { 1; }").unwrap();
+
+        let mutant = Mutant::new("1", file, "CRR", 1, 1, "1", "0", "desc", (0, 1));
+        let inc = IncrementalMutation::new("HEAD");
+        assert_eq!(inc.filter_to_changes(vec![mutant], &sub).unwrap().len(), 1);
     }
 
     #[test]

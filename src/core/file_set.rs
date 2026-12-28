@@ -3,11 +3,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::{Glob, GlobMatcher, GlobSet, GlobSetBuilder};
 use ignore::{WalkBuilder, WalkState};
 
 use super::progress::{create_spinner, is_tty};
-use super::{Language, Result};
+use super::{Error, Language, Result};
 use crate::config::Config;
 
 /// A set of files to analyze, respecting .gitignore.
@@ -71,7 +71,7 @@ impl FileSet {
         let all_files = tree_source.list_files()?;
 
         // Pre-compile glob patterns for exclusion
-        let exclude_globs = build_glob_set(&config.exclude_patterns);
+        let exclude_globs = build_glob_set(&config.exclude_patterns)?;
 
         // Filter to supported languages and apply exclusions
         let files: Vec<PathBuf> = all_files
@@ -125,7 +125,7 @@ impl FileSet {
             .build_parallel();
 
         // Pre-compile glob patterns once for efficient matching
-        let exclude_globs = build_glob_set(&exclude_patterns);
+        let exclude_globs = build_glob_set(&exclude_patterns)?;
 
         let files_mutex = Mutex::new(Vec::new());
         walker.run(|| {
@@ -239,12 +239,10 @@ impl FileSet {
             .collect()
     }
 
-    /// Filter files by glob pattern, returning a new FileSet.
-    pub fn filter_by_glob(&self, pattern: &str) -> Self {
-        let glob = match Glob::new(pattern) {
-            Ok(g) => g.compile_matcher(),
-            Err(_) => return self.clone(),
-        };
+    /// Filter files by the pattern of `--glob`, returning a new FileSet. A
+    /// pattern that is not a glob is an error.
+    pub fn filter_by_glob(&self, pattern: &str) -> Result<Self> {
+        let glob = flag_glob("--glob", pattern)?;
 
         let files: Vec<PathBuf> = self
             .all()
@@ -258,7 +256,11 @@ impl FileSet {
             .cloned()
             .collect();
 
-        Self::new(self.root.clone(), files, self.exclude_patterns.clone())
+        Ok(Self::new(
+            self.root.clone(),
+            files,
+            self.exclude_patterns.clone(),
+        ))
     }
 
     /// Filter files by exact relative paths, returning a new FileSet.
@@ -273,12 +275,10 @@ impl FileSet {
         Self::new(self.root.clone(), files, self.exclude_patterns.clone())
     }
 
-    /// Exclude files matching glob pattern, returning a new FileSet.
-    pub fn exclude_by_glob(&self, pattern: &str) -> Self {
-        let glob = match Glob::new(pattern) {
-            Ok(g) => g.compile_matcher(),
-            Err(_) => return self.clone(),
-        };
+    /// Exclude files matching the pattern of `--exclude`, returning a new
+    /// FileSet. A pattern that is not a glob is an error.
+    pub fn exclude_by_glob(&self, pattern: &str) -> Result<Self> {
+        let glob = flag_glob("--exclude", pattern)?;
 
         let files: Vec<PathBuf> = self
             .all()
@@ -293,7 +293,11 @@ impl FileSet {
             .cloned()
             .collect();
 
-        Self::new(self.root.clone(), files, self.exclude_patterns.clone())
+        Ok(Self::new(
+            self.root.clone(),
+            files,
+            self.exclude_patterns.clone(),
+        ))
     }
 
     /// Get files grouped by language.
@@ -395,16 +399,33 @@ fn is_default_ignored_path(path: &Path) -> bool {
     })
 }
 
-/// Build a compiled GlobSet from a list of patterns.
-/// Invalid patterns are silently skipped.
-fn build_glob_set(patterns: &[String]) -> GlobSet {
+/// The matcher of the value of a flag.
+fn flag_glob(flag: &str, pattern: &str) -> Result<GlobMatcher> {
+    Glob::new(pattern)
+        .map(|glob| glob.compile_matcher())
+        .map_err(|error| {
+            Error::InvalidArgument(format!(
+                "`{flag} {pattern}` is not a glob pattern: {}.",
+                error.kind()
+            ))
+        })
+}
+
+/// The matcher of the `exclude` patterns of the configuration.
+pub(crate) fn build_glob_set(patterns: &[String]) -> Result<GlobSet> {
     let mut builder = GlobSetBuilder::new();
     for pattern in patterns {
-        if let Ok(glob) = Glob::new(pattern) {
-            builder.add(glob);
-        }
+        let glob = Glob::new(pattern).map_err(|error| {
+            Error::Config(format!(
+                "exclude: `{pattern}` is not a glob pattern: {}",
+                error.kind()
+            ))
+        })?;
+        builder.add(glob);
     }
-    builder.build().unwrap_or_else(|_| GlobSet::empty())
+    builder
+        .build()
+        .map_err(|error| Error::Config(format!("exclude: {error}")))
 }
 
 #[cfg(test)]
@@ -423,7 +444,7 @@ mod tests {
             set.index_files(),
             [PathBuf::from("App.vue"), PathBuf::from("b.ts")]
         );
-        let filtered = set.filter_by_glob("*.vue");
+        let filtered = set.filter_by_glob("*.vue").unwrap();
         assert!(filtered.files().is_empty());
         assert_eq!(filtered.components(), [PathBuf::from("App.vue")]);
     }
@@ -765,7 +786,7 @@ mod tests {
         ];
 
         let file_set = FileSet::from_files(root, files);
-        let filtered = file_set.filter_by_glob("error.rs");
+        let filtered = file_set.filter_by_glob("error.rs").unwrap();
 
         assert_eq!(filtered.len(), 1);
         assert!(filtered.files()[0].to_string_lossy().contains("error.rs"));
@@ -781,7 +802,7 @@ mod tests {
         ];
 
         let file_set = FileSet::from_files(root, files);
-        let filtered = file_set.filter_by_glob("**/src/*.rs");
+        let filtered = file_set.filter_by_glob("**/src/*.rs").unwrap();
 
         assert_eq!(filtered.len(), 2);
     }
@@ -796,21 +817,32 @@ mod tests {
         ];
 
         let file_set = FileSet::from_files(root, files);
-        let filtered = file_set.filter_by_glob("*.rs");
+        let filtered = file_set.filter_by_glob("*.rs").unwrap();
 
         assert_eq!(filtered.len(), 1);
     }
 
     #[test]
-    fn test_filter_by_glob_invalid_pattern() {
-        let root = PathBuf::from("/project");
+    fn test_a_pattern_that_is_not_a_glob_is_an_error() {
         let files = vec![PathBuf::from("src/main.rs")];
+        let file_set = FileSet::from_files(PathBuf::from("/project"), files);
+        for (flag, result) in [
+            ("--glob", file_set.filter_by_glob("[invalid")),
+            ("--exclude", file_set.exclude_by_glob("[invalid")),
+        ] {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::InvalidArgument(_)));
+            assert!(
+                error.to_string().contains(&format!("`{flag} [invalid`")),
+                "{error}"
+            );
+        }
 
-        let file_set = FileSet::from_files(root, files);
-        // Invalid glob should return original set
-        let filtered = file_set.filter_by_glob("[invalid");
-
-        assert_eq!(filtered.len(), 1);
+        let temp = tempfile::tempdir().unwrap();
+        let patterns = vec!["target/**".to_string(), "src/{a,b".to_string()];
+        let error = FileSet::from_path_with_patterns(temp.path(), patterns, false).unwrap_err();
+        assert!(matches!(error, Error::Config(_)));
+        assert!(error.to_string().contains("exclude: `src/{a,b`"), "{error}");
     }
 
     #[test]
@@ -823,7 +855,7 @@ mod tests {
         ];
 
         let file_set = FileSet::from_files(root, files);
-        let filtered = file_set.exclude_by_glob("**/tests/*.rs");
+        let filtered = file_set.exclude_by_glob("**/tests/*.rs").unwrap();
 
         assert_eq!(filtered.len(), 2);
         assert!(!filtered
@@ -864,7 +896,7 @@ mod tests {
         let files = vec![PathBuf::from("src/main.rs"), PathBuf::from("src/lib.rs")];
 
         let file_set = FileSet::from_files(root, files);
-        let filtered = file_set.exclude_by_glob("main.rs");
+        let filtered = file_set.exclude_by_glob("main.rs").unwrap();
 
         assert_eq!(filtered.len(), 1);
         assert!(filtered.files()[0].to_string_lossy().contains("lib.rs"));

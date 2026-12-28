@@ -8,6 +8,23 @@ pub fn resolve_gate_mode(flag: Option<GateMode>, configured: GateMode) -> GateMo
     flag.unwrap_or(configured)
 }
 
+/// Tells on stderr that the flags of a limit do nothing, because no gate reads
+/// them. An explicit `--gate off` needs no message.
+pub fn warn_limits_without_gate(
+    flag: Option<GateMode>,
+    configured: GateMode,
+    limits: &[(&str, bool)],
+) {
+    if flag.is_some() || configured != GateMode::Off {
+        return;
+    }
+    for (name, _) in limits.iter().filter(|(_, present)| *present) {
+        eprintln!(
+            "Warning: `{name}` has no effect without a gate. Add `--gate warn` or `--gate error`."
+        );
+    }
+}
+
 /// Shared gate verdict dispatch used by `complexity`, `score`,
 /// `mutation`, and `stubs`. Callers detect the threshold violation themselves
 /// (each analyzer's report shape differs) and hand the resulting

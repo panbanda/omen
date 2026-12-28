@@ -10,6 +10,7 @@ use crate::changeset::model::{ChangeSet, FileChange, NewFinding, Summary, Symbol
 use crate::changeset::security::SecurityChanges;
 use crate::config::Config;
 use crate::core::Result;
+use crate::git::GitRepo;
 use crate::output::{format_with_limits, truncate_field, Format};
 
 pub struct DiffRequest {
@@ -120,8 +121,11 @@ pub fn run(
     }
 }
 
+/// The risk of the changes in the full repository, also when `path` is a
+/// directory in it. The change set has the same scope.
 fn risk(path: &Path, target: Option<&str>) -> Result<DiffResult> {
-    crate::analyzers::changes::Analyzer::default().analyze_diff(path, target)
+    let repository = GitRepo::open(path)?;
+    crate::analyzers::changes::Analyzer::default().analyze_diff(repository.root(), target)
 }
 
 /// The risk and the change set of the current branch. The MCP tool `diff`

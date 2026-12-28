@@ -1,6 +1,7 @@
 //! Git operations for repository analysis.
 
 mod blame;
+mod changed_files;
 #[cfg(test)]
 mod history_tests;
 mod log;
@@ -16,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::core::{Error, Result};
 
 pub use blame::{BlameInfo, Blamer};
+pub use changed_files::changed_files;
 pub(crate) use log::directory_tree;
 pub use log::{
     is_since_all, parse_since_to_days, since_to_days, ChangeType, Commit, CommitStats, FileChange,

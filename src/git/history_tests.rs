@@ -188,7 +188,7 @@ fn a_diff_of_a_subdirectory_has_only_its_files() {
 }
 
 #[test]
-fn a_change_set_of_a_subdirectory_reads_the_two_versions_of_its_files() {
+fn a_change_set_from_a_subdirectory_is_the_one_of_the_repository() {
     let repo = TestRepo::new();
     repo.write("pkg/a.py", "def one():\n    return 1\n")
         .write("root.py", "def other():\n    return 1\n");
@@ -209,13 +209,16 @@ fn a_change_set_of_a_subdirectory_reads_the_two_versions_of_its_files() {
         .iter()
         .map(|symbol| (symbol.key.as_str(), symbol.state.name()))
         .collect();
-    assert_eq!(symbols, [("a.py#one", "changed")]);
+    assert_eq!(
+        symbols,
+        [("pkg/a.py#one", "changed"), ("root.py#other", "changed")]
+    );
     let files: Vec<&str> = changes
         .files
         .iter()
         .map(|file| file.file.as_str())
         .collect();
-    assert_eq!(files, ["a.py"]);
+    assert_eq!(files, ["pkg/a.py", "root.py"]);
 }
 
 #[test]

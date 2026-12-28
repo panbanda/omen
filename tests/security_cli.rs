@@ -373,3 +373,36 @@ fn test_the_key_of_an_inline_handler_stays_in_the_security_analysis() {
         assert!(!output.contains("<inline@"), "{arguments:?}: {output}");
     }
 }
+
+/// The gate of a directory counts the sinks of that directory.
+#[test]
+fn test_the_gate_applies_to_a_directory_of_the_repository() {
+    let directory = TempDir::new().expect("temporary directory");
+    let path = directory.path();
+    let time = "2024-02-01T12:00:00Z";
+    fixture::git(path, "ada", time, &["init", "--initial-branch", "main"]);
+    for name in ["same", "changed"] {
+        std::fs::create_dir(path.join(name)).expect("create");
+        std::fs::write(path.join(name).join("app.py"), BASE).expect("write");
+    }
+    fixture::commit(path, "ada", time, "feat: add the apps");
+    fixture::git(path, "ada", time, &["checkout", "-b", "feature"]);
+    std::fs::write(path.join("changed/app.py"), HEAD).expect("write");
+    std::fs::create_dir(path.join("new")).expect("create");
+    std::fs::write(path.join("new/app.py"), HEAD).expect("write");
+    fixture::commit(path, "ada", time, "feat: add a command");
+
+    let gate = ["security", "-t", "main", "--gate", "error"];
+    let of = |name: &str| omen(&path.join(name), &gate);
+    let same = of("same");
+    assert!(same.status.success(), "{same:?}");
+    for name in ["changed", "new"] {
+        let output = of(name);
+        assert_eq!(output.status.code(), Some(2), "{name}");
+        let verdict = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(
+            verdict.contains("  app.py:11 [command_execution]"),
+            "{verdict}"
+        );
+    }
+}

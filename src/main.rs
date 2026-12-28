@@ -1,6 +1,6 @@
 //! Omen CLI - Multi-language code analysis for AI assistants.
 
-use std::io::stdout;
+use std::io::{stdout, IsTerminal};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -47,7 +47,12 @@ fn logging_filter(verbose: bool, rust_log: Option<&str>) -> EnvFilter {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     tracing_subscriber::registry()
-        .with(fmt::layer())
+        // Stdout holds only the report or the MCP protocol.
+        .with(
+            fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_ansi(std::io::stderr().is_terminal()),
+        )
         .with(logging_filter(
             cli.verbose,
             std::env::var("RUST_LOG").ok().as_deref(),

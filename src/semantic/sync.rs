@@ -69,32 +69,25 @@ impl<'a> SyncManager<'a> {
         let current_files: HashSet<PathBuf> = file_set.files().iter().cloned().collect();
 
         // Get indexed files
-        let indexed_files: HashSet<String> =
-            self.cache.get_all_indexed_files()?.into_iter().collect();
+        let indexed_files = self.cache.file_hashes()?;
 
         // Find files to remove (deleted or moved)
-        for indexed_path in &indexed_files {
-            if !current_files.contains(&PathBuf::from(indexed_path)) {
+        for indexed_path in indexed_files.keys() {
+            if !current_files.contains(Path::new(indexed_path)) {
                 self.cache.remove_file(indexed_path)?;
                 stats.removed += 1;
             }
         }
 
-        // Check each current file for changes
+        // Check each current file for changes. A file that omen cannot read
+        // counts as changed, and the parse then reports it.
         let mut files_to_index: Vec<_> = current_files
-            .iter()
+            .par_iter()
             .filter_map(|path| {
                 let full_path = root_path.join(path);
-                let rel_path = path.to_string_lossy().to_string();
-
-                if self
-                    .check_file_changed(&full_path, &rel_path)
-                    .unwrap_or(true)
-                {
-                    Some(full_path)
-                } else {
-                    None
-                }
+                let indexed_hash = indexed_files.get(path.to_string_lossy().as_ref());
+                let unchanged = hash_file(&full_path).is_ok_and(|hash| Some(&hash) == indexed_hash);
+                (!unchanged).then_some(full_path)
             })
             .collect();
 
@@ -228,16 +221,6 @@ impl<'a> SyncManager<'a> {
         stats.errors = files_to_index.len() - parsed_files.len();
 
         Ok(stats)
-    }
-
-    /// Check if a file has changed since last indexing.
-    fn check_file_changed(&self, path: &Path, rel_path: &str) -> Result<bool> {
-        let current_hash = hash_file(path)?;
-
-        match self.cache.get_file_hash(rel_path)? {
-            Some(cached_hash) => Ok(cached_hash != current_hash),
-            None => Ok(true),
-        }
     }
 }
 

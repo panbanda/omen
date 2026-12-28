@@ -247,7 +247,18 @@ fn run_with_source(
     // single command. SARIF keeps each finding.
     let top = scope.top.unwrap_or(0);
     let offset = scope.offset.unwrap_or(0);
-    if !matches!(format, Format::Sarif) {
+    if matches!(format, Format::Sarif) {
+        for entry in &mut results {
+            if entry["analyzer"] == "complexity" && entry.get("result").is_some() {
+                let limits = &config.complexity;
+                entry["result"] = super::complexity::findings(
+                    &entry["result"],
+                    limits.cyclomatic_max,
+                    limits.cognitive_max,
+                );
+            }
+        }
+    } else {
         for entry in &mut results {
             if let Some(result) = entry.get_mut("result") {
                 crate::output::truncate_lists(result, top, offset);

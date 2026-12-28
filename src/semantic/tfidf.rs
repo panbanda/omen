@@ -3,8 +3,12 @@
 //! Uses sublinear TF (1 + ln(tf)), smooth IDF (sklearn-compatible), unigram + bigram
 //! tokenization, and L2-normalized sparse vectors for cosine similarity via dot product.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
+use rayon::prelude::*;
 use regex::Regex;
 
 /// Metadata for an indexed document.
@@ -60,12 +64,21 @@ impl SparseVec {
     }
 }
 
-/// Maximum vocabulary size (top terms by document frequency).
-const MAX_VOCAB: usize = 10_000;
+/// A term of the corpus: one word, or two consecutive words. The value has the
+/// number of the first word, and the number of the second word plus 1. The
+/// second part is 0 for one word. Thus the order of the keys is the byte order
+/// of the terms, because a space comes before each word character.
+type TermKey = (u32, u32);
 
 /// TF-IDF engine. Fits a vocabulary from a corpus, then supports search queries.
 pub struct TfidfEngine {
-    vocab: HashMap<String, u32>,
+    /// Each word of the corpus, in byte order. The position is the word number.
+    words: Vec<String>,
+    /// Each term of the corpus, in the order of the keys, with its column.
+    terms: Vec<(TermKey, u32)>,
+    /// The position in `terms` of the first term of each word, and the length
+    /// of `terms` at the end.
+    first_terms: Vec<usize>,
     idf: Vec<f32>,
     doc_vectors: Vec<SparseVec>,
     doc_meta: Vec<DocMeta>,
@@ -73,64 +86,144 @@ pub struct TfidfEngine {
 
 impl TfidfEngine {
     /// Build a TF-IDF engine from a corpus of (text, metadata) pairs.
+    ///
+    /// The vocabulary has each term of the corpus. A term that only one
+    /// document has, such as the name of a function, selects that document.
     pub fn fit(docs: &[(String, DocMeta)]) -> Self {
-        if docs.is_empty() {
-            return Self {
-                vocab: HashMap::new(),
-                idf: Vec::new(),
-                doc_vectors: Vec::new(),
-                doc_meta: Vec::new(),
-            };
-        }
-
         let n = docs.len() as f32;
 
-        // Tokenize all docs
-        let tokenized: Vec<Vec<String>> = docs.iter().map(|(text, _)| tokenize(text)).collect();
-
-        // Count document frequency per term
-        let mut df: HashMap<String, u32> = HashMap::new();
-        for tokens in &tokenized {
-            let mut seen = HashMap::new();
-            for t in tokens {
-                seen.entry(t.clone()).or_insert(true);
-            }
-            for term in seen.into_keys() {
-                *df.entry(term).or_insert(0) += 1;
-            }
-        }
-
-        // Select top MAX_VOCAB terms by DF (descending), breaking ties alphabetically
-        let mut terms: Vec<(String, u32)> = df.into_iter().collect();
-        terms.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        terms.truncate(MAX_VOCAB);
-
-        let vocab: HashMap<String, u32> = terms
+        let doc_words: Vec<Vec<Cow<'_, str>>> =
+            docs.par_iter().map(|(text, _)| words_of(text)).collect();
+        let mut words: Vec<&str> = doc_words
+            .par_iter()
+            .fold(HashSet::new, |mut seen: HashSet<&str>, words| {
+                seen.extend(words.iter().map(|word| &**word));
+                seen
+            })
+            .reduce(HashSet::new, |mut left, mut right| {
+                if left.len() < right.len() {
+                    std::mem::swap(&mut left, &mut right);
+                }
+                left.extend(right);
+                left
+            })
+            .into_iter()
+            .collect();
+        words.par_sort_unstable();
+        let numbers: HashMap<&str, u32> = words
             .iter()
             .enumerate()
-            .map(|(idx, (term, _))| (term.clone(), idx as u32))
+            .map(|(number, word)| (*word, number as u32))
             .collect();
 
-        // Compute smooth IDF: ln(1 + n/(1+df)) + 1
-        let idf: Vec<f32> = terms
+        // The terms of each document, with the number of their occurrences.
+        let doc_terms: Vec<Vec<(TermKey, u32)>> = doc_words
+            .par_iter()
+            .map(|words| {
+                let numbers: Vec<Option<u32>> = words
+                    .iter()
+                    .map(|word| numbers.get(&**word).copied())
+                    .collect();
+                count_equal(term_keys(&numbers))
+            })
+            .collect();
+
+        // The number of documents that have each term.
+        let mut keys: Vec<TermKey> = Vec::with_capacity(doc_terms.iter().map(Vec::len).sum());
+        keys.extend(doc_terms.iter().flatten().map(|(key, _)| *key));
+        keys.par_sort_unstable();
+        let frequencies = count_equal_sorted(&keys);
+        drop(keys);
+
+        // The column order is the document frequency, highest first, and then
+        // the term. A sum of `f32` values depends on the order of its parts,
+        // so this order is a part of the score.
+        let mut columns: Vec<u32> = (0..frequencies.len() as u32).collect();
+        columns.par_sort_by_key(|position| Reverse(frequencies[*position as usize].1));
+        // Smooth IDF: ln(1 + n/(1+df)) + 1
+        let idf: Vec<f32> = columns
             .iter()
-            .map(|(_, doc_freq)| (1.0 + n / (1.0 + *doc_freq as f32)).ln() + 1.0)
+            .map(|position| {
+                let frequency = frequencies[*position as usize].1;
+                (1.0 + n / (1.0 + frequency as f32)).ln() + 1.0
+            })
             .collect();
-
-        // Build TF-IDF vectors for each document
-        let doc_vectors: Vec<SparseVec> = tokenized
-            .iter()
-            .map(|tokens| build_tfidf_vector(tokens, &vocab, &idf))
-            .collect();
-
-        let doc_meta: Vec<DocMeta> = docs.iter().map(|(_, meta)| meta.clone()).collect();
-
-        Self {
-            vocab,
-            idf,
-            doc_vectors,
-            doc_meta,
+        let mut terms: Vec<(TermKey, u32)> = frequencies.iter().map(|(key, _)| (*key, 0)).collect();
+        for (column, position) in columns.iter().enumerate() {
+            terms[*position as usize].1 = column as u32;
         }
+        let mut first_terms = Vec::with_capacity(words.len() + 1);
+        for number in 0..=words.len() as u32 {
+            first_terms.push(terms.partition_point(|((first, _), _)| *first < number));
+        }
+
+        let mut engine = Self {
+            words: words.into_iter().map(str::to_string).collect(),
+            terms,
+            first_terms,
+            idf,
+            doc_vectors: Vec::new(),
+            doc_meta: docs.iter().map(|(_, meta)| meta.clone()).collect(),
+        };
+        engine.doc_vectors = doc_terms
+            .par_iter()
+            .map(|terms| engine.vector(terms))
+            .collect();
+        engine
+    }
+
+    /// The number of documents.
+    pub fn len(&self) -> usize {
+        self.doc_meta.len()
+    }
+
+    /// True if the engine has no documents.
+    pub fn is_empty(&self) -> bool {
+        self.doc_meta.is_empty()
+    }
+
+    /// The column of a term, if the corpus has the term.
+    fn column(&self, key: TermKey) -> Option<u32> {
+        let first = key.0 as usize;
+        let range = self.first_terms[first]..self.first_terms[first + 1];
+        let terms = &self.terms[range];
+        let position = terms.binary_search_by_key(&key, |(key, _)| *key).ok()?;
+        Some(terms[position].1)
+    }
+
+    /// The TF-IDF vector of counted terms, L2-normalized. A term that the
+    /// corpus does not have is not in the vector.
+    fn vector(&self, terms: &[(TermKey, u32)]) -> SparseVec {
+        let mut columns: Vec<(u32, u32)> = terms
+            .iter()
+            .filter_map(|(key, count)| Some((self.column(*key)?, *count)))
+            .collect();
+        columns.sort_unstable();
+        let mut vector = SparseVec {
+            indices: columns.iter().map(|(column, _)| *column).collect(),
+            // Sublinear TF: 1 + ln(tf)
+            values: columns
+                .iter()
+                .map(|(column, count)| (1.0 + (*count as f32).ln()) * self.idf[*column as usize])
+                .collect(),
+        };
+        vector.l2_normalize();
+        vector
+    }
+
+    /// The vector of a query.
+    fn query_vector(&self, query: &str) -> SparseVec {
+        let numbers: Vec<Option<u32>> = words_of(query)
+            .iter()
+            .map(|word| {
+                let position = self
+                    .words
+                    .binary_search_by(|known| known.as_str().cmp(&**word))
+                    .ok()?;
+                Some(position as u32)
+            })
+            .collect();
+        self.vector(&count_equal(term_keys(&numbers)))
     }
 
     /// A total order for two hits: the higher score first, then the file, the
@@ -153,29 +246,33 @@ impl TfidfEngine {
             .then_with(|| key(left.0).cmp(&key(right.0)))
     }
 
-    /// Search for the top-k documents most similar to the query.
-    pub fn search(&self, query: &str, top_k: usize) -> Vec<(DocMeta, f32)> {
-        if self.doc_vectors.is_empty() {
+    /// Each document that has a term of the query, with its score. The best
+    /// document is first.
+    pub(super) fn ranked(&self, query: &str) -> Vec<(&DocMeta, f32)> {
+        let query_vec = self.query_vector(query);
+        if query_vec.indices.is_empty() {
             return Vec::new();
         }
-
-        let tokens = tokenize(query);
-        let query_vec = build_tfidf_vector(&tokens, &self.vocab, &self.idf);
-
         let mut scored: Vec<(usize, f32)> = self
             .doc_vectors
-            .iter()
+            .par_iter()
             .enumerate()
             .map(|(i, doc_vec)| (i, query_vec.dot(doc_vec)))
+            .filter(|(_, score)| *score > 0.0)
             .collect();
-
-        scored.retain(|(_, score)| *score > 0.0);
-        scored.sort_by(|a, b| self.compare_hits(*a, *b));
-        scored.truncate(top_k);
-
+        scored.par_sort_by(|a, b| self.compare_hits(*a, *b));
         scored
             .into_iter()
-            .map(|(i, score)| (self.doc_meta[i].clone(), score))
+            .map(|(i, score)| (&self.doc_meta[i], score))
+            .collect()
+    }
+
+    /// Search for the top-k documents most similar to the query.
+    pub fn search(&self, query: &str, top_k: usize) -> Vec<(DocMeta, f32)> {
+        self.ranked(query)
+            .into_iter()
+            .take(top_k)
+            .map(|(meta, score)| (meta.clone(), score))
             .collect()
     }
 
@@ -186,84 +283,62 @@ impl TfidfEngine {
         files: &[&str],
         top_k: usize,
     ) -> Vec<(DocMeta, f32)> {
-        if self.doc_vectors.is_empty() {
-            return Vec::new();
-        }
-
-        let tokens = tokenize(query);
-        let query_vec = build_tfidf_vector(&tokens, &self.vocab, &self.idf);
-
-        let mut scored: Vec<(usize, f32)> = self
-            .doc_vectors
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| files.contains(&self.doc_meta[*i].file_path.as_str()))
-            .map(|(i, doc_vec)| (i, query_vec.dot(doc_vec)))
-            .collect();
-
-        scored.retain(|(_, score)| *score > 0.0);
-        scored.sort_by(|a, b| self.compare_hits(*a, *b));
-        scored.truncate(top_k);
-
-        scored
+        self.ranked(query)
             .into_iter()
-            .map(|(i, score)| (self.doc_meta[i].clone(), score))
+            .filter(|(meta, _)| files.contains(&meta.file_path.as_str()))
+            .take(top_k)
+            .map(|(meta, score)| (meta.clone(), score))
             .collect()
     }
 }
 
-/// Tokenize text into lowercase unigrams + bigrams using word characters.
-fn tokenize(text: &str) -> Vec<String> {
-    // \w+ matches word characters (letters, digits, underscore)
-    let re = Regex::new(r"\w+").expect("valid regex");
-    let words: Vec<String> = re
-        .find_iter(text)
-        .map(|m| m.as_str().to_lowercase())
-        .collect();
+/// The words of a text in lowercase. A word is a sequence of word characters:
+/// letters, digits, and underscores.
+fn words_of(text: &str) -> Vec<Cow<'_, str>> {
+    static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\w+").expect("valid regex"));
 
-    let mut tokens = words.clone();
-
-    // Add bigrams
-    for pair in words.windows(2) {
-        tokens.push(format!("{} {}", pair[0], pair[1]));
+    if text.is_ascii() {
+        // The ASCII characters of `\w` are these. The division is much faster
+        // than the expression.
+        return text
+            .split(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
+            .filter(|word| !word.is_empty())
+            .map(|word| {
+                if word.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                    Cow::Owned(word.to_ascii_lowercase())
+                } else {
+                    Cow::Borrowed(word)
+                }
+            })
+            .collect();
     }
-
-    tokens
+    WORD.find_iter(text)
+        .map(|word| Cow::Owned(word.as_str().to_lowercase()))
+        .collect()
 }
 
-/// Build a TF-IDF sparse vector from tokens, L2-normalized.
-fn build_tfidf_vector(tokens: &[String], vocab: &HashMap<String, u32>, idf: &[f32]) -> SparseVec {
-    if tokens.is_empty() {
-        return SparseVec {
-            indices: Vec::new(),
-            values: Vec::new(),
-        };
-    }
+/// The terms of a sequence of words: each word, and each pair of consecutive
+/// words. `None` is a word that the corpus does not have.
+fn term_keys(words: &[Option<u32>]) -> Vec<TermKey> {
+    let mut keys: Vec<TermKey> = words.iter().flatten().map(|word| (*word, 0)).collect();
+    keys.extend(
+        words
+            .windows(2)
+            .filter_map(|pair| Some((pair[0]?, pair[1]? + 1))),
+    );
+    keys
+}
 
-    // Count term frequency
-    let mut tf: HashMap<u32, u32> = HashMap::new();
-    for token in tokens {
-        if let Some(&idx) = vocab.get(token) {
-            *tf.entry(idx).or_insert(0) += 1;
-        }
-    }
+/// Each different key with the number of its occurrences, in the order of the keys.
+fn count_equal(mut keys: Vec<TermKey>) -> Vec<(TermKey, u32)> {
+    keys.sort_unstable();
+    count_equal_sorted(&keys)
+}
 
-    // Build sparse vector with sublinear TF: 1 + ln(tf)
-    let mut indices: Vec<u32> = tf.keys().copied().collect();
-    indices.sort();
-
-    let values: Vec<f32> = indices
-        .iter()
-        .map(|&idx| {
-            let raw_tf = tf[&idx] as f32;
-            let sublinear_tf = 1.0 + raw_tf.ln();
-            sublinear_tf * idf[idx as usize]
-        })
-        .collect();
-
-    let mut vec = SparseVec { indices, values };
-    vec.l2_normalize();
-    vec
+fn count_equal_sorted(keys: &[TermKey]) -> Vec<(TermKey, u32)> {
+    keys.chunk_by(PartialEq::eq)
+        .map(|equal| (equal[0], equal.len() as u32))
+        .collect()
 }
 
 #[cfg(test)]
@@ -285,31 +360,136 @@ mod tests {
         }
     }
 
+    /// The definition of the scores: a plain fit with text terms, one text at
+    /// a time, with a hash map for each step.
+    struct PlainEngine {
+        vocab: HashMap<String, u32>,
+        idf: Vec<f32>,
+        doc_vectors: Vec<SparseVec>,
+    }
+
+    impl PlainEngine {
+        fn tokens(text: &str) -> Vec<String> {
+            let words: Vec<String> = Regex::new(r"\w+")
+                .unwrap()
+                .find_iter(text)
+                .map(|word| word.as_str().to_lowercase())
+                .collect();
+            let mut tokens = words.clone();
+            tokens.extend(words.windows(2).map(|pair| pair.join(" ")));
+            tokens
+        }
+
+        fn fit(texts: &[&str]) -> Self {
+            let mut frequencies: HashMap<String, u32> = HashMap::new();
+            for text in texts {
+                for term in Self::tokens(text).into_iter().collect::<HashSet<_>>() {
+                    *frequencies.entry(term).or_insert(0) += 1;
+                }
+            }
+            let mut terms: Vec<(String, u32)> = frequencies.into_iter().collect();
+            terms.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let n = texts.len() as f32;
+            let mut engine = Self {
+                idf: terms
+                    .iter()
+                    .map(|(_, count)| (1.0 + n / (1.0 + *count as f32)).ln() + 1.0)
+                    .collect(),
+                vocab: terms
+                    .into_iter()
+                    .enumerate()
+                    .map(|(column, (term, _))| (term, column as u32))
+                    .collect(),
+                doc_vectors: Vec::new(),
+            };
+            engine.doc_vectors = texts.iter().map(|text| engine.vector(text)).collect();
+            engine
+        }
+
+        fn vector(&self, text: &str) -> SparseVec {
+            let mut counts: std::collections::BTreeMap<u32, u32> = Default::default();
+            for token in Self::tokens(text) {
+                if let Some(column) = self.vocab.get(&token) {
+                    *counts.entry(*column).or_insert(0) += 1;
+                }
+            }
+            let mut vector = SparseVec {
+                indices: counts.keys().copied().collect(),
+                values: counts
+                    .iter()
+                    .map(|(column, count)| {
+                        (1.0 + (*count as f32).ln()) * self.idf[*column as usize]
+                    })
+                    .collect(),
+            };
+            vector.l2_normalize();
+            vector
+        }
+    }
+
+    /// The scores must be equal in each bit, because a different last bit can
+    /// change the order of two results.
     #[test]
-    fn test_tokenize_basic() {
-        let tokens = tokenize("hello world");
-        assert!(tokens.contains(&"hello".to_string()));
-        assert!(tokens.contains(&"world".to_string()));
-        assert!(tokens.contains(&"hello world".to_string()));
+    fn the_scores_are_equal_to_the_scores_of_the_plain_fit() {
+        // The functions of this file and texts that are not ASCII.
+        let source = include_str!("tfidf.rs");
+        let mut texts: Vec<&str> = source.split("\n\n").collect();
+        texts.extend([
+            "",
+            "???",
+            "fn größe(ΣΑΣ: Übung) { naïve ΣΑΣ ﬁn }",
+            "İstanbul ISTANBUL istanbul e\u{301}tude",
+            "一二 三 snake_case _x __ a_b a b",
+            "a b a b a",
+        ]);
+        let docs: Vec<(String, DocMeta)> = texts
+            .iter()
+            .enumerate()
+            .map(|(index, text)| (text.to_string(), make_meta(&format!("d{index:04}"))))
+            .collect();
+        let engine = TfidfEngine::fit(&docs);
+        let plain = PlainEngine::fit(&texts);
+        assert_eq!(engine.terms.len(), plain.vocab.len());
+        for (index, (left, right)) in engine
+            .doc_vectors
+            .iter()
+            .zip(&plain.doc_vectors)
+            .enumerate()
+        {
+            assert_eq!(left.indices, right.indices, "{}", texts[index]);
+            let bits = |vector: &SparseVec| -> Vec<u32> {
+                vector.values.iter().map(|value| value.to_bits()).collect()
+            };
+            assert_eq!(bits(left), bits(right), "{}", texts[index]);
+        }
+        for query in ["fit the engine", "ΣΑΣ größe", "unknownword a b", "a_b", ""] {
+            let (left, right) = (engine.query_vector(query), plain.vector(query));
+            assert_eq!(left.indices, right.indices, "{query}");
+            assert_eq!(left.values, right.values, "{query}");
+        }
     }
 
     #[test]
-    fn test_tokenize_lowercases() {
-        let tokens = tokenize("Hello WORLD");
-        assert!(tokens.contains(&"hello".to_string()));
-        assert!(tokens.contains(&"world".to_string()));
+    fn a_word_is_a_sequence_of_word_characters_in_lowercase() {
+        assert_eq!(words_of("Hello, WORLD!"), ["hello", "world"]);
+        assert_eq!(
+            words_of("parse_file_content(x9)"),
+            ["parse_file_content", "x9"]
+        );
+        assert_eq!(words_of("Straße-ÉTUDE"), ["straße", "étude"]);
+        assert!(words_of("").is_empty());
+        assert!(words_of("+-* ()").is_empty());
     }
 
     #[test]
-    fn test_tokenize_handles_underscores() {
-        let tokens = tokenize("parse_file_content");
-        assert!(tokens.contains(&"parse_file_content".to_string()));
-    }
-
-    #[test]
-    fn test_tokenize_empty() {
-        let tokens = tokenize("");
-        assert!(tokens.is_empty());
+    fn a_query_agrees_with_a_pair_of_words() {
+        let docs = vec![
+            ("alpha beta gamma".to_string(), make_meta("pair")),
+            ("beta alpha gamma".to_string(), make_meta("reverse")),
+        ];
+        let results = TfidfEngine::fit(&docs).search("alpha beta", 2);
+        assert_eq!(results[0].0.symbol_name, "pair");
+        assert!(results[0].1 > results[1].1);
     }
 
     #[test]
@@ -372,7 +552,7 @@ mod tests {
         let engine = TfidfEngine::fit(&docs);
         assert_eq!(engine.doc_vectors.len(), 1);
         assert_eq!(engine.doc_meta.len(), 1);
-        assert!(!engine.vocab.is_empty());
+        assert!(!engine.terms.is_empty());
     }
 
     #[test]
@@ -534,14 +714,29 @@ mod tests {
     }
 
     #[test]
-    fn test_vocab_bounded_by_max() {
-        // Create enough unique terms to exceed MAX_VOCAB
-        let mut text = String::new();
-        for i in 0..12_000 {
-            text.push_str(&format!("uniqueterm{} ", i));
-        }
-        let docs = vec![(text, make_meta("big"))];
+    fn a_term_of_one_document_selects_it_in_a_large_corpus() {
+        // Many documents have the terms of the first kind, and only one
+        // document has the name.
+        let mut docs: Vec<(String, DocMeta)> = (0..300)
+            .map(|index| {
+                let text: String = (0..100)
+                    .map(|word| format!("shared{} ", (index * 100 + word) % 12_000))
+                    .collect();
+                (text, make_meta(&format!("f{index}")))
+            })
+            .collect();
+        docs.extend(docs.clone());
+        docs.push((
+            "fn is_safe_fixture_path() {}".to_string(),
+            make_meta("rare"),
+        ));
         let engine = TfidfEngine::fit(&docs);
-        assert!(engine.vocab.len() <= MAX_VOCAB);
+        assert!(engine.terms.len() > 10_000, "{}", engine.terms.len());
+        let results = engine.search("is_safe_fixture_path", 3);
+        let names: Vec<&str> = results
+            .iter()
+            .map(|(meta, _)| meta.symbol_name.as_str())
+            .collect();
+        assert_eq!(names, ["rare"]);
     }
 }

@@ -1,12 +1,11 @@
 //! The files that a command reads, and the context that an analyzer gets.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 
 use crate::cli::AnalyzerArgs;
 use crate::config::Config;
-use crate::core::{AnalysisContext, ContentSource, Error, FileSet, Result, TreeSource};
+use crate::core::{AnalysisContext, ContentSource, FileSet, Result, TreeSource};
 
 /// The options that select files, and the page of the result.
 #[derive(Clone, Debug, Default)]
@@ -91,10 +90,10 @@ pub fn scoped_file_set(path: &PathBuf, config: &Config, scope: &Scope) -> Result
         file_set = file_set.filter_by_paths(&changed_files);
     }
     if let Some(glob) = &scope.glob {
-        file_set = file_set.filter_by_glob(glob);
+        file_set = file_set.filter_by_glob(glob)?;
     }
     for exclude in &scope.exclude {
-        file_set = file_set.exclude_by_glob(exclude);
+        file_set = file_set.exclude_by_glob(exclude)?;
     }
     Ok(file_set)
 }
@@ -103,48 +102,16 @@ pub fn changed_files_since(path: &Path, base: &str) -> Result<Vec<PathBuf>> {
     changed_files_between(path, base, None)
 }
 
-/// The files of `path` that changed between `base` and `target`, relative to
-/// `path`. Without a target, the files that changed between `base` and the
-/// working tree.
+/// The files that changed between `base` and `target`. Without a target, the
+/// files that changed between `base` and the working tree. The paths are from
+/// the directory `path`, as the paths of a `FileSet` are, and only the files in
+/// that directory count.
 pub fn changed_files_between(
     path: &Path,
     base: &str,
     target: Option<&str>,
 ) -> Result<Vec<PathBuf>> {
-    if base.starts_with('-') || target.is_some_and(|target| target.starts_with('-')) {
-        return Err(Error::git(
-            "changed-since reference must not start with '-'",
-        ));
-    }
-
-    let output = Command::new("git")
-        .args([
-            "diff",
-            "--name-only",
-            "--relative",
-            "-z",
-            "--diff-filter=ACMR",
-            "--end-of-options",
-        ])
-        .arg(base)
-        .args(target)
-        .arg("--")
-        .current_dir(path)
-        .output()
-        .map_err(Error::Io)?;
-
-    if !output.status.success() {
-        return Err(Error::git(format!(
-            "failed to list files changed since {base}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .split('\0')
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .collect())
+    crate::git::changed_files(path, base, target)
 }
 
 /// The files of a scope and the source of their content. With a reference in
@@ -175,10 +142,10 @@ pub fn index_scope(
         file_set = file_set.filter_by_paths(&changed_files);
     }
     if let Some(glob) = &scope.glob {
-        file_set = file_set.filter_by_glob(glob);
+        file_set = file_set.filter_by_glob(glob)?;
     }
     for exclude in &scope.exclude {
-        file_set = file_set.exclude_by_glob(exclude);
+        file_set = file_set.exclude_by_glob(exclude)?;
     }
     Ok((file_set, Some(Arc::new(tree))))
 }

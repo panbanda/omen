@@ -11,6 +11,7 @@
 //! - **cache**: SQLite storage for symbols and staleness tracking
 //! - **sync**: Incremental indexing and staleness detection
 //! - **search**: Query engine wrapping TF-IDF over cached symbols
+//! - **multi_repo**: The projects of one search, and the fitted engines that a server keeps
 
 pub mod cache;
 pub mod chunking;
@@ -98,7 +99,12 @@ impl SemanticSearch {
         let results = search_engine.search_with_threshold(query, top_k, self.config.min_score)?;
         let total_symbols = self.cache.symbol_count()?;
 
-        Ok(SearchOutput::new(query.to_string(), total_symbols, results))
+        Ok(SearchOutput::new(
+            query.to_string(),
+            &self.root_path,
+            total_symbols,
+            results,
+        ))
     }
 
     /// Search with combined filters (min score, max complexity).
@@ -114,7 +120,12 @@ impl SemanticSearch {
         let results = search_engine.search_filtered(query, top_k, filters)?;
         let total_symbols = self.cache.symbol_count()?;
 
-        Ok(SearchOutput::new(query.to_string(), total_symbols, results))
+        Ok(SearchOutput::new(
+            query.to_string(),
+            &self.root_path,
+            total_symbols,
+            results,
+        ))
     }
 
     /// Search within specific files.
@@ -130,7 +141,18 @@ impl SemanticSearch {
         let results = search_engine.search_in_files(query, file_paths, top_k)?;
         let total_symbols = self.cache.symbol_count()?;
 
-        Ok(SearchOutput::new(query.to_string(), total_symbols, results))
+        Ok(SearchOutput::new(
+            query.to_string(),
+            &self.root_path,
+            total_symbols,
+            results,
+        ))
+    }
+
+    /// True if an index run found files in the project.
+    pub fn has_index(&self) -> Result<bool> {
+        // A cache that omen migrated has symbols and no file hashes.
+        Ok(self.cache.symbol_count()? > 0 || !self.cache.file_hashes()?.is_empty())
     }
 
     /// Get the number of indexed symbols.

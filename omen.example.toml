@@ -31,8 +31,8 @@ cognitive_max = 30
 
 [score]
 gate = "off"
-# The lowest overall score that the gate accepts. The `--fail-under` flag
-# overrides the value.
+# The lowest overall score that the gate accepts, from 0 to 100. The
+# `--fail-under` flag overrides the value.
 min = 80.0
 
 [stubs]

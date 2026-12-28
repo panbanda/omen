@@ -698,9 +698,10 @@ omen search query "database connection pooling"
 omen search query "error handling middleware" --top 20
 omen search query "error handling middleware" --top 20 --offset 20
 omen search query "validation" --min-score 0.5
-omen search query "authentication" --files src/auth/,src/middleware/
+omen search query "authentication" --files src/auth/session.rs,src/middleware/auth.rs
 
-# Cross-repo search
+# Cross-repo search. Each project needs its own index:
+# run `omen -p /path/to/other-repo search index` first
 omen search query "retry logic" --include-project /path/to/other-repo
 
 # Filter by complexity
@@ -993,7 +994,14 @@ omen score -p ./service -f json
 # Include rustc dead-code diagnostics; cargo check executes build scripts,
 # so use this only on trusted repositories
 omen deadcode --cargo-check
+
+# SARIF 2.1.0 for a code scanning service
+omen -f sarif complexity --max-cyclomatic 15
 ```
+
+`-p` can be a directory of a repository. The analysis then reads only that directory, and its paths are from that directory. The branch risk of `omen diff` is always for the full repository.
+
+`-f sarif` gives one result for each finding: a debt comment, a stub, an unused definition, a clone, a smell, a flag, a class with a violation, a mutant that survived, a search result, or a sink. For `complexity`, a finding is a function above `--max-cyclomatic`, `--max-cognitive`, or the limits of the configuration. A command without findings, such as `outline` or `symbol`, gives a report without results and a note on stderr.
 
 The top-level commands are `complexity`, `satd`, `stubs`, `deadcode`, `churn`, `clones`, `defect`, `changes`, `diff`, `tdg`, `graph`, `hotspot`, `temporal`, `ownership`, `cohesion`, `repomap`, `smells`, `flags`, `score`, `mcp`, `all`, `context`, `report`, `search`, `mutation`, `outline`, `impact`, and `symbol`. Run `omen <command> --help` for that command's current options.
 

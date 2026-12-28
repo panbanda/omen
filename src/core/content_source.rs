@@ -53,8 +53,8 @@ impl ContentSource for FilesystemSource {
     }
 }
 
-/// Reads file contents from a git tree object at a specific commit.
-/// Does not require filesystem checkout - reads directly from git's object store.
+/// Reads file contents from the git tree of one directory at a specific commit.
+/// Each path is from that directory, as it is for `FilesystemSource`. Does not require filesystem checkout - reads directly from git's object store.
 ///
 /// The repository object database is shared while each read uses a cheap
 /// thread-local handle.
@@ -73,9 +73,9 @@ impl TreeSource {
     /// the directory.
     pub fn new(directory: impl AsRef<Path>, commit_sha: &str) -> Result<Self> {
         let directory = directory.as_ref();
-        Self::open(directory, commit_sha)?.ok_or_else(|| {
+        Self::find(directory, commit_sha)?.ok_or_else(|| {
             super::Error::git(format!(
-                "Commit {commit_sha} does not have the directory {}",
+                "The directory `{}` does not exist in {commit_sha}.",
                 directory.display()
             ))
         })
@@ -84,7 +84,7 @@ impl TreeSource {
     /// Like `new`, but a directory that the commit does not have is empty.
     pub fn new_or_empty(directory: impl AsRef<Path>, commit_sha: &str) -> Result<Self> {
         let directory = directory.as_ref();
-        if let Some(source) = Self::open(directory, commit_sha)? {
+        if let Some(source) = Self::find(directory, commit_sha)? {
             return Ok(source);
         }
         let repo = discover(directory)?;
@@ -96,7 +96,8 @@ impl TreeSource {
         })
     }
 
-    fn open(directory: &Path, commit_sha: &str) -> Result<Option<Self>> {
+    /// Like `new`. The value is `None` if the commit does not have the directory.
+    pub fn find(directory: &Path, commit_sha: &str) -> Result<Option<Self>> {
         let repo = discover(directory)?;
         let prefix = match repo.workdir() {
             Some(root) => crate::git::prefix_of(root, directory)?,
@@ -403,6 +404,29 @@ mod tests {
         let content = source.read(Path::new("src/lib/main.rs")).unwrap();
 
         assert_eq!(content, b"fn main() {}");
+    }
+
+    #[test]
+    fn test_tree_source_of_a_directory_has_the_paths_of_that_directory() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        init_git_repo(temp_dir.path());
+        let before = commit_file(temp_dir.path(), "top.rb", b"top", "Add top");
+        let sub = temp_dir.path().join("sub");
+        std::fs::create_dir_all(sub.join("lib")).unwrap();
+        commit_file(temp_dir.path(), "sub/a.rb", b"a", "Add a");
+        let sha = commit_file(temp_dir.path(), "sub/lib/b.rb", b"b", "Add b");
+
+        let tree = TreeSource::new(&sub, &sha).unwrap();
+        assert_eq!(
+            tree.list_files().unwrap(),
+            [PathBuf::from("a.rb"), PathBuf::from("lib/b.rb")]
+        );
+        assert_eq!(tree.read(Path::new("lib/b.rb")).unwrap(), b"b");
+        assert!(tree.read(Path::new("top.rb")).is_err());
+
+        assert!(TreeSource::find(&sub, &before).unwrap().is_none());
+        let error = TreeSource::new(&sub, &before).err().unwrap().to_string();
+        assert!(error.contains("does not exist in"), "{error}");
     }
 
     #[test]

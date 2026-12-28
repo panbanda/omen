@@ -17,5 +17,6 @@ expression: "shape(&output, case.dynamic_key_objects)"
       "symbol_type": "string"
     }
   ],
+  "root": "string",
   "total_symbols": "number"
 }

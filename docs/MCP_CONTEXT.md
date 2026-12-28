@@ -171,7 +171,8 @@ each element of an array, such as `/files/*/functions`.
 A hint comes only from the data of the result. When `has_more` is `true`, the
 first kind of hint repeats the call with `offset` set to `next_offset`. The
 tools `get_symbol` and `impact` give a hint for `impact` and `get_symbol`
-when the result has symbols to follow. A history tool gives a hint when its
+when the result has symbols to follow. The hint keeps the `path` and the
+`min_basis` of the call. A history tool gives a hint when its
 list is empty and a wider window exists: the same call with `since` set to
 `churn_window.next_since`. `reason` states the fact that causes
 the hint. A hint is not an instruction, and an agent can ignore it.
@@ -253,7 +254,11 @@ Before this change, `limit` and `offset` of `diff` applied to
 The search tools apply `min_score`, `files`, and `max_complexity` first, and
 then `top_k`. An empty `include_projects` is the same as no `include_projects`.
 With `include_projects`, the `file` of each result has a `[label] ` before the
-path. `files` then accepts two forms. A path applies to each project. A path
+path. The tool updates the index of each included project, with the
+configuration of that project, before it searches. Thus a project does not need
+an index before the first search. `root` in `result` is the absolute path of
+the MCP root, thus an empty result shows where the tool searched.
+`files` then accepts two forms. A path applies to each project. A path
 with a `[label] ` before it, as a result gives it, applies to that project
 only. A label that is not the label of a project of the search is an
 `invalid_argument` error, with the valid labels in `suggestions`.
@@ -320,6 +325,33 @@ lists that the byte budget cut, with the totals before the cut.
 
 `initialize` gives an `instructions` string that tells an agent which tool to
 call first, and how to use the pagination and the errors.
+
+## The connection
+
+The server reads JSON-RPC messages from stdin, one on each line, and writes its
+answers to stdout. The logs of `--verbose` go to stderr.
+
+`initialize` gives the protocol version that the client requests when it is
+`2024-11-05`, `2025-06-18`, or `2025-11-25`. For each other version, it gives
+`2025-11-25`. The server does not accept JSON-RPC batches, thus it does not
+offer `2025-03-26`.
+
+The server runs one tool call at a time, in the order of the requests. It
+reads stdin during a call:
+
+- `ping` gets its empty result immediately.
+- `notifications/cancelled` with the `requestId` of the call that runs stops
+  the wait for that call. The server gives no answer for it and starts the next
+  request. A cancelled request that did not start does not run. An analyzer ends
+  at its next read of a file. The other tools can use the processor until their
+  work ends.
+- At the end of stdin, the server answers the requests that it read before and
+  then exits. When the client also closed its end of stdout, the server exits
+  immediately, also during a call. It cannot see a closed stdout on Windows,
+  where it completes the call first.
+
+The server keeps the fitted model of `search` in memory for the last two
+sets of projects. It fits the model again when the index of a project changes.
 
 ## Lossless compact tables
 

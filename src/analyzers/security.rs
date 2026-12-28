@@ -489,7 +489,7 @@ pub fn sarif(report: &Report) -> Value {
                 },
                 "locations": [{
                     "physicalLocation": {
-                        "artifactLocation": {"uri": sink.file},
+                        "artifactLocation": {"uri": crate::output::uri_of(&sink.file)},
                         "region": {
                             "startLine": sink.range.start_line,
                             "startColumn": sink.range.start_column + 1,

@@ -245,6 +245,19 @@ fn min_basis(arguments: &Arguments<'_>) -> crate::index::model::ResolutionBasis 
         .unwrap_or(crate::index::view::DEFAULT_MIN_BASIS)
 }
 
+/// The arguments of a hint: the symbol key, and the arguments of this call that
+/// give the key its meaning. The key is a path from `path`.
+fn hint_arguments(arguments: &Arguments<'_>, param: &str, key: &str) -> Value {
+    let mut hint = json!({ (param): key });
+    for name in ["path", "min_basis"] {
+        // A default value has no use in the hint.
+        if let Some(value) = arguments.value(name) {
+            hint[name] = value.clone();
+        }
+    }
+    hint
+}
+
 fn absolute_files(scope_path: &Path, file_set: &FileSet) -> Vec<PathBuf> {
     file_set
         .index_files()
@@ -291,7 +304,7 @@ fn get_symbol(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
             if !report.callers.is_empty() || !report.callees.is_empty() {
                 hints.push(Hint {
                     tool: "impact".to_string(),
-                    arguments: json!({"symbol": report.qualified_name}),
+                    arguments: hint_arguments(arguments, "symbol", &report.qualified_name),
                     reason: format!(
                         "Callers: {}. Callees: {}.",
                         report.callers.len(),
@@ -593,7 +606,7 @@ fn impact(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
         .take(MAX_ROOT_HINTS)
         .map(|name| Hint {
             tool: "get_symbol".to_string(),
-            arguments: json!({"name": name}),
+            arguments: hint_arguments(arguments, "name", name),
             reason: "The symbol is a root of this report.".to_string(),
         })
         .collect();

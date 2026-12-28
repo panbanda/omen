@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use super::analyzers::{run_analyzer_instance, score_analyzer};
-use super::gate::{gate_dispatch, resolve_gate_mode};
+use super::gate::{gate_dispatch, resolve_gate_mode, warn_limits_without_gate};
 use crate::cli::{GateMode, TrendPeriod};
 use crate::config::Config;
 use crate::core::Result;
@@ -30,6 +30,11 @@ pub fn run(
     out: &mut dyn Write,
 ) -> Result<()> {
     let gate = resolve_gate_mode(request.gate, config.score.gate);
+    warn_limits_without_gate(
+        request.gate,
+        config.score.gate,
+        &[("--fail-under", request.fail_under.is_some())],
+    );
     let result = run_analyzer_instance(path, config, format, None, score_analyzer(config), out)?;
     apply_gate(&result, config, request, gate)
 }
