@@ -354,6 +354,49 @@ pub(super) enum HandlerKind {
     Echo,
 }
 
+impl HandlerKind {
+    const ALL: [Self; 3] = [Self::Http, Self::Gin, Self::Echo];
+}
+
+/// The names that the imports of a file give to the packages of the handler types.
+struct HandlerNames {
+    http: Vec<String>,
+    gin: Vec<String>,
+    echo: Vec<String>,
+}
+
+impl HandlerNames {
+    fn new(file: &FileSymbols) -> Self {
+        let own = |framework: Framework| {
+            package_names(file, |module| framework.owns(module), framework.package())
+        };
+        Self {
+            http: package_names(file, |module| module == "net/http", "http"),
+            gin: own(Framework::Gin),
+            echo: own(Framework::Echo),
+        }
+    }
+
+    /// Tells if the parameter list is the parameter list of a handler of the framework:
+    /// `(http.ResponseWriter, *http.Request)`, `(*gin.Context)`, or `(echo.Context) error`.
+    fn is_handler(&self, signature: &Signature, kind: HandlerKind) -> bool {
+        match (kind, signature.parameters.as_slice()) {
+            (HandlerKind::Http, [writer, request]) => {
+                signature.result.is_empty()
+                    && is_qualified(writer, "ResponseWriter", &self.http, false)
+                    && is_qualified(request, "Request", &self.http, true)
+            }
+            (HandlerKind::Gin, [context]) => {
+                signature.result.is_empty() && is_qualified(context, "Context", &self.gin, true)
+            }
+            (HandlerKind::Echo, [context]) => {
+                signature.result == "error" && is_qualified(context, "Context", &self.echo, false)
+            }
+            _ => false,
+        }
+    }
+}
+
 /// The parameter types and the result of a function, as the source writes them.
 pub(super) struct Signature {
     pub(super) parameters: Vec<String>,
@@ -998,9 +1041,10 @@ impl<'a> Context<'a> {
                 defers.insert(node.id());
             }
         });
-        let reach = self.go_references(root);
+        let handlers = self.go_request_literals(root);
+        let reach = self.go_references(root, &handlers);
         let reference = |node: Node<'n>| self.reference_key(node, &reach.names);
-        let (mut recovered, seeds) = self.recovering_regions(root, &defers, &reference);
+        let (mut recovered, seeds) = self.recovering_regions(root, &defers, &handlers, &reference);
         let mut reached: HashSet<RefKey<'a>> = HashSet::new();
         let mut visited = vec![false; reach.found.len()];
         let mut pending = seeds;
@@ -1038,41 +1082,124 @@ impl<'a> Context<'a> {
         }
     }
 
+    /// The function literals of the file that are handlers of a route or of a router, by node id.
+    /// Such a literal runs when the server handles a request, and not while the code sets up
+    /// the routes. The literal has the parameters of a handler, and it is an argument of a
+    /// method of a router or of a conversion such as `http.HandlerFunc(literal)`. A conversion
+    /// that the code calls at once is not one, and a literal of `Route` or `Group` of chi has
+    /// other parameters, because the library calls it during the setup.
+    fn go_request_literals(&self, root: Node<'_>) -> HashSet<usize> {
+        let names = HandlerNames::new(self.file);
+        let literals = |call: Node<'_>| -> Vec<usize> {
+            Self::arguments_of(call)
+                .into_iter()
+                .map(syntax::unwrap_parentheses)
+                .filter(|argument| argument.kind() == "func_literal")
+                .filter(|literal| {
+                    let end = literal
+                        .child_by_field_name("body")
+                        .map_or(literal.end_byte(), |body| body.start_byte());
+                    let head = std::str::from_utf8(&self.source[literal.start_byte()..end]);
+                    head.ok()
+                        .and_then(parse_function_type)
+                        .is_some_and(|signature| {
+                            HandlerKind::ALL
+                                .into_iter()
+                                .any(|kind| names.is_handler(&signature, kind))
+                        })
+                })
+                .map(|literal| literal.id())
+                .collect()
+        };
+        fn function_of(call: Node<'_>) -> Option<Node<'_>> {
+            Some(syntax::unwrap_parentheses(
+                call.child_by_field_name("function")?,
+            ))
+        }
+        let mut found = HashSet::new();
+        let mut called = Vec::new();
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            pending.extend(named_nodes(node));
+            let Some(function) = (node.kind() == "call_expression")
+                .then(|| function_of(node))
+                .flatten()
+            else {
+                continue;
+            };
+            // `http.HandlerFunc(literal)(w, r)` and `http.HandlerFunc(literal).ServeHTTP(w, r)`.
+            let operand = match function.kind() {
+                "call_expression" => Some(function),
+                "selector_expression" => function
+                    .child_by_field_name("operand")
+                    .map(syntax::unwrap_parentheses)
+                    .filter(|operand| operand.kind() == "call_expression"),
+                _ => None,
+            };
+            if let Some(operand) = operand {
+                if function_of(operand).is_some_and(|inner| self.is_go_adapter(inner)) {
+                    called.extend(literals(operand));
+                }
+            }
+            let takes_a_handler = function
+                .child_by_field_name("field")
+                .map(|field| self.text(field))
+                .is_some_and(|name| {
+                    ROUTER_METHODS.contains(&name) || HANDLER_METHODS.contains(&name)
+                });
+            if takes_a_handler || self.is_go_adapter(function) {
+                found.extend(literals(node));
+            }
+        }
+        for literal in called {
+            found.remove(&literal);
+        }
+        found
+    }
+
     /// The code after each `defer` of `defers` up to the end of its function, and the names of
     /// the file that this code mentions (see `reference_key`). A function literal and a later
     /// `defer` there are in the region too: Go runs a later `defer` first, so the earlier
     /// `defer` can recover its panic. The code of a `go` statement is not, because it runs in
-    /// another goroutine.
+    /// another goroutine. The code of a literal of `handlers` (see `go_request_literals`) runs for
+    /// a request, so the setup of the file does not reach the names that it mentions.
     fn recovering_regions<'n>(
         &self,
         root: Node<'n>,
         defers: &HashSet<usize>,
+        handlers: &HashSet<usize>,
         reference: &dyn Fn(Node<'n>) -> Option<RefKey<'a>>,
     ) -> (Vec<(usize, usize)>, Vec<RefKey<'a>>) {
         enum Walk<'n> {
             Enter(Node<'n>),
             Leave(Node<'n>),
         }
-        // For each function around the node: whether a recovering `defer` came before, and
-        // the end of the function.
-        let mut frames: Vec<(bool, usize)> = vec![(false, root.end_byte())];
+        // For each function around the node: whether a recovering `defer` came before, the end
+        // of the function, and whether it runs for a request.
+        let mut frames: Vec<(bool, usize, bool)> = vec![(false, root.end_byte(), false)];
         let mut regions = Vec::new();
         let mut seeds = Vec::new();
         let mut stack = vec![Walk::Enter(root)];
         while let Some(step) = stack.pop() {
             match step {
                 Walk::Enter(node) => {
-                    let recovering = frames.last().is_some_and(|frame| frame.0);
+                    let (recovering, for_request) = frames
+                        .last()
+                        .map_or((false, false), |frame| (frame.0, frame.2));
                     match node.kind() {
                         "function_declaration" | "method_declaration" | "go_statement" => {
-                            frames.push((false, node.end_byte()));
+                            frames.push((false, node.end_byte(), for_request));
+                            stack.push(Walk::Leave(node));
+                        }
+                        "func_literal" if handlers.contains(&node.id()) => {
+                            frames.push((false, node.end_byte(), true));
                             stack.push(Walk::Leave(node));
                         }
                         "func_literal" | "defer_statement" => {
-                            frames.push((recovering, node.end_byte()));
+                            frames.push((recovering, node.end_byte(), for_request));
                             stack.push(Walk::Leave(node));
                         }
-                        _ if recovering => seeds.extend(reference(node)),
+                        _ if recovering && !for_request => seeds.extend(reference(node)),
                         _ => {}
                     }
                     let mut children = named_nodes(node);
@@ -1095,8 +1222,9 @@ impl<'a> Context<'a> {
 
     /// The functions, the methods, and the package variables of the file, by name, with the
     /// names of the file that the code of each mentions, and the place of each declaration. The
-    /// code of a `go` statement does not count. See `reference_key`.
-    fn go_references<'n>(&self, root: Node<'n>) -> Reach<'a> {
+    /// code of a `go` statement and of a literal of `handlers` does not count. See
+    /// `reference_key`.
+    fn go_references<'n>(&self, root: Node<'n>, handlers: &HashSet<usize>) -> Reach<'a> {
         let mut spans: HashMap<RefKey<'a>, Vec<(usize, usize)>> = HashMap::new();
         let mut owners: HashMap<RefKey<'a>, Vec<usize>> = HashMap::new();
         let mut declarations: Vec<Node<'n>> = Vec::new();
@@ -1181,7 +1309,7 @@ impl<'a> Context<'a> {
                 let mut found = Vec::new();
                 let mut pending = vec![declaration];
                 while let Some(current) = pending.pop() {
-                    if current.kind() == "go_statement" {
+                    if current.kind() == "go_statement" || handlers.contains(&current.id()) {
                         continue;
                     }
                     found.extend(self.reference_key(current, &names));
@@ -1580,26 +1708,7 @@ impl<'a> Context<'a> {
         let Some(signature) = parse_signature(&symbol.signature, &symbol.name) else {
             return false;
         };
-        let http = package_names(file, |module| module == "net/http", "http");
-        let own = |framework: Framework| {
-            package_names(file, |module| framework.owns(module), framework.package())
-        };
-        match (kind, signature.parameters.as_slice()) {
-            (HandlerKind::Http, [writer, request]) => {
-                signature.result.is_empty()
-                    && is_qualified(writer, "ResponseWriter", &http, false)
-                    && is_qualified(request, "Request", &http, true)
-            }
-            (HandlerKind::Gin, [context]) => {
-                signature.result.is_empty()
-                    && is_qualified(context, "Context", &own(Framework::Gin), true)
-            }
-            (HandlerKind::Echo, [context]) => {
-                signature.result == "error"
-                    && is_qualified(context, "Context", &own(Framework::Echo), false)
-            }
-            _ => false,
-        }
+        HandlerNames::new(file).is_handler(&signature, kind)
     }
 
     /// Tells if the function takes a handler and gives a handler, as a middleware does:
@@ -1613,17 +1722,7 @@ impl<'a> Context<'a> {
         let Some(signature) = parse_signature(&symbol.signature, &symbol.name) else {
             return false;
         };
-        let http = package_names(file, |module| module == "net/http", "http");
-        let gin = package_names(
-            file,
-            |module| Framework::Gin.owns(module),
-            Framework::Gin.package(),
-        );
-        let echo = package_names(
-            file,
-            |module| Framework::Echo.owns(module),
-            Framework::Echo.package(),
-        );
+        let HandlerNames { http, gin, echo } = HandlerNames::new(file);
         let is_handler_type = |text: &str| match kind {
             HandlerKind::Http => {
                 is_qualified(text, "Handler", &http, false)
@@ -1774,7 +1873,11 @@ impl<'a> Context<'a> {
         ) else {
             return false;
         };
-        if self.is_go_shadowed(operand) {
+        if !matches!(
+            self.text(field),
+            "HandlerFunc" | "WrapF" | "WrapH" | "WrapHandler"
+        ) || self.is_go_shadowed(operand)
+        {
             return false;
         }
         let (operand, field) = (self.text(operand), self.text(field));
@@ -2755,6 +2858,17 @@ const ROUTER_METHODS: [&str; 52] = [
     "Host",
     "Headers",
     "Queries",
+];
+
+/// The methods of a router that take a handler and are not in `ROUTER_METHODS`.
+const HANDLER_METHODS: [&str; 7] = [
+    "NotFound",
+    "MethodNotAllowed",
+    "NoRoute",
+    "NoMethod",
+    "RouteNotFound",
+    "Use",
+    "Pre",
 ];
 
 /// The factories of the repository with a call that attaches the result, or that the

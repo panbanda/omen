@@ -2873,3 +2873,141 @@ fn a_comment_does_not_move_the_arguments_of_a_go_factory_use() {
         ["chi GET /x first"]
     );
 }
+
+// Go: a `defer` in a handler literal runs at the time of a request.
+
+/// The guard state of the route `/home` of `setup`, with a guard that a function of the file
+/// adds.
+fn assert_state_with_literal(imports: &str, make: &str, literal: &str, home: &str, complete: bool) {
+    let body = format!("var app = {make}\n\nfunc done() func() {{ return func() {{}} }}\n\nfunc main() {{\n\tsetup()\n\tapp.Use(auth)\n\t{home}\n}}\n\nfunc setup() {{\n\t{literal}\n}}");
+    let found: Vec<EntryPoint> = only_rows(imports, &body)
+        .into_iter()
+        .filter(|entry| {
+            entry
+                .route
+                .as_ref()
+                .is_some_and(|route| route.path_text() == "/home")
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "{body}");
+    assert_eq!(found[0].guards, ["auth"], "{body}");
+    assert_eq!(found[0].guards_complete, complete, "{body}");
+    assert_eq!(
+        found[0].guards_unknown_reason,
+        (!complete).then_some(GuardsUnknownReason::ConditionalMiddleware),
+        "{body}"
+    );
+}
+
+const HTTP_LITERAL: &str =
+    "func(w http.ResponseWriter, req *http.Request) {\n\t\tdefer done()()\n\t\thttp.NotFound(w, req)\n\t}";
+const GIN_LITERAL: &str = "func(c *gin.Context) {\n\t\tdefer done()()\n\t\tc.Abort()\n\t}";
+const ECHO_LITERAL: &str =
+    "func(c echo.Context) error {\n\t\tdefer done()()\n\t\treturn c.NoContent(204)\n\t}";
+
+#[test]
+fn a_defer_in_a_go_handler_literal_does_not_make_the_guards_conditional() {
+    let http = |form: &str| form.replace('@', HTTP_LITERAL);
+    let gin = |form: &str| form.replace('@', GIN_LITERAL);
+    let echo = |form: &str| form.replace('@', ECHO_LITERAL);
+    let mut cases: Vec<(&str, &str, String, &str)> = Vec::new();
+    for form in [
+        "app.NotFound(@)",
+        "app.MethodNotAllowed(@)",
+        "app.Get(\"/a\", @)",
+        "app.Get(\"/a\", (@))",
+        "app.HandleFunc(\"/a\", /* c */ @)",
+        "app.MethodFunc(\"GET\", \"/a\", @)",
+        "app.Handle(\"/a\", http.HandlerFunc(@))",
+        "_ = http.HandlerFunc(@)",
+        "app.Group(func(r chi.Router) { r.Post(\"/a\", @) })",
+        "http.HandleFunc(\"/a\", @)",
+        "mux := http.NewServeMux(); mux.HandleFunc(\"/a\", @)",
+        "layer := func(next http.Handler) http.Handler { return http.HandlerFunc(@) }; _ = layer",
+    ] {
+        cases.push((
+            CHI,
+            "chi.NewRouter()",
+            http(form),
+            "app.Get(\"/home\", first)",
+        ));
+    }
+    for form in [
+        "app.GET(\"/a\", @)",
+        "app.Any(\"/a\", @)",
+        "app.Handle(\"GET\", \"/a\", @)",
+        "app.Match([]string{\"GET\"}, \"/a\", @)",
+        "app.NoRoute(@)",
+        "app.NoMethod(@)",
+        "app.GET(\"/a\", gin.WrapF(HTTP))",
+    ] {
+        let literal = gin(form).replace("HTTP", HTTP_LITERAL);
+        cases.push((GIN, "gin.New()", literal, "app.GET(\"/home\", first)"));
+    }
+    for form in [
+        "app.GET(\"/a\", @)",
+        "app.Any(\"/a\", @)",
+        "app.Add(\"GET\", \"/a\", @)",
+        "app.Match([]string{\"GET\"}, \"/a\", @)",
+        "app.RouteNotFound(\"/a\", @)",
+    ] {
+        cases.push((ECHO, "echo.New()", echo(form), "app.GET(\"/home\", first)"));
+    }
+    for form in [
+        "app.HandleFunc(\"/a\", @)",
+        "app.Path(\"/a\").HandlerFunc(@)",
+        "app.Path(\"/a\").Methods(\"GET\").Handler(http.HandlerFunc(@))",
+        "app.NotFoundHandler = http.HandlerFunc(@)",
+    ] {
+        cases.push((
+            MUX,
+            "mux.NewRouter()",
+            http(form),
+            "app.HandleFunc(\"/home\", first)",
+        ));
+    }
+    for (imports, make, literal, home) in cases {
+        assert_state_with_literal(imports, make, &literal, home, true);
+    }
+}
+
+#[test]
+fn a_defer_in_a_go_literal_that_runs_during_the_setup_keeps_the_guards_conditional() {
+    let http = |form: &str| form.replace('@', HTTP_LITERAL);
+    for form in [
+        // chi runs these literals at once.
+        "app.Route(\"/a\", func(r chi.Router) {\n\t\tdefer done()()\n\t\tr.Get(\"/b\", first)\n\t\thttp.CanonicalHeaderKey(\"a\")\n\t})".to_string(),
+        "app.Group(func(r chi.Router) {\n\t\tdefer done()()\n\t\tr.Get(\"/b\", first)\n\t\thttp.CanonicalHeaderKey(\"a\")\n\t})".to_string(),
+        // The code calls these literals.
+        http("http.HandlerFunc(@)(nil, nil)"),
+        http("http.HandlerFunc(@).ServeHTTP(nil, nil)"),
+        http("(http.HandlerFunc(@)).ServeHTTP(nil, nil)"),
+        http("@(nil, nil)"),
+        http("each(@)"),
+        // The parameters are not the parameters of a handler.
+        "app.Get(\"/a\", func(w http.ResponseWriter) {\n\t\tdefer done()()\n\t\thttp.CanonicalHeaderKey(\"a\")\n\t})".to_string(),
+        // The code of the setup after the `defer` runs during the setup.
+        http("defer done()(); app.NotFound(@); http.CanonicalHeaderKey(\"a\")"),
+    ] {
+        let body = format!("{form}\n}}\n\nfunc each(f func(http.ResponseWriter, *http.Request)) {{\n\tf(nil, nil)");
+        assert_state_with_literal(
+            CHI,
+            "chi.NewRouter()",
+            &body,
+            "app.Get(\"/home\", first)",
+            false,
+        );
+    }
+}
+
+#[test]
+fn a_router_that_a_handler_literal_makes_after_a_recovering_defer_has_a_conditional_guard() {
+    let entry = only_rows(
+        CHI,
+        "func main() {\n\thttp.HandleFunc(\"/\", func(w http.ResponseWriter, req *http.Request) {\n\t\tdefer func() { recover() }()\n\t\tr := chi.NewRouter()\n\t\tr.Use(auth)\n\t\tr.Get(\"/in\", first)\n\t\tr.ServeHTTP(w, req)\n\t})\n}",
+    )
+    .into_iter()
+    .find(|entry| entry.framework == "chi")
+    .expect("the route of the literal");
+    assert_conditional_guard(&entry);
+}

@@ -411,8 +411,22 @@ the `defer`), for the summary of a factory, and for the code that the code after
 reaches (see the next paragraph). For a Go router type, each layer after such a `defer` is
 conditional in the same way.
 
-The code after the `defer` is the rest of its function body, with each function literal and each
-later `defer` in it: Go runs a later `defer` first, and the earlier `defer` can recover its
+A function literal that is a handler runs when the server handles a request, and not while the
+code sets up the routes. Thus a `defer` in such a literal, and the names in it, do not make a guard
+conditional. A function literal is a handler when both of these are true:
+
+- Its parameters are the parameters of a handler: `(http.ResponseWriter, *http.Request)`,
+  `(*gin.Context)`, or `(echo.Context) error`.
+- It is an argument of a method that takes a handler, as `Get`, `HandleFunc`, `NotFound`, or
+  `NoRoute`, or of a conversion, as `http.HandlerFunc(literal)`. A conversion that the code calls
+  at once, as `http.HandlerFunc(literal).ServeHTTP(w, r)`, does not count.
+
+The literal of `Route` or `Group` of chi has the parameter `chi.Router`, and chi calls it during
+the setup, so the rule of the `defer` applies to it. In a handler literal, a `defer` that can recover
+makes the guards conditional that the same literal adds after it.
+
+The code after the `defer` is the rest of its function body, with each other function literal and
+each later `defer` in it: Go runs a later `defer` first, and the earlier `defer` can recover its
 panic. The code of a `go` statement is not, because it runs in another goroutine. The reached
 code also has each function, method, and package variable of the file that reached code names,
 at any place: in a call, as a function value (`f := inner`), as an argument (`each(inner)`), in
