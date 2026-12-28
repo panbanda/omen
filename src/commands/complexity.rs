@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use serde_json::{json, Value};
 
 use super::analyzers::{analyze, run_analyzer};
-use super::gate::{gate_dispatch, resolve_gate_mode};
+use super::gate::{gate_dispatch, resolve_gate_mode, warn_limits_without_gate};
 use super::scope::Scope;
 use crate::analyzers::complexity::Analyzer;
 use crate::cli::GateMode;
@@ -40,6 +40,17 @@ pub fn run(
         run_analyzer::<Analyzer>(path, config, format, Some(&request.scope), out)?
     };
     let gate = resolve_gate_mode(request.gate, config.complexity.gate);
+    // The SARIF report uses the limits also without a gate.
+    if !matches!(format, Format::Sarif) {
+        warn_limits_without_gate(
+            request.gate,
+            config.complexity.gate,
+            &[
+                ("--max-cyclomatic", request.max_cyclomatic.is_some()),
+                ("--max-cognitive", request.max_cognitive.is_some()),
+            ],
+        );
+    }
     apply_gate(&result, config, request, gate)
 }
 
