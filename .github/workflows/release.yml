@@ -21,6 +21,12 @@ concurrency:
 
 permissions: {}
 
+# `shell: bash` adds `-o pipefail`. Without it, a `run` step uses `bash -e`, and the exit
+# status of a pipe is the status of its last command only.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   release-please:
     name: Release Please
@@ -166,7 +172,7 @@ jobs:
         run: |
           out=$(cargo publish --locked --no-verify 2>&1) && echo "$out" || {
             echo "$out"
-            echo "$out" | grep -q "already exists" || exit 1
+            grep -q "already exists" <<< "$out" || exit 1
           }
 
   homebrew:
@@ -211,10 +217,22 @@ jobs:
           TAG="${{ needs.release-please.outputs.tag_name }}"
           VERSION="${TAG#omen-v}"
 
-          DARWIN_AMD64_SHA=$(cat dist/omen_${VERSION}_x86_64-apple-darwin.tar.gz.sha256 | cut -d' ' -f1)
-          DARWIN_ARM64_SHA=$(cat dist/omen_${VERSION}_aarch64-apple-darwin.tar.gz.sha256 | cut -d' ' -f1)
-          LINUX_AMD64_SHA=$(cat dist/omen_${VERSION}_x86_64-unknown-linux-gnu.tar.gz.sha256 | cut -d' ' -f1)
-          LINUX_ARM64_SHA=$(cat dist/omen_${VERSION}_aarch64-unknown-linux-gnu.tar.gz.sha256 | cut -d' ' -f1)
+          # The SHA-256 of the archive of a target. An empty or a wrong value must not
+          # get into the formula.
+          sha_of() {
+            local file="dist/omen_${VERSION}_$1.tar.gz.sha256" sha
+            sha=$(cut -d' ' -f1 "$file")
+            if [[ ! "$sha" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::$file has no SHA-256" >&2
+              return 1
+            fi
+            echo "$sha"
+          }
+
+          DARWIN_AMD64_SHA=$(sha_of x86_64-apple-darwin)
+          DARWIN_ARM64_SHA=$(sha_of aarch64-apple-darwin)
+          LINUX_AMD64_SHA=$(sha_of x86_64-unknown-linux-gnu)
+          LINUX_ARM64_SHA=$(sha_of aarch64-unknown-linux-gnu)
 
           cat > omen.rb << EOF
           class Omen < Formula
@@ -379,7 +397,7 @@ jobs:
 
       - name: Download mcp-publisher
         run: |
-          curl -sL "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz" | tar xz
+          curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz" | tar xz
 
       - name: Publish to MCP Registry
         run: |
