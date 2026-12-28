@@ -7,10 +7,12 @@ expression: "shape(&output, case.dynamic_key_objects)"
   "factors": {
     "commits": "number",
     "entropy": "number",
+    "experience": "number",
     "file_churn": "number",
     "file_complexity": "number",
     "lines_added": "number",
     "lines_deleted": "number",
+    "num_developers": "number",
     "num_files": "number",
     "ownership_diffusion": "number"
   },

@@ -113,6 +113,34 @@ command again with a wider window. Use the value of `next_since` when the
 report has it. A window with fewer than 20 commits gives weak percentiles, and
 `changes` then uses fixed thresholds.
 
+`report generate --since` sets the window of `churn`, `temporal`, and the
+trend. The files `hotspot.json`, `defect.json`, and `changes.json` have the
+window of the configuration key of the command. The HTML report gives the
+window of its hotspots, its churn, and its temporal coupling. `all` uses the
+default window of `churn` and `temporal`, and the configuration key of each
+other command.
+
+### A directory of a repository
+
+`-p` can be a directory in a repository. The history is then the part of the
+history of the repository that is in that directory: the commits that change a
+file below it, and the changes of those files. Each path is relative to the
+directory. The window ends at the date of the analyzed revision, as for the
+root of the repository.
+
+### Renames
+
+A rename does not divide the history of a file. A change before the rename
+counts for the path that the file has at the analyzed revision. Git finds a
+rename by the similarity of the content, thus a file that moves and changes
+much in one commit is a new file. A commit on a branch that uses the old path
+after the rename in a different branch keeps the old path.
+
+### Authors
+
+The names of the authors come from the `.mailmap` of the repository, as
+`git shortlog` gives them.
+
 ### The window block
 
 `churn`, `hotspot`, `defect`, `temporal`, and `changes` give the same block:
@@ -144,6 +172,14 @@ tell that the repository has nothing to report. `next_since` is the next
 window to try: `90d`, then `6m`, then `1y`, then `all`. `changes` does not
 accept `all`, thus its last value is `1y`. An MCP tool also gives a hint: the
 same call with `since` set to that value.
+
+### Ownership
+
+`ownership` and the ownership signal of `changes` and `diff` read the blame of
+the commit `HEAD`. A change that is not in a commit has no owner and has no
+effect. A file that `HEAD` does not have is not in `files`. A file for which
+git gives an error is also not in `files`, and `summary.files_without_blame`
+counts these files.
 
 ### A shallow clone
 

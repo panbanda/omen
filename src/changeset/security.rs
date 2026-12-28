@@ -266,7 +266,7 @@ fn analyze_revision(
     config: &Config,
     options: &Options,
 ) -> Result<Analysis> {
-    let source = TreeSource::new(repository, revision)?;
+    let source = TreeSource::new_or_empty(repository, revision)?;
     let file_set = FileSet::from_tree_source(&source, config)?;
     let files: Vec<PathBuf> = file_set.index_files();
     let read = |path: &Path| source.read(path);

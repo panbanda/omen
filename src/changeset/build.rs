@@ -117,7 +117,7 @@ impl Edges {
 
 impl Side {
     fn load(repository: &Path, revision: &str, config: &Config) -> Result<Self> {
-        let source = TreeSource::new(repository, revision)?;
+        let source = TreeSource::new_or_empty(repository, revision)?;
         let tree_files = source
             .list_files()?
             .iter()
@@ -322,6 +322,7 @@ pub fn compute(repository: &Path, target: Option<&str>, config: &Config) -> Resu
 }
 
 /// The renames of git between two commits, from the old path to the new path.
+/// The paths are relative to `repository`, which can be a directory in one.
 pub(crate) fn renames_between(
     repository: &Path,
     base: &str,
@@ -330,7 +331,15 @@ pub(crate) fn renames_between(
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(repository)
-        .args(["diff", "--name-status", "-M", "-z", base, head])
+        .args([
+            "diff",
+            "--name-status",
+            "--relative",
+            "-M",
+            "-z",
+            base,
+            head,
+        ])
         .output()
         .map_err(crate::core::Error::Io)?;
     if !output.status.success() {
@@ -801,11 +810,10 @@ fn file_entries(
                 (true, false) => ChangeState::Removed,
                 _ => ChangeState::Changed,
             };
-            let mut authors: Vec<String> = owners
+            let authors = owners
                 .get(&file)
-                .map(|entry| entry.authors.iter().cloned().collect())
+                .map(|entry| entry.authors().into_iter().map(String::from).collect())
                 .unwrap_or_default();
-            authors.sort();
             FileChange {
                 symbols_changed: symbols.iter().filter(|symbol| symbol.file == file).count(),
                 max_cyclomatic: head_complexity.max_cyclomatic(&file),

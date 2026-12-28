@@ -67,38 +67,48 @@ pub struct TreeSource {
 }
 
 impl TreeSource {
-    /// Create a new tree source for the given repository at the specified commit.
-    pub fn new(repo_path: impl AsRef<Path>, commit_sha: &str) -> Result<Self> {
-        let repo_path = repo_path.as_ref().to_path_buf();
-        let repo = gix::open(&repo_path)
-            .map_err(|e| super::Error::git(format!("Failed to open repository: {e}")))?;
+    /// Create a new tree source for a directory at the specified commit. The
+    /// directory is a repository or a directory in one, and each path of the
+    /// source is relative to it. It is an error if the commit does not have
+    /// the directory.
+    pub fn new(directory: impl AsRef<Path>, commit_sha: &str) -> Result<Self> {
+        let directory = directory.as_ref();
+        Self::open(directory, commit_sha)?.ok_or_else(|| {
+            super::Error::git(format!(
+                "Commit {commit_sha} does not have the directory {}",
+                directory.display()
+            ))
+        })
+    }
 
-        let tree_id = {
-            let commit_id = repo
-                .rev_parse_single(commit_sha.as_bytes())
-                .map_err(|e| {
-                    super::Error::git(format!("Failed to parse commit {commit_sha}: {e}"))
-                })?
-                .detach();
-
-            let commit = repo
-                .find_object(commit_id)
-                .map_err(|e| super::Error::git(format!("Failed to find commit: {e}")))?
-                .try_into_commit()
-                .map_err(|e| super::Error::git(format!("Not a commit: {e}")))?;
-
-            commit
-                .tree_id()
-                .map_err(|e| super::Error::git(format!("Failed to get tree id: {e}")))?
-                .as_bytes()
-                .to_vec()
-        };
-
+    /// Like `new`, but a directory that the commit does not have is empty.
+    pub fn new_or_empty(directory: impl AsRef<Path>, commit_sha: &str) -> Result<Self> {
+        let directory = directory.as_ref();
+        if let Some(source) = Self::open(directory, commit_sha)? {
+            return Ok(source);
+        }
+        let repo = discover(directory)?;
+        let tree_id = repo.empty_tree().id.as_bytes().to_vec();
         Ok(Self {
-            repo_path,
+            repo_path: directory.to_path_buf(),
             repo: repo.into_sync(),
             tree_id,
         })
+    }
+
+    fn open(directory: &Path, commit_sha: &str) -> Result<Option<Self>> {
+        let repo = discover(directory)?;
+        let prefix = match repo.workdir() {
+            Some(root) => crate::git::prefix_of(root, directory)?,
+            None => PathBuf::new(),
+        };
+        let tree_id = crate::git::directory_tree(&repo, commit_sha, &prefix)?
+            .map(|tree| tree.id.as_bytes().to_vec());
+        Ok(tree_id.map(|tree_id| Self {
+            repo_path: directory.to_path_buf(),
+            repo: repo.into_sync(),
+            tree_id,
+        }))
     }
 
     /// Get the repository path.
@@ -222,6 +232,11 @@ impl ContentSource for TreeSource {
         files.sort();
         Ok(files)
     }
+}
+
+fn discover(directory: &Path) -> Result<gix::Repository> {
+    gix::discover(directory)
+        .map_err(|e| super::Error::git(format!("Failed to open repository: {e}")))
 }
 
 #[cfg(test)]
