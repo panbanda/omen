@@ -441,10 +441,8 @@ impl LanguageSpec for Python {
 
     fn refine<'tree>(&self, draft: &mut Draft<'tree>, context: &Context<'_, 'tree>) -> bool {
         match draft.node.kind() {
-            FUNCTION_DEFINITION => {
-                if draft.kind == SymbolKind::Method && draft.name == "__init__" {
-                    draft.kind = SymbolKind::Constructor;
-                }
+            FUNCTION_DEFINITION if draft.kind == SymbolKind::Method && draft.name == "__init__" => {
+                draft.kind = SymbolKind::Constructor;
             }
             CLASS_DEFINITION => {
                 if let Some(bases) = draft.node.child_by_field_name("superclasses") {

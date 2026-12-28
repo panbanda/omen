@@ -1241,12 +1241,11 @@ impl<'a> Context<'a> {
             return None;
         }
         match parent.kind() {
-            "if" | "elsif" | "unless" | "if_modifier" | "unless_modifier" | "conditional" => {
-                if parent.child_by_field_name("condition") == Some(node)
-                    || Self::is_dead_branch(parent, node)
-                {
-                    return None;
-                }
+            "if" | "elsif" | "unless" | "if_modifier" | "unless_modifier" | "conditional"
+                if (parent.child_by_field_name("condition") == Some(node)
+                    || Self::is_dead_branch(parent, node)) =>
+            {
+                return None;
             }
             "case" => match self.case_alive(parent) {
                 Some(alive) if alive.contains(&node.id()) => {}
@@ -5459,18 +5458,15 @@ fn reopen_changes_names(opening: Node<'_>, source: &[u8]) -> bool {
     while let Some(node) = stack.pop() {
         match node.kind() {
             "class" | "module" => continue,
-            "method" | "singleton_method" => {
+            "method" | "singleton_method"
                 if node
                     .child_by_field_name("name")
-                    .is_some_and(|name| NAME_METHODS.contains(&text(name)))
-                {
-                    return true;
-                }
+                    .is_some_and(|name| NAME_METHODS.contains(&text(name))) =>
+            {
+                return true;
             }
-            "alias" => {
-                if node.child_by_field_name("name").is_none_or(names_method) {
-                    return true;
-                }
+            "alias" if node.child_by_field_name("name").is_none_or(names_method) => {
+                return true;
             }
             "undef" => {
                 let mut cursor = node.walk();

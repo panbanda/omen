@@ -955,10 +955,8 @@ fn extract_python_context(result: &parser::ParseResult) -> PythonContext {
                 try_extract_all_assignment(&node, source, &mut ctx);
             }
             // Parse `if __name__ == "__main__":` blocks
-            "if_statement" => {
-                if is_name_main_guard(&node, source) {
-                    collect_calls_in_subtree(node, source, &mut ctx.name_main_calls);
-                }
+            "if_statement" if is_name_main_guard(&node, source) => {
+                collect_calls_in_subtree(node, source, &mut ctx.name_main_calls);
             }
             // Parse decorated function definitions
             "decorated_definition" => {

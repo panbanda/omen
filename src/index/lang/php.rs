@@ -186,10 +186,8 @@ fn declares_typed_property(class: Node<'_>, name: &str, context: &Context<'_, '_
         let typed = member.child_by_field_name("type").is_some();
         let mut cursor = member.walk();
         match member.kind() {
-            PROPERTY_DECLARATION if typed => {
-                if member.named_children(&mut cursor).any(has_name) {
-                    return true;
-                }
+            PROPERTY_DECLARATION if typed && member.named_children(&mut cursor).any(has_name) => {
+                return true;
             }
             METHOD_DECLARATION => {
                 let Some(parameters) = member.child_by_field_name("parameters") else {

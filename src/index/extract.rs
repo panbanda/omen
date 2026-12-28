@@ -1836,10 +1836,10 @@ fn pattern_binds(pattern: Node<'_>, name: &str, source: &[u8]) -> bool {
     let mut pending = vec![pattern];
     while let Some(pattern) = pending.pop() {
         match pattern.kind() {
-            "identifier" | "shorthand_property_identifier_pattern" => {
-                if source[pattern.byte_range()] == *name.as_bytes() {
-                    return true;
-                }
+            "identifier" | "shorthand_property_identifier_pattern"
+                if source[pattern.byte_range()] == *name.as_bytes() =>
+            {
+                return true;
             }
             "assignment_pattern" | "object_assignment_pattern" => {
                 pending.extend(pattern.child_by_field_name("left"));
@@ -2177,10 +2177,10 @@ fn rebound_names(parsed: &ParseResult) -> BTreeSet<String> {
             (Language::C | Language::Cpp, "preproc_def" | "preproc_function_def") => {
                 names.extend(node.child_by_field_name("name").map(text));
             }
-            (Language::Rust, "macro_definition" | "macro_invocation") => {
-                if has_import_tokens(node, &parsed.source) {
-                    names.insert(RUST_MACRO_IMPORT.to_string());
-                }
+            (Language::Rust, "macro_definition" | "macro_invocation")
+                if has_import_tokens(node, &parsed.source) =>
+            {
+                names.insert(RUST_MACRO_IMPORT.to_string());
             }
             (Language::Bash, "command") => {
                 let command = text(node);

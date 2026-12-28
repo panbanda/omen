@@ -5218,7 +5218,8 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
                 }
             }
             ("Route", _, _) => {
-                if self.chi_route(router, node, arguments).is_none() {
+                let route = self.chi_route(router, node, arguments);
+                if route.is_none() {
                     self.push_opaque(router, range);
                 }
             }
