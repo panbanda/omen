@@ -90,10 +90,10 @@ pub fn scoped_file_set(path: &PathBuf, config: &Config, scope: &Scope) -> Result
         file_set = file_set.filter_by_paths(&changed_files);
     }
     if let Some(glob) = &scope.glob {
-        file_set = file_set.filter_by_glob(glob);
+        file_set = file_set.filter_by_glob(glob)?;
     }
     for exclude in &scope.exclude {
-        file_set = file_set.exclude_by_glob(exclude);
+        file_set = file_set.exclude_by_glob(exclude)?;
     }
     Ok(file_set)
 }
@@ -142,10 +142,10 @@ pub fn index_scope(
         file_set = file_set.filter_by_paths(&changed_files);
     }
     if let Some(glob) = &scope.glob {
-        file_set = file_set.filter_by_glob(glob);
+        file_set = file_set.filter_by_glob(glob)?;
     }
     for exclude in &scope.exclude {
-        file_set = file_set.exclude_by_glob(exclude);
+        file_set = file_set.exclude_by_glob(exclude)?;
     }
     Ok((file_set, Some(Arc::new(tree))))
 }

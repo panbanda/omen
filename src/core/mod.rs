@@ -5,7 +5,7 @@ mod atomic_file;
 mod content_source;
 pub mod decimal;
 mod error;
-mod file_set;
+pub(crate) mod file_set;
 mod language;
 pub mod progress;
 mod source_file;

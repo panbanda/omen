@@ -161,6 +161,20 @@ impl Config {
     /// Reject configuration that cannot mean anything, rather than silently
     /// substituting a value the user did not ask for.
     pub fn validate(&self) -> Result<()> {
+        crate::core::file_set::build_glob_set(&self.exclude_patterns)?;
+        // `contains` rejects a value that is not a number also.
+        let similarity = self.duplicates.min_similarity;
+        if !(0.0..=1.0).contains(&similarity) {
+            return Err(crate::core::Error::Config(format!(
+                "duplicates.min_similarity = {similarity}: use a value from 0.0 to 1.0"
+            )));
+        }
+        let minimum = self.score.min;
+        if !(0.0..=100.0).contains(&minimum) {
+            return Err(crate::core::Error::Config(format!(
+                "score.min = {minimum}: use a value from 0 to 100"
+            )));
+        }
         if self.changes.since.is_all() {
             return Err(crate::core::Error::Config(
                 "changes.since: \"all\" is not a window of `changes`. Use a duration such as 30d."
@@ -971,6 +985,40 @@ mod tests {
                 error.contains("gate.complexity was removed in 5.0; use complexity.gate"),
                 "{error}"
             );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_a_value_that_cannot_mean_anything_is_an_error_that_names_the_key() {
+        for (text, key) in [
+            ("exclude = [\"a/**\", \"[b\"]", "exclude: `[b`"),
+            (
+                "[duplicates]\nmin_similarity = 1.5",
+                "duplicates.min_similarity = 1.5",
+            ),
+            (
+                "[duplicates]\nmin_similarity = -0.1",
+                "duplicates.min_similarity = -0.1",
+            ),
+            (
+                "[duplicates]\nmin_similarity = nan",
+                "duplicates.min_similarity = NaN",
+            ),
+            ("[score]\nmin = 101", "score.min = 101"),
+            ("[score]\nmin = -1", "score.min = -1"),
+        ] {
+            Jail::expect_with(|jail| {
+                jail.create_file("omen.toml", text)?;
+                let error = Config::load_default(".").unwrap_err().to_string();
+                assert!(error.contains(key), "{text}: {error}");
+                Ok(())
+            });
+        }
+        Jail::expect_with(|jail| {
+            jail.set_env("OMEN_DUPLICATES__MIN_SIMILARITY", "90");
+            let error = Config::load_default(".").unwrap_err().to_string();
+            assert!(error.contains("use a value from 0.0 to 1.0"), "{error}");
             Ok(())
         });
     }
