@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::core::Language;
+use crate::index::name_path::NamePath;
 
 /// A string that many facts share. A clone adds a count and copies no text.
 ///
@@ -470,6 +471,9 @@ pub struct Reference {
     pub resolution: Resolution,
 }
 
+/// The most bytes of container names that the key of a symbol has.
+pub const CONTAINER_BYTES: usize = 1024;
+
 /// Renders the key of a symbol.
 ///
 /// `ordinal` is the position of the symbol among the symbols of one file that
@@ -477,11 +481,20 @@ pub struct Reference {
 /// has the ordinal 1 and no suffix. The second symbol has the suffix `~2`.
 ///
 /// The separator is `#` because `:` occurs in `Type::method` and in Windows paths.
-pub fn symbol_key(file: &str, container_path: &[String], name: &str, ordinal: usize) -> String {
+///
+/// A path with more than [`CONTAINER_BYTES`] bytes of names gives only its
+/// digest, as `#(<digest>).name`. Each level of a deep nesting would else
+/// repeat all the names above it, and the keys would use memory that grows
+/// with the square of the depth.
+pub fn symbol_key(file: &str, container_path: &NamePath, name: &str, ordinal: usize) -> String {
     let mut key = format!("{file}#");
-    for container in container_path {
-        key.push_str(container);
-        key.push('.');
+    if container_path.bytes() > CONTAINER_BYTES {
+        key.push_str(&format!("({:032x}).", container_path.digest()));
+    } else {
+        for container in container_path.names() {
+            key.push_str(container);
+            key.push('.');
+        }
     }
     key.push_str(name);
     if ordinal > 1 {
@@ -520,12 +533,15 @@ mod tests {
 
     #[test]
     fn test_symbol_key_without_container() {
-        assert_eq!(symbol_key("src/a.rs", &[], "run", 1), "src/a.rs#run");
+        assert_eq!(
+            symbol_key("src/a.rs", &NamePath::default(), "run", 1),
+            "src/a.rs#run"
+        );
     }
 
     #[test]
     fn test_symbol_key_with_container_path() {
-        let path = vec!["Outer".to_string(), "Inner".to_string()];
+        let path: NamePath = ["Outer", "Inner"].iter().collect();
         assert_eq!(
             symbol_key("src/a.rs", &path, "run", 1),
             "src/a.rs#Outer.Inner.run"
@@ -534,9 +550,21 @@ mod tests {
 
     #[test]
     fn test_symbol_key_marks_only_later_duplicates() {
-        let path = vec!["Circle".to_string()];
+        let path = NamePath::default().child("Circle");
         assert_eq!(symbol_key("a.rs", &path, "area", 1), "a.rs#Circle.area");
         assert_eq!(symbol_key("a.rs", &path, "area", 2), "a.rs#Circle.area~2");
         assert_eq!(symbol_key("a.rs", &path, "area", 3), "a.rs#Circle.area~3");
+    }
+
+    #[test]
+    fn test_symbol_key_below_a_deep_nesting_has_a_limited_length() {
+        let shallow: NamePath = std::iter::repeat_n("A", CONTAINER_BYTES).collect();
+        let key = symbol_key("a.rb", &shallow, "run", 1);
+        assert_eq!(key, format!("a.rb#{}run", "A.".repeat(CONTAINER_BYTES)));
+        let deep = shallow.child("A");
+        let key = symbol_key("a.rb", &deep, "run", 1);
+        assert_eq!(key, format!("a.rb#({:032x}).run", deep.digest()));
+        assert_ne!(key, symbol_key("a.rb", &deep.child("A"), "run", 1));
+        assert!(symbol_key("a.rb", &deep, "run", 2).ends_with(").run~2"));
     }
 }

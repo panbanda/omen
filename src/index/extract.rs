@@ -6,8 +6,9 @@
 
 use std::any::Any;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use tree_sitter::Node;
 
@@ -21,6 +22,7 @@ use super::model::{
     ReferenceKind, Resolution, ResolutionStatus, SharedStr, Span, Symbol, SymbolKind, TestRole,
     NO_ARITY,
 };
+use super::name_path::NamePath;
 use super::test_code::{self, MarkContext, MarkTable, TestMark};
 use crate::core::Language;
 use crate::parser::ParseResult;
@@ -85,7 +87,7 @@ pub struct Scope<'tree> {
     pub kind: Option<SymbolKind>,
     pub exported: Exported,
     /// The names of the scopes that contain this scope, and then the name of this scope.
-    pub path: Vec<String>,
+    pub path: NamePath,
 }
 
 /// A symbol before the extraction gives it a key.
@@ -96,7 +98,7 @@ pub struct Draft<'tree> {
     pub name: String,
     pub kind: SymbolKind,
     pub container: Option<String>,
-    pub container_path: Vec<String>,
+    pub container_path: NamePath,
     pub receiver_type: Option<String>,
     pub supertypes: Vec<String>,
     pub span: Span,
@@ -179,7 +181,7 @@ pub struct Condition {
 pub struct LinkFacts {
     /// The names of the scopes that contain the symbol. A qualifier in the
     /// name of a definition is a part of this path.
-    pub container_path: Vec<String>,
+    pub container_path: NamePath,
     pub parameter_count: Option<usize>,
     pub parameter_types: Option<Vec<String>>,
     /// The position in `FileSymbols::symbols` of the nearest definition that
@@ -226,7 +228,7 @@ pub struct ReferenceFacts {
     pub receiver: Option<(usize, usize)>,
     /// The names of the receiver expression when it is one name or a chain
     /// of member accesses, as `c.parent` is.
-    pub receiver_path: Option<Vec<String>>,
+    pub receiver_path: Option<ReceiverPath>,
     /// `?` follows the call, as Rust `call()?` has. `?.` is not this mark.
     pub tried: bool,
     /// The receiver is one element of the value that `receiver_path` names,
@@ -246,21 +248,60 @@ pub struct ReferenceFacts {
     pub alias: Option<crate::index::lang::bash::Alias>,
 }
 
+/// The names of a receiver. The receivers of the calls of one chain share the
+/// names of the longest one, because each of them is the start of the next one.
+#[derive(Clone)]
+pub struct ReceiverPath {
+    names: Arc<[String]>,
+    length: usize,
+}
+
+impl std::ops::Deref for ReceiverPath {
+    type Target = [String];
+
+    fn deref(&self) -> &[String] {
+        &self.names[..self.length]
+    }
+}
+
+impl From<Vec<String>> for ReceiverPath {
+    fn from(names: Vec<String>) -> Self {
+        Self {
+            length: names.len(),
+            names: names.into(),
+        }
+    }
+}
+
+impl PartialEq for ReceiverPath {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for ReceiverPath {}
+
+impl std::fmt::Debug for ReceiverPath {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (**self).fmt(formatter)
+    }
+}
+
 /// The names of the value that an index expression reads: `c.items[i]`
 /// gives `c`, `items`. `None` means that the text is a different expression.
 fn indexed_path(text: &str) -> Option<Vec<String>> {
-    name_path(&text[..index_start(text)?])
+    name_path(&text[..index_start(text.as_bytes())?])
 }
 
 /// The byte in `text` of the `[` that opens the index at the end of `text`. `None` means
 /// that `text` does not end with an index.
-fn index_start(text: &str) -> Option<usize> {
-    let text = text.trim_end().strip_suffix(']')?;
+fn index_start(text: &[u8]) -> Option<usize> {
+    let text = text[..trimmed_end(text, 0, text.len())].strip_suffix(b"]")?;
     let mut depth = 1usize;
-    text.char_indices().rev().find_map(|(position, character)| {
-        match character {
-            ']' => depth += 1,
-            '[' => depth -= 1,
+    text.iter().enumerate().rev().find_map(|(position, byte)| {
+        match byte {
+            b']' => depth += 1,
+            b'[' => depth -= 1,
             _ => {}
         }
         (depth == 0).then_some(position)
@@ -290,6 +331,8 @@ pub fn name_path(text: &str) -> Option<Vec<String>> {
     let text = text.trim();
     // The check stops at the first character that no chain of names has, so that it does not
     // copy the text.
+    let can_be_in_path =
+        |character: char| character.is_alphanumeric() || "_$@.?->".contains(character);
     if !text.chars().all(can_be_in_path) {
         return None;
     }
@@ -308,98 +351,138 @@ pub fn name_path(text: &str) -> Option<Vec<String>> {
         .then(|| names.into_iter().map(str::to_string).collect())
 }
 
-/// A character that a chain of member accesses can have, as `name_path` reads it.
-fn can_be_in_path(character: char) -> bool {
-    character.is_alphanumeric() || "_$@.?->".contains(character)
+/// The names of the receivers of one file. The receiver of each call of a long
+/// chain is all of the chain before it, so a read of each receiver from its
+/// start takes time that grows with the square of the length of the chain.
+/// Here, one read gives the names of all the receivers with the same start.
+struct ReceiverPaths<'source> {
+    source: &'source [u8],
+    /// For each start of a receiver, the end of the longest receiver.
+    ends: HashMap<usize, usize>,
+    read: HashMap<usize, NamesRead>,
 }
 
-/// The texts of the receivers of the calls of one file. The receiver of each call of a long
-/// chain is all of the chain before it, so a read of each receiver text from its start takes
-/// time that grows with the square of the length of the chain. Here, the check of a receiver
-/// reads only the part after the text that the receivers with the same start have read.
-struct ReceiverTexts<'source> {
-    /// The parts of the source that are valid UTF-8, each with its first byte, in order.
-    chunks: Vec<(usize, &'source str)>,
-    /// All of the source is valid UTF-8.
-    valid: bool,
-    length: usize,
-    /// For each start of a receiver: what the reads of the text from the start found.
-    read: HashMap<usize, ReceiverRead>,
+/// The names that the text from one start of a receiver has, up to the first
+/// character that does not continue a chain of names.
+struct NamesRead {
+    names: Arc<[String]>,
+    /// The end of each name.
+    ends: Vec<usize>,
 }
 
-/// What the reads of the text from one start of a receiver found.
-struct ReceiverRead {
-    /// The end of the text read.
-    end: usize,
-    /// The first byte of the text read that `trim` does not remove and that no chain of names
-    /// has: a character that is not a space and that no chain of names has, or a character
-    /// that is not a space after a space after a character that is not a space.
-    outside: Option<usize>,
-    /// The text read has a character that is not a space.
-    started: bool,
-    /// The text read has a space after a character that is not a space.
-    spaced: bool,
-}
-
-impl<'source> ReceiverTexts<'source> {
-    fn new(source: &'source [u8]) -> Self {
-        let mut chunks = Vec::new();
-        let mut start = 0;
-        let mut valid = true;
-        for chunk in source.utf8_chunks() {
-            chunks.push((start, chunk.valid()));
-            start += chunk.valid().len() + chunk.invalid().len();
-            valid &= chunk.invalid().is_empty();
+impl NamesRead {
+    /// The names of the bytes `start..end`, as `name_path` reads them.
+    fn new(source: &[u8], start: usize, end: usize) -> Self {
+        let mut names = Vec::new();
+        let mut ends = Vec::new();
+        let mut at = start;
+        while let Some(space) = char_at(source, at, end).filter(|found| found.is_whitespace()) {
+            at += space.len_utf8();
+        }
+        loop {
+            let first = at;
+            while let Some(character) = char_at(source, at, end).filter(|character| {
+                if at == first {
+                    character.is_alphabetic() || "_$@".contains(*character)
+                } else {
+                    character.is_alphanumeric() || *character == '_'
+                }
+            }) {
+                at += character.len_utf8();
+            }
+            let Some(name) = std::str::from_utf8(&source[first..at])
+                .ok()
+                .filter(|name| !name.is_empty())
+            else {
+                break;
+            };
+            names.push(name.to_string());
+            ends.push(at);
+            let rest = &source[at..end];
+            let Some(separator) = [".", "?.", "->"]
+                .into_iter()
+                .find(|separator| rest.starts_with(separator.as_bytes()))
+            else {
+                break;
+            };
+            at += separator.len();
         }
         Self {
-            chunks,
-            valid,
-            length: source.len(),
+            names: names.into(),
+            ends,
+        }
+    }
+}
+
+/// The character at the byte `at`, if it is valid UTF-8 and ends at or before `end`.
+fn char_at(source: &[u8], at: usize, end: usize) -> Option<char> {
+    let first = *source.get(at).filter(|_| at < end)?;
+    if first.is_ascii() {
+        return Some(char::from(first));
+    }
+    let width = first.leading_ones() as usize;
+    let bytes = source[at..end].get(..width)?;
+    std::str::from_utf8(bytes).ok()?.chars().next()
+}
+
+/// The end of the bytes `start..end` without the white space at the end.
+fn trimmed_end(source: &[u8], start: usize, end: usize) -> usize {
+    let mut end = end;
+    while end > start {
+        // A continuation byte of UTF-8 is not the first byte of a character.
+        let first = (start..end)
+            .rev()
+            .take(4)
+            .find(|at| source[*at] & 0b1100_0000 != 0b1000_0000);
+        match first {
+            Some(at) if char_at(source, at, end).is_some_and(char::is_whitespace) => end = at,
+            _ => break,
+        }
+    }
+    end
+}
+
+impl<'source> ReceiverPaths<'source> {
+    fn new(source: &'source [u8], receivers: impl Iterator<Item = (usize, usize)>) -> Self {
+        let mut ends: HashMap<usize, usize> = HashMap::new();
+        for (start, end) in receivers {
+            let longest = ends.entry(start).or_insert(end);
+            *longest = end.max(*longest);
+        }
+        Self {
+            source,
+            ends,
             read: HashMap::new(),
         }
     }
 
-    /// The text of the bytes `start..end`, if they are valid UTF-8. A part of the source that is
-    /// not valid UTF-8 has no valid text in it, so valid text is in one valid part.
-    fn text(&self, start: usize, end: usize) -> Option<&'source str> {
-        if start == end && !self.valid {
-            return (end <= self.length).then_some("");
-        }
-        let position = self
-            .chunks
-            .partition_point(|(chunk_start, _)| *chunk_start <= start)
-            .checked_sub(1)?;
-        let (chunk_start, chunk) = self.chunks[position];
-        chunk.get(start - chunk_start..end.checked_sub(chunk_start)?)
+    /// The names of the bytes `start..end`, a receiver or the start of a
+    /// receiver. `None` means that the text is a different expression.
+    fn names(&mut self, start: usize, end: usize) -> Option<ReceiverPath> {
+        let end = trimmed_end(self.source, start, end);
+        let read = self.read.entry(start).or_insert_with(|| {
+            let longest = self.ends.get(&start).copied().unwrap_or(end);
+            NamesRead::new(self.source, start, longest)
+        });
+        let last = read.ends.binary_search(&end).ok()?;
+        Some(ReceiverPath {
+            names: Arc::clone(&read.names),
+            length: last + 1,
+        })
     }
 
-    /// `true` means that `name_path` gives `None` for `text`, the text of `start..end`. A
-    /// character that no chain of names has and that `trim` does not remove is in the text.
-    /// `false` means that `name_path` must read the text.
-    fn is_not_path(&mut self, start: usize, end: usize, text: &str) -> bool {
-        let read = self.read.entry(start).or_insert(ReceiverRead {
-            end: start,
-            outside: None,
-            started: false,
-            spaced: false,
-        });
-        if read.outside.is_none() && read.end < end {
-            let unread = text.get(read.end - start..).unwrap_or_default();
-            for (offset, character) in unread.char_indices() {
-                if character.is_whitespace() {
-                    read.spaced |= read.started;
-                } else if read.spaced || !can_be_in_path(character) {
-                    read.outside = Some(read.end + offset);
-                    break;
-                } else {
-                    read.started = true;
-                }
-            }
-            if read.outside.is_none() {
-                read.end = end;
-            }
+    /// The names of a receiver, and if the receiver is one element of the
+    /// value that the names give.
+    fn path(&mut self, start: usize, end: usize) -> (Option<ReceiverPath>, bool) {
+        if let Some(names) = self.names(start, end) {
+            return (Some(names), false);
         }
-        read.outside.is_some_and(|byte| byte < end)
+        let indexed = index_start(&self.source[start..end])
+            .map(|open| start + open)
+            .filter(|open| std::str::from_utf8(&self.source[*open..end]).is_ok())
+            .and_then(|open| self.names(start, open));
+        let is_indexed = indexed.is_some();
+        (indexed, is_indexed)
     }
 }
 
@@ -524,6 +607,21 @@ impl<'tree> Context<'_, 'tree> {
         found
     }
 
+    /// The names that `read` gives for `key`. `read` runs one time for each key.
+    pub fn memoized_names(
+        &self,
+        key: (usize, u8),
+        read: impl FnOnce() -> HashSet<String>,
+    ) -> Rc<HashSet<String>> {
+        let cached = self.memo.borrow().get(&key).cloned();
+        if let Some(found) = cached.and_then(|found| found.downcast().ok()) {
+            return found;
+        }
+        let found = Rc::new(read());
+        self.memo.borrow_mut().insert(key, found.clone());
+        found
+    }
+
     /// The parent of `node`. The walk knows the parent of its current node
     /// and of each ancestor. For a different node, the tree searches from the
     /// root, which costs the depth of the node.
@@ -581,7 +679,7 @@ impl<'tree> Context<'_, 'tree> {
     }
 
     /// The names of the scopes that contain the current node.
-    pub fn path(&self) -> Vec<String> {
+    pub fn path(&self) -> NamePath {
         self.scopes
             .last()
             .map(|scope| scope.path.clone())
@@ -1057,7 +1155,8 @@ impl ValueSites {
                 .receiver_range
                 .map(|(start, end)| (start as usize, end as usize)),
             receiver_path: receiver_text
-                .and_then(|text| name_path(text).or_else(|| indexed_path(text))),
+                .and_then(|text| name_path(text).or_else(|| indexed_path(text)))
+                .map(ReceiverPath::from),
             receiver_indexed: receiver_text.is_some_and(|text| indexed_path(text).is_some()),
             tried: false,
             arrow: site.arrow,
@@ -1535,8 +1634,7 @@ impl<'tree> Extractor<'_, 'tree> {
                 None
             }
             Some((draft, exported)) => {
-                let mut path = draft.container_path.clone();
-                path.push(draft.name.clone());
+                let path = draft.container_path.child(&draft.name);
                 let scope = Scope {
                     node,
                     name: draft.name.clone(),
@@ -2129,8 +2227,12 @@ fn python_builtin_patches(parsed: &ParseResult) -> BTreeSet<String> {
                 }
             }
             "call" => {
-                let function = node.child_by_field_name("function").map(text);
-                if function.as_deref() != Some("setattr") {
+                // The text of the function of a long chain of calls has all of the
+                // chain before the call.
+                let is_setattr = node
+                    .child_by_field_name("function")
+                    .is_some_and(|function| parsed.source[function.byte_range()] == *b"setattr");
+                if !is_setattr {
                     continue;
                 }
                 let Some(arguments) = node.child_by_field_name("arguments") else {
@@ -2183,9 +2285,9 @@ fn rebound_names(parsed: &ParseResult) -> BTreeSet<String> {
                 names.insert(RUST_MACRO_IMPORT.to_string());
             }
             (Language::Bash, "command") => {
-                let command = text(node);
-                if let Some(rest) = command.strip_prefix("alias ") {
-                    for word in rest.split_whitespace() {
+                let command = &parsed.source[node.byte_range()];
+                if let Some(rest) = command.strip_prefix(b"alias ") {
+                    for word in String::from_utf8_lossy(rest).split_whitespace() {
                         if let Some((name, _)) = word.split_once('=') {
                             names.insert(name.trim_matches(['\'', '"']).to_string());
                         }
@@ -2380,15 +2482,15 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
             }
         }
     }
+    let mut aliases_of: HashMap<String, Vec<String>> = HashMap::new();
+    for (local, alias) in export_aliases {
+        aliases_of.entry(local).or_default().push(alias);
+    }
     let mut symbols = Vec::with_capacity(found.len());
     let mut link_facts = Vec::with_capacity(found.len());
     for (((draft, exported), parent), ordinal) in found.into_iter().zip(parents).zip(ordinals) {
         let export_aliases: Vec<String> = if parent.is_none() && draft.container_path.is_empty() {
-            export_aliases
-                .iter()
-                .filter(|(local, _)| *local == draft.name)
-                .map(|(_, alias)| alias.clone())
-                .collect()
+            aliases_of.get(&draft.name).cloned().unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -2452,7 +2554,18 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
     let mut reference_facts = Vec::with_capacity(calls.len());
     let aliases = (parsed.language == Language::Bash)
         .then(|| crate::index::lang::bash::Aliases::of(parsed.root_node(), &parsed.source));
-    let mut receiver_texts = ReceiverTexts::new(&parsed.source);
+    let mut receiver_paths = ReceiverPaths::new(
+        &parsed.source,
+        calls
+            .iter()
+            .filter_map(|(_, _, _, _, receiver)| *receiver)
+            .chain(
+                extractor
+                    .values
+                    .iter()
+                    .filter_map(|(used, _, _)| used.receiver),
+            ),
+    );
     for (call, range, owner, via_closure, receiver) in calls {
         let (start_byte, end_byte) = (range.start, range.end);
         let owner = position_of(owner);
@@ -2491,30 +2604,9 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
                 superseded: Vec::new(),
             },
         });
-        let receiver_text = receiver.and_then(|(start, end)| receiver_texts.text(start, end));
-        // A chain of names has no `]`, so the path of a receiver with an index is never the
-        // path of `name_path` of all of the receiver.
-        let mut receiver_indexed = false;
-        let receiver_path = receiver
-            .zip(receiver_text)
-            .and_then(|((start, end), text)| {
-                let path = if receiver_texts.is_not_path(start, end, text) {
-                    None
-                } else {
-                    name_path(text)
-                };
-                path.or_else(|| {
-                    let open = index_start(text)?;
-                    let before = &text[..open];
-                    let indexed = if receiver_texts.is_not_path(start, start + open, before) {
-                        None
-                    } else {
-                        name_path(before)
-                    };
-                    receiver_indexed = indexed.is_some();
-                    indexed
-                })
-            });
+        let (receiver_path, receiver_indexed) = receiver.map_or((None, false), |(start, end)| {
+            receiver_paths.path(start, end)
+        });
         reference_facts.push(ReferenceFacts {
             start_byte,
             end_byte,
@@ -2552,12 +2644,12 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
             });
         }
     }
-    let defined: std::collections::HashSet<&str> = symbols
+    let defined: HashSet<&str> = symbols
         .iter()
         .filter(|symbol| matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method))
         .map(|symbol| symbol.name.as_str())
         .collect();
-    let imported: std::collections::HashSet<&str> = imports
+    let imported: HashSet<&str> = imports
         .iter()
         .filter_map(|binding| binding.local_name.as_deref())
         .collect();
@@ -2638,8 +2730,10 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
         };
         let qualifier = used.callee.qualifier.as_deref();
         let qualifier = qualifier.map(|text| value_sites.add_text(text));
+        // Only the text of a chain of names or of an element gives a path.
         let receiver_text = used
             .receiver
+            .filter(|(start, end)| receiver_paths.path(*start, *end).0.is_some())
             .and_then(|(start, end)| parsed.source.get(start..end))
             .and_then(|text| std::str::from_utf8(text).ok())
             .map(|text| value_sites.add_text(text));
@@ -3112,6 +3206,42 @@ mod tests {
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect()
+    }
+
+    /// The calls of a chain share one list of names, so a chain of `n` calls keeps `n` names.
+    #[test]
+    fn test_the_receivers_of_a_chain_share_their_names() {
+        let source = format!("q{}\n", ".a".repeat(50));
+        let parsed = crate::parser::Parser::new()
+            .parse(
+                source.as_bytes(),
+                Language::Ruby,
+                std::path::Path::new("a.rb"),
+            )
+            .unwrap();
+        let file = super::extract_file(&parsed, "a.rb");
+        let mut paths: Vec<_> = file
+            .reference_facts
+            .iter()
+            .filter_map(|facts| facts.receiver_path.as_ref())
+            .collect();
+        paths.sort_by_key(|path| path.len());
+        let lengths: Vec<usize> = paths.iter().map(|path| path.len()).collect();
+        assert_eq!(lengths, (1..=50).collect::<Vec<_>>());
+        assert!(paths
+            .iter()
+            .all(|path| std::sync::Arc::ptr_eq(&path.names, &paths[0].names)));
+    }
+
+    /// A receiver of bytes that are not UTF-8 keeps no name and no position.
+    #[test]
+    fn test_invalid_bytes_in_a_receiver_take_no_memory() {
+        let source = [b"q.a.".as_slice(), &[0xff; 1_000]].concat();
+        let mut paths = super::ReceiverPaths::new(&source, [(0, source.len())].into_iter());
+        assert_eq!(paths.names(0, source.len()), None);
+        assert_eq!(paths.names(0, 3).unwrap().join("."), "q.a");
+        assert_eq!(paths.read[&0].ends, [1, 3]);
+        assert_eq!(paths.read[&0].names.len(), 2);
     }
 
     #[test]

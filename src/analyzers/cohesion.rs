@@ -38,6 +38,7 @@ use crate::index::extract::FileSymbols;
 use crate::index::graph::strongly_connected_components;
 use crate::index::members::{class_model, ClassModel, ClassSyntax};
 use crate::index::model::{Receiver, ReferenceKind, ResolutionStatus, SharedStr, SymbolKind};
+use crate::index::name_path::NamePath;
 
 /// Default threshold for WMC above which a class is considered complex.
 /// Research suggests 20-24 is appropriate (Chidamber & Kemerer 1994 IEEE TSE).
@@ -230,22 +231,10 @@ struct Classes<'a, 'v> {
     /// For each view, the class number of each symbol that is a class.
     class_of_symbol: Vec<Vec<Option<usize>>>,
     /// The class numbers for each language and path of a class.
-    by_path: HashMap<String, Vec<usize>>,
+    by_path: HashMap<(Language, NamePath), Vec<usize>>,
     builders: Vec<Builder>,
     /// The names of the C# interfaces that no C# class has as a name.
     interfaces: HashSet<String>,
-}
-
-fn path_key(language: Language, path: &[String], name: Option<&str>) -> String {
-    let mut key = format!("{language}\u{1f}");
-    key.push_str(&path.join("\u{1f}"));
-    if let Some(name) = name {
-        if !path.is_empty() {
-            key.push('\u{1f}');
-        }
-        key.push_str(name);
-    }
-    key
 }
 
 fn directory_of(file: &str) -> &str {
@@ -256,7 +245,7 @@ impl<'a, 'v> Classes<'a, 'v> {
     fn new(views: &'v [View<'a>]) -> Self {
         let mut slots = Vec::new();
         let mut class_of_symbol = Vec::new();
-        let mut by_path: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_path: HashMap<(Language, NamePath), Vec<usize>> = HashMap::new();
         for (view_index, view) in views.iter().enumerate() {
             let mut of_symbol = vec![None; view.facts.symbols.len()];
             for (position, symbol) in view.facts.symbols.iter().enumerate() {
@@ -264,10 +253,9 @@ impl<'a, 'v> Classes<'a, 'v> {
                     continue;
                 }
                 let facts = &view.facts.link_facts[position];
-                let key = path_key(
+                let key = (
                     view.facts.language,
-                    &facts.container_path,
-                    Some(&symbol.name),
+                    facts.container_path.child(&symbol.name),
                 );
                 of_symbol[position] = Some(slots.len());
                 by_path.entry(key).or_default().push(slots.len());
@@ -310,14 +298,13 @@ impl<'a, 'v> Classes<'a, 'v> {
     /// The class that contains the members of `path` in the file `view`. A
     /// definition at the byte `at` is in the class whose range contains it.
     /// A Go method or a C++ method can be in a different file of the same directory.
-    fn class_of_path(&self, view: usize, path: &[String], at: usize) -> Option<usize> {
+    fn class_of_path(&self, view: usize, path: &NamePath, at: usize) -> Option<usize> {
         let language = self.views[view].facts.language;
-        let candidates = self.by_path.get(&path_key(language, path, None))?;
-        let same_file: Vec<usize> = candidates
-            .iter()
-            .copied()
-            .filter(|class| self.slots[*class].view == view)
-            .collect();
+        let candidates = self.by_path.get(&(language, path.clone()))?;
+        // The classes are in the order of the files.
+        let first = candidates.partition_point(|class| self.slots[*class].view < view);
+        let end = candidates.partition_point(|class| self.slots[*class].view <= view);
+        let same_file = &candidates[first..end];
         if !same_file.is_empty() {
             let containing = same_file.iter().copied().find(|class| {
                 let range = &self.symbol_of(*class).range;

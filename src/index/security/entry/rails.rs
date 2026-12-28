@@ -5932,7 +5932,7 @@ impl RailsShared {
             }
             for (index, symbol) in file.symbols.iter().enumerate() {
                 if symbol.kind.is_type() {
-                    let identity = qualified_name(file, symbol);
+                    let identity = qualified_name(file, index);
                     for suffix in identity_suffixes(&identity) {
                         let unique = match suffixes.get(suffix) {
                             None => UniqueClass::One(identity.clone()),
@@ -5943,7 +5943,7 @@ impl RailsShared {
                     }
                     classes.entry(identity).or_default().push((position, index));
                 } else if symbol.is_callable() {
-                    let qualified = qualified_name(file, symbol);
+                    let qualified = qualified_name(file, index);
                     if let Some(owner) = qualified.strip_suffix(&format!(".{}", symbol.name)) {
                         methods
                             .entry(owner.to_string())
@@ -6181,13 +6181,13 @@ fn resolve_parents(
     (parents, unresolved)
 }
 
-/// The chain of containers and the name of a class, joined with `.`. The key of the symbol has
-/// the chain, so the key tells `Admin::V1::UsersController` from `Other::V1::UsersController`.
-fn qualified_name(file: &FileSymbols, symbol: &Symbol) -> String {
-    let key = symbol.key.to_string();
-    let chain = key.strip_prefix(&format!("{}#", file.file)).unwrap_or(&key);
-    let chain = chain.split('~').next().unwrap_or(chain);
-    chain.replace("::", ".")
+/// The chain of containers and the name of a symbol, joined with `.`. The chain tells
+/// `Admin::V1::UsersController` from `Other::V1::UsersController`.
+fn qualified_name(file: &FileSymbols, position: usize) -> String {
+    let path = &file.link_facts[position].container_path;
+    path.child(&file.symbols[position].name)
+        .join(".")
+        .replace("::", ".")
 }
 
 /// The modules of the blocks around a route, as a chain. A new module does not copy the earlier

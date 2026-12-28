@@ -427,9 +427,8 @@ impl LanguageSpec for CSharp {
 
     /// The full name of a namespace includes the namespaces that contain it.
     fn module_name(&self, node: Node<'_>, context: &Context<'_, '_>) -> Option<String> {
-        let mut parts = context.path();
-        parts.push(context.text(node.child_by_field_name("name")?));
-        Some(parts.join("."))
+        let name = context.text(node.child_by_field_name("name")?);
+        Some(context.path().child(&name).join("."))
     }
 
     fn definitions(&self) -> Vec<DefinitionRule> {
@@ -593,8 +592,7 @@ impl LanguageSpec for CSharp {
             return None;
         }
         let name = context.text(node.child_by_field_name("name")?);
-        let mut path = context.path();
-        path.push(name.clone());
+        let path = context.path().child(&name);
         Some(Scope {
             node,
             name,

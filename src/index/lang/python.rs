@@ -1,5 +1,6 @@
 //! Python symbols.
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use tree_sitter::Node;
@@ -106,10 +107,14 @@ fn typed_self_field(assignment: Node<'_>, context: &Context<'_, '_>) -> Option<S
         .flatten()
 }
 
-/// Tells if the field `name` has a type from a different write. Then an
+/// The number of the names of the typed fields of a class in the memo of the extract.
+const TYPED_FIELDS_MEMO: u8 = 0;
+
+/// Tells if a write in the class gives the field `name` a type. Then an
 /// untyped write must stay as a field fact, because the writes can disagree.
-/// A class with a parent class can have the type from the parent class.
-fn has_typed_write(assignment: Node<'_>, name: &str, context: &Context<'_, '_>) -> bool {
+/// A class with a parent class can have the type from the parent class. One
+/// walk gives the typed fields of a class for all its untyped writes.
+fn has_typed_write(name: &str, context: &Context<'_, '_>) -> bool {
     let Some(class) = context
         .scopes
         .iter()
@@ -121,18 +126,17 @@ fn has_typed_write(assignment: Node<'_>, name: &str, context: &Context<'_, '_>) 
     if class.node.child_by_field_name("superclasses").is_some() {
         return true;
     }
-    let mut pending = vec![class.node];
-    while let Some(node) = pending.pop() {
-        if node.kind() == ASSIGNMENT
-            && node != assignment
-            && typed_self_field(node, context).as_deref() == Some(name)
-        {
-            return true;
-        }
-        let mut cursor = node.walk();
-        pending.extend(node.children(&mut cursor));
-    }
-    false
+    let typed = context.memoized_names((class.node.id(), TYPED_FIELDS_MEMO), || {
+        let mut names = HashSet::new();
+        crate::parser::walk_preorder(class.node, |node| {
+            if node.kind() == ASSIGNMENT {
+                names.extend(typed_self_field(node, context));
+            }
+            crate::parser::Walk::Children
+        });
+        names
+    });
+    typed.contains(name)
 }
 
 /// The name of the field that an assignment declares, and the text of its
@@ -161,7 +165,7 @@ fn declared_field<'tree>(
             let name = left.child_by_field_name("attribute")?;
             let declared = match annotation.or_else(|| constructed_type(assignment, context)) {
                 Some(declared) => declared,
-                None if has_typed_write(assignment, &context.text(name), context) => String::new(),
+                None if has_typed_write(&context.text(name), context) => String::new(),
                 None => return None,
             };
             Some((name, declared))

@@ -2241,14 +2241,15 @@ impl<'a> Context<'a> {
         };
         // The first `main` of each container path. A later `main` that is the
         // same item under a different `cfg` condition is not a second entry point.
-        let mut first_mains: std::collections::HashMap<&[String], usize> = Default::default();
+        let mut first_mains: std::collections::HashMap<&crate::index::name_path::NamePath, usize> =
+            Default::default();
         for (position, symbol) in self.file.symbols.iter().enumerate() {
             if symbol.name != main_name
                 || !matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method)
             {
                 continue;
             }
-            let path = self.file.link_facts[position].container_path.as_slice();
+            let path = &self.file.link_facts[position].container_path;
             let first = *first_mains.entry(path).or_insert(position);
             if self.file.are_condition_twins(&[first, position]) {
                 continue;

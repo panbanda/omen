@@ -1,5 +1,6 @@
 //! Outline analyzer — token-cheap file map: imports, classes, top-level functions.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use rayon::prelude::*;
@@ -183,24 +184,37 @@ fn lines_of_code(path: &Path, language: Language, content: &[u8]) -> u32 {
 /// receiver do. A function that belongs to no type is a top-level function.
 fn outline_from_facts(facts: &FileSymbols, loc: u32) -> FileOutline {
     let language = facts.language;
-    let mut imports: Vec<String> = Vec::new();
-    for binding in &facts.imports {
-        if !imports.contains(&binding.module_path) {
-            imports.push(binding.module_path.clone());
-        }
-    }
+    let mut listed = HashSet::new();
+    let imports: Vec<String> = facts
+        .imports
+        .iter()
+        .map(|binding| &binding.module_path)
+        .filter(|module_path| listed.insert(*module_path))
+        .cloned()
+        .collect();
 
     let types: Vec<&Symbol> = facts
         .symbols
         .iter()
         .filter(|symbol| symbol.is_class_like(language))
         .collect();
-    let is_member_of = |symbol: &Symbol, owner: &Symbol| {
-        symbol.container.as_deref() == Some(owner.name.as_str())
-            && symbol.range.start_byte >= owner.range.start_byte
-            && symbol.range.end_byte <= owner.range.end_byte
-            || symbol.receiver_type.as_deref() == Some(owner.name.as_str())
-    };
+    let owners = TypesByName::new(&types);
+    let mut members: Vec<Vec<&Symbol>> = vec![Vec::new(); types.len()];
+    let mut outside_types: Vec<&Symbol> = Vec::new();
+    for symbol in &facts.symbols {
+        if !symbol.is_callable() && symbol.kind != SymbolKind::Field {
+            continue;
+        }
+        let owners = owners.of_member(symbol);
+        // An outline lists what a reader can navigate to by name, and the index
+        // holds only definitions that have a name.
+        if owners.is_empty() && symbol.is_callable() {
+            outside_types.push(symbol);
+        }
+        for owner in owners {
+            members[owner].push(symbol);
+        }
+    }
     let to_function = |symbol: &Symbol| OutlineFunction {
         name: symbol.name.clone(),
         signature: truncate_120(&symbol.signature),
@@ -209,42 +223,32 @@ fn outline_from_facts(facts: &FileSymbols, loc: u32) -> FileOutline {
         is_exported: symbol.exported == Exported::Exported,
     };
 
-    let classes: Vec<OutlineClass> = types
+    let mut classes: Vec<OutlineClass> = types
         .iter()
-        .map(|owner| OutlineClass {
+        .zip(&members)
+        .map(|(owner, members)| OutlineClass {
             name: owner.name.clone(),
             start_line: owner.range.start_line,
             end_line: owner.range.end_line,
             is_exported: owner.exported == Exported::Exported,
-            methods: facts
-                .symbols
+            methods: members
                 .iter()
-                .filter(|symbol| symbol.is_callable() && is_member_of(symbol, owner))
-                .map(to_function)
+                .filter(|symbol| symbol.is_callable())
+                .map(|symbol| to_function(symbol))
                 .collect(),
-            fields: facts
-                .symbols
+            fields: members
                 .iter()
-                .filter(|symbol| symbol.kind == SymbolKind::Field && is_member_of(symbol, owner))
+                .filter(|symbol| symbol.kind == SymbolKind::Field)
                 .map(|symbol| symbol.name.clone())
                 .collect(),
         })
         .collect();
 
-    // An outline lists what a reader can navigate to by name, and the index
-    // holds only definitions that have a name.
-    let outside_types: Vec<&Symbol> = facts
-        .symbols
-        .iter()
-        .filter(|symbol| symbol.is_callable())
-        .filter(|symbol| !types.iter().any(|owner| is_member_of(symbol, owner)))
-        .collect();
     let functions: Vec<OutlineFunction> = outside_types
         .iter()
         .filter(|symbol| symbol.receiver_type.is_none())
         .map(|symbol| to_function(symbol))
         .collect();
-    let mut classes = classes;
     classes.extend(classes_declared_elsewhere(&outside_types, &to_function));
 
     FileOutline {
@@ -255,6 +259,68 @@ fn outline_from_facts(facts: &FileSymbols, loc: u32) -> FileOutline {
         imports,
         classes,
         functions,
+    }
+}
+
+/// The types of a file by name, to find the owners of a member.
+struct TypesByName<'a> {
+    types: &'a [&'a Symbol],
+    /// The types with each name by the start of their ranges, and an outer
+    /// type before the types in it. Each type has the position in the list of
+    /// the nearest type with the same name that contains it.
+    by_name: HashMap<&'a str, Vec<(usize, Option<usize>)>>,
+}
+
+impl<'a> TypesByName<'a> {
+    fn new(types: &'a [&'a Symbol]) -> Self {
+        let mut order: Vec<usize> = (0..types.len()).collect();
+        order.sort_by_key(|position| {
+            let range = &types[*position].range;
+            (range.start_byte, std::cmp::Reverse(range.end_byte))
+        });
+        let mut by_name: HashMap<&str, Vec<(usize, Option<usize>)>> = HashMap::new();
+        for position in order {
+            let same_name = by_name.entry(types[position].name.as_str()).or_default();
+            let end = types[position].range.end_byte;
+            let mut outer = same_name.len().checked_sub(1);
+            while let Some(candidate) = outer {
+                if types[same_name[candidate].0].range.end_byte >= end {
+                    break;
+                }
+                outer = same_name[candidate].1;
+            }
+            same_name.push((position, outer));
+        }
+        Self { types, by_name }
+    }
+
+    /// The positions of the types that have the member `symbol`, in the order
+    /// of the file.
+    fn of_member(&self, symbol: &Symbol) -> Vec<usize> {
+        let named = |name: &Option<String>| {
+            let types = name.as_deref().and_then(|name| self.by_name.get(name));
+            types.map_or(&[][..], Vec::as_slice)
+        };
+        let mut owners: Vec<usize> = named(&symbol.receiver_type)
+            .iter()
+            .map(|(position, _)| *position)
+            .collect();
+        let containers = named(&symbol.container);
+        let range = &symbol.range;
+        let mut next = containers
+            .partition_point(|(position, _)| {
+                self.types[*position].range.start_byte <= range.start_byte
+            })
+            .checked_sub(1);
+        while let Some((position, outer)) = next.map(|next| containers[next]) {
+            if range.end_byte <= self.types[position].range.end_byte {
+                owners.push(position);
+            }
+            next = outer;
+        }
+        owners.sort_unstable();
+        owners.dedup();
+        owners
     }
 }
 
@@ -269,25 +335,30 @@ fn classes_declared_elsewhere(
     to_function: &dyn Fn(&Symbol) -> OutlineFunction,
 ) -> Vec<OutlineClass> {
     let mut classes: Vec<OutlineClass> = Vec::new();
+    let mut position_of: HashMap<&str, usize> = HashMap::new();
     for symbol in methods {
         let Some(owner) = symbol.receiver_type.as_deref() else {
             continue;
         };
         let method = to_function(symbol);
-        match classes.iter_mut().find(|class| class.name == owner) {
-            Some(class) => {
+        match position_of.get(owner) {
+            Some(position) => {
+                let class = &mut classes[*position];
                 class.start_line = class.start_line.min(method.start_line);
                 class.end_line = class.end_line.max(method.end_line);
                 class.methods.push(method);
             }
-            None => classes.push(OutlineClass {
-                name: owner.to_string(),
-                start_line: method.start_line,
-                end_line: method.end_line,
-                is_exported: false,
-                methods: vec![method],
-                fields: Vec::new(),
-            }),
+            None => {
+                position_of.insert(owner, classes.len());
+                classes.push(OutlineClass {
+                    name: owner.to_string(),
+                    start_line: method.start_line,
+                    end_line: method.end_line,
+                    is_exported: false,
+                    methods: vec![method],
+                    fields: Vec::new(),
+                });
+            }
         }
     }
     classes
@@ -852,5 +923,33 @@ impl A {
         assert!(md.contains("fn helper"), "should contain top-level fn");
         assert!(md.contains("imports:"), "should contain imports line");
         assert!(md.contains("field: name"), "should contain fields");
+    }
+
+    /// The time of the outline of one file with `size` types, without the index.
+    fn many_types_at(size: usize) -> std::time::Duration {
+        let source: String = (0..size)
+            .map(|number| format!("class K{number} {{ void m() {{}} }}\n"))
+            .collect();
+        let parsed = crate::parser::Parser::new()
+            .parse(source.as_bytes(), Language::Java, Path::new("A.java"))
+            .unwrap();
+        let facts = crate::index::extract::extract_file(&parsed, "A.java");
+        let started = crate::index::timing::Stopwatch::start();
+        let outline = outline_from_facts(&facts, 0);
+        let elapsed = started.elapsed();
+        assert_eq!(outline.classes.len(), size);
+        assert!(outline.classes.iter().all(|class| class.methods.len() == 1));
+        elapsed
+    }
+
+    #[test]
+    fn test_each_of_many_types_has_its_methods() {
+        many_types_at(20);
+    }
+
+    #[test]
+    #[ignore = "timing: run in release"]
+    fn timing_many_types_of_one_file_are_outlined_in_linear_time() {
+        crate::index::timing::assert_scales_linearly_at("types", 5_000, many_types_at);
     }
 }

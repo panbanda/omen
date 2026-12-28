@@ -20,7 +20,8 @@ use crate::core::{AnalysisContext, Analyzer as AnalyzerTrait, Language, Result};
 use crate::index::extract::FileSymbols;
 use crate::index::imports::RustModules;
 use crate::index::model::{
-    Exported, Receiver, Reference, ResolutionStatus, SharedStr, Symbol, SymbolKind, TestRole,
+    symbol_key, Exported, Receiver, Reference, ResolutionStatus, SharedStr, Symbol, SymbolKind,
+    TestRole,
 };
 use crate::index::security::entry::{
     entry_points_of_file, find_entry_points_with, EntryPoint, OnDemandTrees,
@@ -1510,12 +1511,14 @@ struct RustPaths<'a> {
 impl<'a> RustPaths<'a> {
     /// Whether the file has an inline `mod` with the path `chain`.
     fn has_inline_module(&self, file: &str, chain: &[String]) -> bool {
-        let wanted = chain.join(".");
+        let Some((name, around)) = chain.split_last() else {
+            return false;
+        };
+        let wanted = first_key(file, around, name);
         self.files.get(file).is_some_and(|facts| {
-            facts
-                .symbols
-                .iter()
-                .any(|symbol| symbol.kind == SymbolKind::Module && key_path(&symbol.key) == wanted)
+            facts.symbols.iter().any(|symbol| {
+                symbol.kind == SymbolKind::Module && without_ordinal(&symbol.key) == wanted
+            })
         })
     }
 
@@ -1567,18 +1570,12 @@ impl<'a> RustPaths<'a> {
         let Some((file, chain)) = self.module(file, chain, modules) else {
             return Vec::new();
         };
-        let path = chain
-            .iter()
-            .chain(std::iter::once(name))
-            .cloned()
-            .collect::<Vec<String>>()
-            .join(".");
-        let prefix = format!("{file}#");
+        let wanted = first_key(&file, &chain, name);
         self.by_name
             .get(name)
             .into_iter()
             .flatten()
-            .filter(|key| key.starts_with(&prefix) && key_path(key) == path)
+            .filter(|key| without_ordinal(key) == wanted)
             .cloned()
             .collect()
     }
@@ -1663,10 +1660,17 @@ impl<'a> RustPaths<'a> {
     }
 }
 
-/// The path of a key without the file and the ordinal, for example `codec.serialize`.
-fn key_path(key: &str) -> &str {
-    let path = key.split_once('#').map_or(key, |(_, path)| path);
-    path.split('~').next().unwrap_or(path)
+/// The key of the first definition of `name` in the modules `around` of a file.
+fn first_key(file: &str, around: &[String], name: &str) -> String {
+    symbol_key(file, &around.iter().cloned().collect(), name, 1)
+}
+
+/// A key of a Rust definition without the ordinal. A Rust name has no `~`.
+fn without_ordinal(key: &str) -> &str {
+    let name = key.find('#').unwrap_or(0);
+    key[name..]
+        .find('~')
+        .map_or(key, |ordinal| &key[..name + ordinal])
 }
 
 /// The names of the `mod` items of the ancestors of a node, from the outermost

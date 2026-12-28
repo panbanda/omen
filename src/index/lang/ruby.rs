@@ -634,9 +634,7 @@ impl LanguageSpec for Ruby {
                     };
                     if let Some(scope) = draft.name_node.child_by_field_name("scope") {
                         let scope = context.text(scope);
-                        draft
-                            .container_path
-                            .extend(scope.split("::").map(str::to_string));
+                        draft.container_path.extend(scope.split("::"));
                     }
                     draft.name_node = name;
                     draft.name = context.text(name);

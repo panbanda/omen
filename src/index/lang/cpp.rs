@@ -1,5 +1,6 @@
 //! C++ symbols.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use tree_sitter::Node;
@@ -14,6 +15,7 @@ use crate::index::model::ImportBinding;
 
 use crate::index::calls::{Argument, Call, CallSyntax, Callee, LocalName};
 use crate::index::model::ReferenceKind;
+use crate::index::name_path::NamePath;
 
 const NAMESPACE_ALIAS_DEFINITION: &str = "namespace_alias_definition";
 const USING_DECLARATION: &str = "using_declaration";
@@ -277,25 +279,28 @@ enum Owner {
     Namespace,
 }
 
+/// The types and the namespaces by their full path, as the number of
+/// definitions of each.
+fn scopes_by_path(symbols: &[Linked<'_>]) -> HashMap<NamePath, (usize, usize)> {
+    let mut scopes: HashMap<NamePath, (usize, usize)> = HashMap::new();
+    for candidate in symbols {
+        let (types, namespaces) = match candidate.symbol.kind {
+            SymbolKind::Class | SymbolKind::Struct => (1, 0),
+            SymbolKind::Module => (0, 1),
+            _ => continue,
+        };
+        let path = candidate.facts.container_path.child(&candidate.symbol.name);
+        let found = scopes.entry(path).or_default();
+        found.0 += types;
+        found.1 += namespaces;
+    }
+    scopes
+}
+
 /// Finds the scope that has this full path. Many files can open one
 /// namespace, but a type has one definition.
-fn owner(symbols: &[Linked<'_>], scope_path: &[String]) -> Owner {
-    let Some((name, container_path)) = scope_path.split_last() else {
-        return Owner::Missing;
-    };
-    let mut types = 0;
-    let mut namespaces = 0;
-    for candidate in symbols {
-        if candidate.symbol.name != *name || candidate.facts.container_path != container_path {
-            continue;
-        }
-        match candidate.symbol.kind {
-            SymbolKind::Class | SymbolKind::Struct => types += 1,
-            SymbolKind::Module => namespaces += 1,
-            _ => {}
-        }
-    }
-    match (types, namespaces) {
+fn owner(scopes: &HashMap<NamePath, (usize, usize)>, scope_path: &NamePath) -> Owner {
+    match scopes.get(scope_path).copied().unwrap_or_default() {
         (0, 0) => Owner::Missing,
         (1, 0) => Owner::Type,
         (0, _) => Owner::Namespace,
@@ -303,38 +308,56 @@ fn owner(symbols: &[Linked<'_>], scope_path: &[String]) -> Owner {
     }
 }
 
-/// Finds the kind and the visibility on which the declarations of the
-/// definition at `position` agree. The error is the start of a reason.
-fn declaration(
-    symbols: &[Linked<'_>],
-    position: usize,
-    in_namespace: bool,
-) -> Result<(SymbolKind, Exported), &'static str> {
-    let definition = &symbols[position];
-    let mut found: Option<(SymbolKind, &Exported)> = None;
-    for (other, candidate) in symbols.iter().enumerate() {
+/// The container path, the name, and the number of parameters of a function.
+type FunctionKey<'a> = (&'a NamePath, &'a str, Option<usize>);
+
+fn function_key<'a>(function: &'a Linked<'_>) -> FunctionKey<'a> {
+    (
+        &function.facts.container_path,
+        function.symbol.name.as_str(),
+        function.facts.parameter_count,
+    )
+}
+
+/// The kind and the visibility on which the declarations of each function
+/// agree, or `None` when they do not agree. A definition that names its scope
+/// is not a declaration.
+fn declarations<'a>(
+    symbols: &'a [Linked<'_>],
+) -> HashMap<FunctionKey<'a>, Option<(SymbolKind, &'a Exported)>> {
+    let mut declarations = HashMap::new();
+    for candidate in symbols {
         let callable = matches!(
             candidate.symbol.kind,
             SymbolKind::Function | SymbolKind::Method | SymbolKind::Constructor
         );
-        if other == position
-            || !callable
-            || candidate.symbol.receiver_type.is_some()
-            || candidate.symbol.name != definition.symbol.name
-            || candidate.facts.container_path != definition.facts.container_path
-            || candidate.facts.parameter_count != definition.facts.parameter_count
-        {
+        if !callable || candidate.symbol.receiver_type.is_some() {
             continue;
         }
         let fact = (candidate.symbol.kind, &candidate.symbol.exported);
-        match found {
-            None => found = Some(fact),
-            Some(first) if first == fact => {}
-            Some(_) => return Err("the declarations do not agree for"),
-        }
+        declarations
+            .entry(function_key(candidate))
+            .and_modify(|found| {
+                if *found != Some(fact) {
+                    *found = None;
+                }
+            })
+            .or_insert(Some(fact));
     }
-    let Some((kind, exported)) = found else {
-        return Err("the index has no declaration of");
+    declarations
+}
+
+/// Finds the kind and the visibility on which the declarations of
+/// `definition` agree. The error is the start of a reason.
+fn declaration(
+    declarations: &HashMap<FunctionKey<'_>, Option<(SymbolKind, &Exported)>>,
+    definition: &Linked<'_>,
+    in_namespace: bool,
+) -> Result<(SymbolKind, Exported), &'static str> {
+    let (kind, exported) = match declarations.get(&function_key(definition)) {
+        None => return Err("the index has no declaration of"),
+        Some(None) => return Err("the declarations do not agree for"),
+        Some(Some(found)) => *found,
     };
     if (kind == SymbolKind::Function) != in_namespace {
         return Err("the declaration has an unexpected kind for");
@@ -965,6 +988,8 @@ impl LanguageSpec for Cpp {
     /// give one answer, the definition keeps its kind and its unknown visibility.
     fn link(&self, symbols: &mut [Linked<'_>]) {
         let mut updates = Vec::new();
+        let scopes = scopes_by_path(symbols);
+        let declarations = declarations(symbols);
         for (position, definition) in symbols.iter().enumerate() {
             let symbol = &definition.symbol;
             if symbol.receiver_type.is_none() || !matches!(symbol.exported, Exported::Unknown(_)) {
@@ -972,7 +997,7 @@ impl LanguageSpec for Cpp {
             }
             let scope_path = &definition.facts.container_path;
             let name = format!("{}::{}", scope_path.join("::"), symbol.name);
-            let outcome = match owner(symbols, scope_path) {
+            let outcome = match owner(&scopes, scope_path) {
                 Owner::Missing => Err(format!(
                     "the index has no scope `{}`",
                     scope_path.join("::")
@@ -981,9 +1006,9 @@ impl LanguageSpec for Cpp {
                     "more than one definition has the name `{}`",
                     scope_path.join("::")
                 )),
-                Owner::Type => declaration(symbols, position, false)
+                Owner::Type => declaration(&declarations, definition, false)
                     .map_err(|problem| format!("{problem} `{name}`")),
-                Owner::Namespace => declaration(symbols, position, true)
+                Owner::Namespace => declaration(&declarations, definition, true)
                     .map_err(|problem| format!("{problem} `{name}`")),
             };
             updates.push((position, outcome));

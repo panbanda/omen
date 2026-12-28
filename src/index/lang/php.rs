@@ -1,5 +1,7 @@
 //! PHP symbols.
 
+use std::collections::HashSet;
+
 use tree_sitter::Node;
 
 use crate::index::extract::{
@@ -169,42 +171,54 @@ fn assigned_property<'tree>(
         .filter(|name| name.kind() == NAME)
 }
 
+/// The number of the names of the typed properties of a class in the memo of
+/// the extract.
+const TYPED_PROPERTIES_MEMO: u8 = 0;
+
 /// Tells if the body of a class declares the property `name` with a type, as
-/// a property declaration or as a promoted parameter of the constructor.
+/// a property declaration or as a promoted parameter of the constructor. One
+/// read of the body gives the names for all the assignments in the class.
 fn declares_typed_property(class: Node<'_>, name: &str, context: &Context<'_, '_>) -> bool {
+    let key = (class.id(), TYPED_PROPERTIES_MEMO);
+    context
+        .memoized_names(key, || typed_properties(class, context))
+        .contains(name)
+}
+
+/// The names of the properties that the body of a class declares with a type.
+fn typed_properties(class: Node<'_>, context: &Context<'_, '_>) -> HashSet<String> {
+    let mut names = HashSet::new();
     let Some(body) = class.child_by_field_name("body") else {
-        return false;
+        return names;
     };
-    let has_name = |holder: Node<'_>| {
-        holder
-            .child_by_field_name("name")
-            .and_then(bare_name)
-            .is_some_and(|found| context.text(found) == name)
+    let name_of = |holder: Node<'_>| {
+        let name = holder.child_by_field_name("name").and_then(bare_name);
+        name.map(|name| context.text(name))
     };
     let mut cursor = body.walk();
     for member in body.named_children(&mut cursor) {
         let typed = member.child_by_field_name("type").is_some();
         let mut cursor = member.walk();
         match member.kind() {
-            PROPERTY_DECLARATION if typed && member.named_children(&mut cursor).any(has_name) => {
-                return true;
+            PROPERTY_DECLARATION if typed => {
+                names.extend(member.named_children(&mut cursor).filter_map(name_of));
             }
             METHOD_DECLARATION => {
                 let Some(parameters) = member.child_by_field_name("parameters") else {
                     continue;
                 };
                 let mut cursor = parameters.walk();
-                let promoted = parameters.named_children(&mut cursor).any(|parameter| {
-                    parameter.kind() == PROPERTY_PROMOTION_PARAMETER && has_name(parameter)
-                });
-                if promoted {
-                    return true;
-                }
+                names.extend(
+                    parameters
+                        .named_children(&mut cursor)
+                        .filter(|parameter| parameter.kind() == PROPERTY_PROMOTION_PARAMETER)
+                        .filter_map(name_of),
+                );
             }
             _ => {}
         }
     }
-    false
+    names
 }
 
 impl LanguageSpec for Php {
@@ -557,8 +571,7 @@ impl LanguageSpec for Php {
         }
         node.child_by_field_name("body")?;
         let name = context.text(node.child_by_field_name("name")?);
-        let mut path = context.path();
-        path.push(name.clone());
+        let path = context.path().child(&name);
         Some(Scope {
             node,
             name,
