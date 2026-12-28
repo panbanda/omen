@@ -128,6 +128,10 @@ file below it, and the changes of those files. Each path is relative to the
 directory. The window ends at the date of the analyzed revision, as for the
 root of the repository.
 
+`diff` and `report generate --ref` have the same rule: the change set of a
+directory has only its files. A file that moves into the directory is added,
+and a file that moves out of it is removed.
+
 ### Renames
 
 A rename does not divide the history of a file. A change before the rename

@@ -81,7 +81,7 @@ new behaviour, and the necessary change in a client.
 | `duplicates.min_similarity` out of 0.0 to 1.0, and `score.min` out of 0 to 100 | Each value was accepted. | A configuration error. | Correct the value. |
 | `score --fail-under`, `complexity --max-cyclomatic`, and `complexity --max-cognitive` without a gate | No effect and no message. | No effect, and a warning on stderr. | Add `--gate warn` or `--gate error`. |
 | `--changed-since` with `-p` on a directory of a repository, or with a file name that is not ASCII | The changed files were not found, thus the report was empty and its gate passed. | The command analyzes the changed files. | None. |
-| `--ref`, `diff`, and the gate of `security` with `-p` on a directory of a repository | A git error. | `--ref` and the gate of `security` read that directory. `diff` reads the full repository. | None. |
+| `--ref`, `diff`, and the gate of `security` with `-p` on a directory of a repository | A git error. | Each of them reads that directory only, with paths relative to it. | None. |
 
 ### SARIF has only findings
 

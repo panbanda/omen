@@ -91,9 +91,18 @@ fn test_changed_since_in_a_directory_keeps_the_changed_file_and_the_gate_fails()
     }
 }
 
-/// The risk and the change set of a branch are for the full repository.
+/// The `file` of each row of a list, in its order.
+fn files_of(rows: &Value) -> Vec<&str> {
+    rows.as_array()
+        .expect("a list")
+        .iter()
+        .map(|row| row["file"].as_str().expect("a file"))
+        .collect()
+}
+
+/// The risk and the change set of a branch are for the directory of `-p`.
 #[test]
-fn test_diff_in_a_directory_is_the_diff_of_the_repository() {
+fn test_diff_in_a_directory_is_the_diff_of_that_directory() {
     let repository = repository();
     let report = |output: &Output| {
         let mut report = json(output);
@@ -102,25 +111,111 @@ fn test_diff_in_a_directory_is_the_diff_of_the_repository() {
     };
     let diff = ["-f", "json", "diff", "-t", "main"];
     let root = report(&omen(repository.path(), &diff));
-    assert_eq!(root["symbols"].as_array().expect("symbols").len(), 2);
+    assert_eq!(files_of(&root["files"]).len(), 2);
     let sub = repository.path().join("sub");
-    assert_eq!(report(&omen(&sub, &diff)), root);
+    let directory = report(&omen(&sub, &diff));
+    assert_eq!(files_of(&directory["files"]), [NAME]);
+    assert_eq!(files_of(&directory["symbols"]), [NAME]);
+    assert_eq!(directory["files_modified"], 1);
     let here = Command::new(env!("CARGO_BIN_EXE_omen"))
         .args(diff)
         .current_dir(&sub)
         .output()
         .expect("omen starts");
-    assert_eq!(report(&here), root);
-    for format in ["markdown", "text"] {
-        let of = |path: &Path| {
-            let output = omen(path, &["-f", format, "diff", "-t", "main"]);
-            assert!(output.status.success(), "{output:?}");
-            let text = String::from_utf8(output.stdout).expect("UTF-8");
-            let lines = text.lines().filter(|line| !line.contains("Generated At"));
-            lines.map(str::to_string).collect::<Vec<_>>()
-        };
-        assert_eq!(of(&sub), of(repository.path()), "{format}");
+    assert_eq!(report(&here), directory);
+
+    // The other commands take the paths and the keys of the result.
+    let complexity = json(&omen(&sub, &["-f", "json", "complexity"]));
+    assert_eq!(files_of(&complexity["files"]), [NAME]);
+    let key = directory["symbols"][0]["key"].as_str().expect("a key");
+    assert!(omen(&sub, &["symbol", key]).status.success());
+
+    let text = |format: &str| {
+        let output = omen(&sub, &["-f", format, "diff", "-t", "main"]);
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).expect("UTF-8")
+    };
+    let comment = text("markdown");
+    assert!(comment.contains(NAME), "{comment}");
+    assert!(!comment.contains("top.py"), "{comment}");
+    let risk = json(&omen(&sub, &diff));
+    let line = format!("Files Modified: {}", risk["files_modified"]);
+    assert!(text("text").contains(&line), "{}", text("text"));
+}
+
+/// `diff` reads the configuration of the directory, as each other command.
+#[test]
+fn test_diff_in_a_directory_reads_the_configuration_of_that_directory() {
+    let repository = repository();
+    let root = repository.path();
+    let sub = root.join("sub");
+    let changed = |directory: &Path| {
+        let report = json(&omen(directory, &["-f", "json", "diff", "-t", "main"]));
+        files_of(&report["symbols"])
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let analyzed = |directory: &Path| {
+        let report = json(&omen(directory, &["-f", "json", "complexity"]));
+        files_of(&report["files"])
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    std::fs::write(root.join("omen.toml"), "exclude = [\"sub/**\", \"*.py\"]\n").expect("write");
+    assert_eq!(changed(root), Vec::<String>::new());
+    assert_eq!(analyzed(root), changed(root));
+    assert_eq!(changed(&sub), [NAME]);
+    assert_eq!(analyzed(&sub), changed(&sub));
+
+    std::fs::write(root.join("omen.toml"), "exclude = [\"sub/**\"]\n").expect("write");
+    std::fs::write(sub.join("omen.toml"), "exclude = [\"*.py\"]\n").expect("write");
+    assert_eq!(changed(root), ["top.py"]);
+    assert_eq!(analyzed(root), changed(root));
+    assert_eq!(changed(&sub), Vec::<String>::new());
+    assert_eq!(analyzed(&sub), changed(&sub));
+}
+
+/// The change set of a report has the files and the paths of the other data files.
+#[test]
+fn test_a_report_of_a_directory_has_the_change_set_of_that_directory() {
+    let repository = repository();
+    let root = repository.path();
+    let sub = root.join("sub");
+    let sink = "import os\n\n\ndef g(x):\n    os.system(x)\n";
+    for directory in [root, &sub] {
+        std::fs::write(directory.join("sink.py"), sink).expect("write");
     }
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "feat: add a sink"]);
+
+    let data = TempDir::new().expect("temporary directory");
+    let folder = data.path().to_str().expect("UTF-8");
+    let skip = "stubs,churn,defect,changes,tdg,graph,temporal,ownership,repomap,smells,score,trend";
+    let output = omen(
+        &sub,
+        &[
+            "--ref", "main", "report", "generate", "--skip", skip, "--data", folder,
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let read = |name: &str| -> Value {
+        let text = std::fs::read(data.path().join(name)).expect("a data file");
+        serde_json::from_slice(&text).expect("JSON")
+    };
+    let changes = read("diff.json");
+    let names = [NAME, "sink.py"];
+    let sorted = |rows: &Value| {
+        let mut files: Vec<String> = files_of(rows).into_iter().map(str::to_string).collect();
+        files.sort();
+        files
+    };
+    assert_eq!(sorted(&changes["files"]), names);
+    assert_eq!(sorted(&changes["symbols"]), names);
+    assert_eq!(sorted(&read("complexity.json")["files"]), names);
+    assert_eq!(files_of(&changes["security"]["sinks_added"]), ["sink.py"]);
+    assert_eq!(files_of(&read("security.json")["sinks"]), ["sink.py"]);
 }
 
 #[test]

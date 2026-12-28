@@ -1554,6 +1554,8 @@ pub struct DiffResult {
 impl Analyzer {
     /// Analyze the diff between current branch and target branch.
     /// If target is empty, auto-detects the default branch (main/master).
+    /// `repo_path` is a repository or a directory in one. The risk is that of
+    /// the commits and the files that change the directory.
     pub fn analyze_diff(&self, repo_path: &Path, target: Option<&str>) -> Result<DiffResult> {
         // Get current branch name
         let source_branch = get_current_branch(repo_path)?;

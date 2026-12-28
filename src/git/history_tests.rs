@@ -188,7 +188,7 @@ fn a_diff_of_a_subdirectory_has_only_its_files() {
 }
 
 #[test]
-fn a_change_set_from_a_subdirectory_is_the_one_of_the_repository() {
+fn a_change_set_of_a_subdirectory_reads_the_two_versions_of_its_files() {
     let repo = TestRepo::new();
     repo.write("pkg/a.py", "def one():\n    return 1\n")
         .write("root.py", "def other():\n    return 1\n");
@@ -209,16 +209,155 @@ fn a_change_set_from_a_subdirectory_is_the_one_of_the_repository() {
         .iter()
         .map(|symbol| (symbol.key.as_str(), symbol.state.name()))
         .collect();
-    assert_eq!(
-        symbols,
-        [("pkg/a.py#one", "changed"), ("root.py#other", "changed")]
-    );
+    assert_eq!(symbols, [("a.py#one", "changed")]);
     let files: Vec<&str> = changes
         .files
         .iter()
         .map(|file| file.file.as_str())
         .collect();
-    assert_eq!(files, ["pkg/a.py", "root.py"]);
+    assert_eq!(files, ["a.py"]);
+}
+
+/// The change set, its security block, and the risk of a directory, against `main`.
+fn diff_of(repo: &TestRepo, directory: &str) -> Value {
+    let path = repo.path().join(directory);
+    let report =
+        crate::commands::diff::analyze(&path, Some("main"), &Config::default(), 20).unwrap();
+    serde_json::to_value(report).unwrap()
+}
+
+/// Each `file` of a list, in its order.
+fn files_in(rows: &Value) -> Vec<&str> {
+    rows.as_array()
+        .expect("a list")
+        .iter()
+        .map(|row| row["file"].as_str().expect("a file"))
+        .collect()
+}
+
+#[test]
+fn each_part_of_a_diff_of_a_subdirectory_is_for_that_directory() {
+    let repo = TestRepo::new();
+    let source = |value: u32| format!("def run(x):\n    return {value}\n");
+    let head = "import os\n\n\ndef run(x):\n    # TODO: check x\n    os.system(x)\n";
+    for file in ["pkg/a.py", "other/o.py", "root.py"] {
+        repo.write(file, &source(1));
+    }
+    repo.commit("feat: start");
+    repo.git(&["checkout", "-q", "-b", "topic"]);
+    for file in ["pkg/a.py", "other/o.py", "root.py"] {
+        repo.write(file, head);
+    }
+    repo.commit("feat: change");
+
+    let root = diff_of(&repo, "");
+    assert_eq!(root["summary"]["files_changed"], 3);
+    assert_eq!(files_in(&root["security"]["sinks_added"]).len(), 3);
+
+    let report = diff_of(&repo, "pkg");
+    assert_eq!(report["files_modified"], 1);
+    assert_eq!(report["summary"]["files_changed"], 1);
+    for list in [
+        &report["symbols"],
+        &report["files"],
+        &report["new_findings"],
+        &report["security"]["sinks_added"],
+    ] {
+        assert_eq!(files_in(list), ["a.py"], "{report}");
+    }
+    assert_eq!(report["symbols"][0]["key"], "a.py#run");
+    assert_eq!(report["files"][0]["owners"], serde_json::json!(["Alice"]));
+    // The churn, the complexity, and the hotspot of the file are found.
+    assert!(report["file_risk"]["max_churn"].as_f64().unwrap() > 0.0);
+    assert!(report["file_risk"]["max_complexity"].as_f64().unwrap() > 0.0);
+    assert_ne!(report["files"][0]["hotspot"], Value::Null, "{report}");
+}
+
+/// The hotspots come from the working tree of the directory. A change at a
+/// different place has no effect on them.
+#[test]
+fn a_dirty_file_out_of_the_directory_does_not_remove_its_hotspots() {
+    let repo = TestRepo::new();
+    repo.write("pkg/a.py", &lines(5))
+        .write("root.py", "x = 1\n");
+    repo.commit("feat: start");
+    repo.git(&["checkout", "-q", "-b", "topic"]);
+    repo.write("pkg/a.py", "def run(x):\n    return x\n");
+    repo.commit("feat: change");
+    repo.write("root.py", "x = 2\n");
+    assert_eq!(diff_of(&repo, "pkg")["notes"], serde_json::json!([]));
+    assert_ne!(diff_of(&repo, "")["notes"], serde_json::json!([]));
+    repo.write("pkg/a.py", "def run(x):\n    return 1\n");
+    assert_ne!(diff_of(&repo, "pkg")["notes"], serde_json::json!([]));
+}
+
+#[test]
+fn a_file_that_moves_into_or_out_of_a_directory_is_added_or_removed() {
+    // The files have different lines, thus git finds only the true moves.
+    let function = |name: &str| {
+        let lines = lines(20).replace("value", name);
+        format!("import os\n\n\ndef {name}(x):\n    os.system(x)\n{lines}")
+    };
+    let repo = TestRepo::new();
+    repo.write("other/comes.py", &function("comes"))
+        .write("pkg/goes.py", &function("goes"))
+        .write("pkg/old.py", &function("stays"))
+        .write("pkg/same.py", "x = 1\n");
+    repo.commit("feat: start");
+    repo.git(&["checkout", "-q", "-b", "topic"]);
+    repo.git(&["mv", "other/comes.py", "pkg/comes.py"]);
+    repo.git(&["mv", "pkg/goes.py", "other/goes.py"]);
+    repo.git(&["mv", "pkg/old.py", "pkg/new.py"]);
+    repo.commit("refactor: move");
+
+    let rows = |report: &Value, list: &str, keys: [&str; 2]| -> Vec<(String, String)> {
+        let text = |row: &Value, key: &str| row[key].as_str().unwrap().to_string();
+        let mut rows: Vec<_> = report[list]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| (text(row, keys[0]), text(row, keys[1])))
+            .collect();
+        rows.sort();
+        rows
+    };
+    let row = |left: &str, right: &str| (left.to_string(), right.to_string());
+
+    let report = diff_of(&repo, "pkg");
+    assert_eq!(
+        rows(&report, "files", ["file", "state"]),
+        [
+            row("comes.py", "added"),
+            row("goes.py", "removed"),
+            row("new.py", "changed")
+        ]
+    );
+    assert_eq!(
+        rows(&report, "symbols", ["key", "state"]),
+        [
+            row("comes.py#comes", "added"),
+            row("goes.py#goes", "removed")
+        ]
+    );
+    let security = &report["security"];
+    assert_eq!(files_in(&security["sinks_added"]), ["comes.py"]);
+    assert_eq!(files_in(&security["sinks_removed"]), ["goes.py"]);
+
+    // Each move stays in the repository.
+    let root = diff_of(&repo, "");
+    assert_eq!(root["symbols"], serde_json::json!([]));
+    assert_eq!(root["security"]["sinks_added"], serde_json::json!([]));
+
+    // The base does not have the directory `new`.
+    repo.git(&["mv", "pkg", "new"]);
+    repo.commit("refactor: move the directory");
+    let report = diff_of(&repo, "new");
+    let states = rows(&report, "files", ["file", "state"]);
+    assert_eq!(states.len(), 3, "{states:?}");
+    assert!(
+        states.iter().all(|(_, state)| state == "added"),
+        "{states:?}"
+    );
 }
 
 #[test]

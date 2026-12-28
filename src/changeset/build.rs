@@ -116,8 +116,8 @@ impl Edges {
 }
 
 impl Side {
-    fn load(repository: &Path, revision: &str, config: &Config) -> Result<Self> {
-        let source = TreeSource::new_or_empty(repository, revision)?;
+    fn load(directory: &Path, revision: &str, config: &Config) -> Result<Self> {
+        let source = TreeSource::new_or_empty(directory, revision)?;
         let tree_files = source
             .list_files()?
             .iter()
@@ -125,7 +125,7 @@ impl Side {
             .collect();
         let file_set = FileSet::from_tree_source(&source, config)?;
         let index = {
-            let context = AnalysisContext::new(&file_set, config, Some(repository))
+            let context = AnalysisContext::new(&file_set, config, Some(directory))
                 .with_content_source(Arc::new(source.clone()));
             context.code_index()?
         };
@@ -253,25 +253,27 @@ impl ComplexityMap {
 }
 
 /// Builds the change set of `HEAD` against the merge base of `HEAD` and
-/// `target`. Without `target`, the function uses `main` or `master`. A change
-/// set is for the full repository, also when `path` is a directory in it.
-pub fn compute(path: &Path, target: Option<&str>, config: &Config) -> Result<ChangeSet> {
-    // A repository that a directory opens reads only the history of that directory.
-    let repo = GitRepo::open(GitRepo::open(path)?.root())?;
-    let repository = repo.root();
+/// `target`. Without `target`, the function uses `main` or `master`.
+///
+/// The change set is for `directory`, which is a repository or a directory in
+/// one. It has only the files of that directory, with paths relative to it. A
+/// file that moves into the directory is added, and a file that moves out of
+/// it is removed. A caller out of the directory is not in the change set.
+pub fn compute(directory: &Path, target: Option<&str>, config: &Config) -> Result<ChangeSet> {
+    let repo = GitRepo::open(directory)?;
     let target = match target {
         Some(target) => target.to_string(),
-        None => crate::analyzers::changes::detect_default_branch(repository)?,
+        None => crate::analyzers::changes::detect_default_branch(directory)?,
     };
     let base_sha = repo.merge_base(&target, "HEAD")?;
     let head_sha = repo.head_sha()?;
     let file_changes = repo.diff_stats(&base_sha, "HEAD")?;
 
     let (base, head) = (
-        Side::load(repository, &base_sha, config)?,
-        Side::load(repository, &head_sha, config)?,
+        Side::load(directory, &base_sha, config)?,
+        Side::load(directory, &head_sha, config)?,
     );
-    let renames = renames_between(repository, &base_sha, &head_sha)?;
+    let renames = renames_between(directory, &base_sha, &head_sha)?;
     let changed_files: BTreeSet<String> = file_changes
         .iter()
         .map(|change| change.path.to_string_lossy().replace('\\', "/"))
@@ -291,7 +293,7 @@ pub fn compute(path: &Path, target: Option<&str>, config: &Config) -> Result<Cha
     let graph = build_graph(&base, &head, &symbols, &alias);
     let new_findings = new_findings(&base, &head, &changed_files, &renames, config);
     let mut notes = Vec::new();
-    let hotspots = hotspots_of(repository).unwrap_or_else(|| {
+    let hotspots = hotspots_of(directory).unwrap_or_else(|| {
         notes.push(
             "The hotspots were not read, because the working tree has uncommitted changes."
                 .to_string(),
@@ -325,15 +327,15 @@ pub fn compute(path: &Path, target: Option<&str>, config: &Config) -> Result<Cha
 }
 
 /// The renames of git between two commits, from the old path to the new path.
-/// The paths are from the directory `repository`, and only its files count.
+/// The paths are from `directory`, and the two files of a rename are in it.
 pub(crate) fn renames_between(
-    repository: &Path,
+    directory: &Path,
     base: &str,
     head: &str,
 ) -> Result<BTreeMap<String, String>> {
     let output = std::process::Command::new("git")
         .arg("-C")
-        .arg(repository)
+        .arg(directory)
         .args([
             "diff",
             "--name-status",
@@ -749,21 +751,21 @@ fn relative_hotspot_path(root: &Path, file: &str) -> String {
         .replace('\\', "/")
 }
 
-/// The severity of each hotspot, by path. The analyzer reads the working
-/// tree, thus the function gives a result only when the working tree has the
-/// content of `HEAD`.
-fn hotspots_of(repository: &Path) -> Option<BTreeMap<String, String>> {
-    if has_uncommitted_changes(repository) {
+/// The severity of each hotspot of a directory, by path. The analyzer reads
+/// the working tree, thus the function gives a result only when the directory
+/// has the content of `HEAD`.
+fn hotspots_of(directory: &Path) -> Option<BTreeMap<String, String>> {
+    if has_uncommitted_changes(directory) {
         return None;
     }
-    let analysis = hotspot::Analyzer::new().analyze_project(repository).ok()?;
+    let analysis = hotspot::Analyzer::new().analyze_project(directory).ok()?;
     Some(
         analysis
             .hotspots
             .into_iter()
             .map(|entry| {
                 (
-                    relative_hotspot_path(repository, &entry.file),
+                    relative_hotspot_path(directory, &entry.file),
                     entry.severity.to_string(),
                 )
             })
@@ -771,13 +773,19 @@ fn hotspots_of(repository: &Path) -> Option<BTreeMap<String, String>> {
     )
 }
 
-/// Tells if a tracked file differs from `HEAD`. When git cannot tell, the
-/// answer is yes.
-fn has_uncommitted_changes(repository: &Path) -> bool {
+/// Tells if a file of the directory differs from `HEAD`. When git cannot tell,
+/// the answer is yes.
+fn has_uncommitted_changes(directory: &Path) -> bool {
     std::process::Command::new("git")
         .arg("-C")
-        .arg(repository)
-        .args(["status", "--porcelain", "--untracked-files=normal"])
+        .arg(directory)
+        .args([
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+            "--",
+            ".",
+        ])
         .output()
         .map(|output| !output.status.success() || !output.stdout.is_empty())
         .unwrap_or(true)
