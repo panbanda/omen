@@ -18,6 +18,7 @@ jobs:
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
 
     strategy:
       fail-fast: false
@@ -39,20 +40,43 @@ jobs:
       - name: Run tests
         run: cargo test --all-features
 
-      # The tests with a `timing_` prefix check that an analysis of a large input is
-      # linear. A slow runner can fail them in debug mode, thus they run in release mode.
-      - name: Run timing tests
-        if: matrix.os == 'ubuntu-latest'
-        run: cargo test --release --all-features -- --ignored timing_
-
       - name: Build release
         run: cargo build --release
+
+  # The tests with a `timing_` prefix check that an analysis of a large input is
+  # linear. A slow runner can fail them in debug mode, thus they run in the
+  # `timing` profile: the release profile without LTO.
+  timing:
+    name: Timing tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - name: Cache cargo registry and build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      # A test in `tests/ci_configuration.rs` checks that this list has each target
+      # with a `timing_` test.
+      - name: Run timing tests
+        run: >-
+          cargo test --profile timing --all-features --no-fail-fast
+          --lib --test index_linear --test cohesion_index
+          -- --ignored timing_
 
   # No job runs the tests on Windows, and no release has a Windows target. This
   # job makes sure that the code behind `cfg(windows)` compiles.
   check-windows:
     name: Check (windows-latest)
     runs-on: windows-latest
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -76,6 +100,7 @@ jobs:
     name: Ground-truth ledger does not grow
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -124,6 +149,7 @@ jobs:
   coverage:
     name: Coverage (80% minimum)
     runs-on: ubuntu-latest
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
@@ -141,11 +167,14 @@ jobs:
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@3f7c3597aa4e6da3f315e128de702ce61e7b2877 # cargo-llvm-cov
 
+      - name: Run the tests with coverage
+        run: cargo llvm-cov --no-report --all-features
+
       - name: Check coverage threshold (80%)
-        run: cargo llvm-cov --all-features --ignore-filename-regex 'main\.rs$' --fail-under-lines 80
+        run: cargo llvm-cov report --ignore-filename-regex 'main\.rs$' --fail-under-lines 80
 
       - name: Generate coverage report
-        run: cargo llvm-cov --all-features --ignore-filename-regex 'main\.rs$' --lcov --output-path lcov.info
+        run: cargo llvm-cov report --ignore-filename-regex 'main\.rs$' --lcov --output-path lcov.info
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7
@@ -156,6 +185,7 @@ jobs:
   lint:
     name: Lint
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -184,6 +214,7 @@ jobs:
   audit:
     name: Security audit
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
 
@@ -212,6 +243,7 @@ jobs:
   msrv:
     name: MSRV (1.95.0)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
