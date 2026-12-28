@@ -441,20 +441,12 @@ fn summarize_languages(files: &FileSet) -> Vec<LanguageSummary> {
 }
 
 /// The risks up to `limit`, and the number of risks without the limit.
+///
+/// The most severe risk is first. In one severity, a complexity risk comes
+/// before a SATD risk, and the risks of one kind keep the order of their
+/// analyzer.
 fn summarize_risks(ctx: &AnalysisContext<'_>, limit: usize) -> (Vec<RiskSummary>, usize) {
     let mut risks = Vec::new();
-    let mut total = 0;
-
-    if let Ok(satd) = satd::Analyzer::default().analyze(ctx) {
-        total += satd.items.len();
-        risks.extend(satd.items.into_iter().map(|item| RiskSummary {
-            kind: "satd".to_string(),
-            file: item.file,
-            line: item.line,
-            message: item.text,
-            severity: format!("{:?}", item.severity).to_lowercase(),
-        }));
-    }
 
     if let Ok(complexity) = complexity::Analyzer::default().analyze(ctx) {
         let mut functions: Vec<_> = complexity
@@ -466,40 +458,44 @@ fn summarize_risks(ctx: &AnalysisContext<'_>, limit: usize) -> (Vec<RiskSummary>
                     .into_iter()
                     .map(move |function| (path.clone(), function))
             })
+            .filter(|(_, func)| func.metrics.cognitive >= 15 || func.metrics.cyclomatic >= 10)
             .collect();
         functions.sort_by_key(|(_, func)| std::cmp::Reverse(func.metrics.cognitive));
-        total += functions
-            .iter()
-            .filter(|(_, func)| func.metrics.cognitive >= 15 || func.metrics.cyclomatic >= 10)
-            .count();
-        risks.extend(
-            functions
-                .into_iter()
-                .take(limit)
-                .filter_map(|(file, func)| {
-                    if func.metrics.cognitive < 15 && func.metrics.cyclomatic < 10 {
-                        return None;
-                    }
-                    Some(RiskSummary {
-                        kind: "complexity".to_string(),
-                        file,
-                        line: func.start_line,
-                        message: format!(
-                            "{} has cyclomatic {} and cognitive {} complexity",
-                            func.name, func.metrics.cyclomatic, func.metrics.cognitive
-                        ),
-                        severity:
-                            if func.metrics.cognitive >= 30 || func.metrics.cyclomatic >= 20 {
-                                "high"
-                            } else {
-                                "medium"
-                            }
-                            .to_string(),
-                    })
-                }),
-        );
+        risks.extend(functions.into_iter().map(|(file, func)| {
+            RiskSummary {
+                kind: "complexity".to_string(),
+                file,
+                line: func.start_line,
+                message: format!(
+                    "{} has cyclomatic {} and cognitive {} complexity",
+                    func.name, func.metrics.cyclomatic, func.metrics.cognitive
+                ),
+                severity: if func.metrics.cognitive >= 30 || func.metrics.cyclomatic >= 20 {
+                    "high"
+                } else {
+                    "medium"
+                }
+                .to_string(),
+            }
+        }));
     }
 
+    if let Ok(satd) = satd::Analyzer::default().analyze(ctx) {
+        risks.extend(satd.items.into_iter().map(|item| RiskSummary {
+            kind: "satd".to_string(),
+            file: item.file,
+            line: item.line,
+            message: item.text,
+            severity: format!("{:?}", item.severity).to_lowercase(),
+        }));
+    }
+
+    let total = risks.len();
+    risks.sort_by_key(|risk| {
+        ["critical", "high", "medium", "low"]
+            .iter()
+            .position(|severity| *severity == risk.severity)
+    });
     risks.truncate(limit);
     (risks, total)
 }
@@ -561,6 +557,71 @@ mod tests {
         assert!(context.top_symbols.iter().any(|s| s.name == "entrypoint"));
         assert!(context.risks.iter().any(|r| r.kind == "satd"));
         assert!(context.hints.iter().any(|h| h.contains("Start with")));
+    }
+
+    /// A Python function with `branches` consecutive `if` statements.
+    fn branchy(name: &str, branches: usize, body: &str) -> String {
+        format!("def {name}(x):\n{}\n", body.repeat(branches))
+    }
+
+    #[test]
+    fn test_risks_are_in_the_order_of_severity_before_the_cut() {
+        let temp = tempfile::tempdir().unwrap();
+        let flat = "    if x:\n        x = x + 1\n";
+        let mut source = "# TODO: tidy this line\n".repeat(30);
+        source.push_str(&branchy("medium", 16, flat));
+        source.push_str(&branchy("high", 40, flat));
+        source.push_str(&branchy("higher", 50, flat));
+        std::fs::write(temp.path().join("a.py"), source).unwrap();
+
+        let config = Config::default();
+        let files = FileSet::from_path(temp.path(), &config).unwrap();
+        let context = build_context(temp.path(), &files, &config, None, None).unwrap();
+
+        let first: Vec<(&str, &str, &str)> = context.risks[..4]
+            .iter()
+            .map(|risk| {
+                let name = risk.message.split(' ').next().unwrap();
+                (risk.kind.as_str(), risk.severity.as_str(), name)
+            })
+            .collect();
+        assert_eq!(first[0], ("complexity", "high", "higher"));
+        assert_eq!(first[1], ("complexity", "high", "high"));
+        assert_eq!(first[2], ("complexity", "medium", "medium"));
+        assert_eq!((first[3].0, first[3].1), ("satd", "low"));
+        assert_eq!(context.risks.len(), 25);
+        assert!(
+            context
+                .hints
+                .iter()
+                .any(|hint| hint.contains("complexity risk")),
+            "{:?}",
+            context.hints
+        );
+    }
+
+    #[test]
+    fn test_a_function_with_a_high_cyclomatic_value_is_not_cut_by_its_cognitive_value() {
+        let temp = tempfile::tempdir().unwrap();
+        // `case` arms give a cyclomatic value of 25 and a low cognitive value.
+        let mut source = String::from("package a\n\nfunc Wide(x int) int {\n\tswitch x {\n");
+        for value in 0..25 {
+            source.push_str(&format!("\tcase {value}:\n\t\treturn {value}\n"));
+        }
+        source.push_str("\t}\n\treturn 0\n}\n");
+        for index in 0..26 {
+            source.push_str(&format!("\nfunc F{index}(x int) int {{\n"));
+            source.push_str(&"\tif x > 1 {\n\t\tx++\n\t}\n".repeat(16));
+            source.push_str("\treturn x\n}\n");
+        }
+        std::fs::write(temp.path().join("a.go"), source).unwrap();
+
+        let config = Config::default();
+        let files = FileSet::from_path(temp.path(), &config).unwrap();
+        let context = build_context(temp.path(), &files, &config, None, None).unwrap();
+
+        assert_eq!(context.risks[0].severity, "high", "{:?}", context.risks[0]);
+        assert!(context.risks[0].message.starts_with("Wide "));
     }
 
     #[test]
