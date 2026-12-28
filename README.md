@@ -504,6 +504,10 @@ The Chidamber-Kemerer (CK) metrics suite measures object-oriented design quality
 
 **LCOM (Lack of Cohesion)** is particularly important. Low LCOM means methods in a class use similar instance variables - the class is focused. High LCOM means the class is doing unrelated things and should probably be split.
 
+Two methods share a field also when they read it through the class: `cls.n` in Python, `self::$n` in PHP, or `Name.n` in Java, C#, JavaScript, and TypeScript. A parameter of a C# primary constructor and an assignment in the body of a Python class are fields. A Rust path such as `Kind::Empty` couples a class to `Kind`, and a class does not couple to itself.
+
+DIT and NOC follow each base type to its definition, with the imports of the file. Two classes with the same name are two classes, but a Ruby class that a file opens again and the parts of a C# partial class are one class. A base type that omen cannot find, or that can be more than one class, is a root of the inheritance tree.
+
 **Why it matters:** [Chidamber and Kemerer's 1994 paper](https://ieeexplore.ieee.org/document/295895) established these metrics as the foundation of OO quality measurement. [Basili et al. (1996)](https://ieeexplore.ieee.org/document/544352) validated them empirically, finding that WMC and CBO strongly correlate with fault-proneness. These metrics have been cited thousands of times and remain the standard for OO design analysis.
 
 > [!TIP]

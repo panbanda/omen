@@ -196,6 +196,9 @@ pub struct LinkFacts {
     pub defined_type: bool,
     pub prepends: Vec<String>,
     pub bases: Vec<String>,
+    /// For each name in `bases`, the keys of the types that it can refer to.
+    /// `resolve_references` gives the value.
+    pub base_types: Vec<Vec<SharedStr>>,
     pub named_by_binding: bool,
     /// A test runner calls the definition when the file of the definition is
     /// test code. See `test_code::MarkKind::EntryInTestCode`.
@@ -2422,6 +2425,7 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
             test_role,
         });
         link_facts.push(LinkFacts {
+            base_types: Vec::new(),
             container_path: draft.container_path,
             parameter_count: draft.parameter_count,
             parameter_types: draft.parameter_types,

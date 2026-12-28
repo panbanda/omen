@@ -93,15 +93,18 @@ pub fn class_model(language: Language) -> ClassModel {
         Language::Ruby => ClassModel::Classes(ClassSyntax {
             classes: &[Class, Module],
             references: &["constant", "scope_resolution"],
-            declarations: &["instance_variable"],
-            accesses: &["instance_variable"],
+            declarations: &["instance_variable", "class_variable"],
+            accesses: &["instance_variable", "class_variable"],
             implicit: &[],
         }),
         Language::Php => ClassModel::Classes(ClassSyntax {
             classes: &[Class, Interface, Trait, Enum],
             references: &["named_type"],
             declarations: &["property_declaration", "property_promotion_parameter"],
-            accesses: &["member_access_expression"],
+            accesses: &[
+                "member_access_expression",
+                "scoped_property_access_expression",
+            ],
             implicit: &[],
         }),
         Language::Rust => ClassModel::Classes(ClassSyntax {
@@ -520,7 +523,13 @@ impl Recorder {
             });
         };
         if bits & REFERENCE != 0 && is_reference(self.language, node, ancestors) {
-            push(UseKind::Reference, range_of(node));
+            let name = match self.language {
+                Language::Rust => rust_type_name(node, source, ancestors.last().copied()),
+                _ => Some(node),
+            };
+            if let Some(name) = name {
+                push(UseKind::Reference, range_of(name));
+            }
         }
         if bits & DECLARATION != 0 {
             for range in declared_names(self.language, node, source, ancestors) {
@@ -749,13 +758,18 @@ fn declared_names(
         }
         Language::CSharp => {
             if node.kind() == "parameter" {
-                // A positional parameter of a record is a property of the record.
-                let in_record = ancestors
-                    .iter()
-                    .rev()
-                    .nth(1)
-                    .is_some_and(|owner| owner.kind() == "record_declaration");
-                if in_record {
+                // A positional parameter of a record is a property of the
+                // record. The members of a class or a struct use a parameter
+                // of the primary constructor as a field.
+                let in_primary_constructor = ancestors.iter().rev().nth(1).is_some_and(|owner| {
+                    [
+                        "record_declaration",
+                        "class_declaration",
+                        "struct_declaration",
+                    ]
+                    .contains(&owner.kind())
+                });
+                if in_primary_constructor {
                     names.extend(node.child_by_field_name("name").map(range_of));
                 }
             } else if node.kind() == "property_declaration" {
@@ -828,6 +842,20 @@ fn declared_names(
                     if object.is_some_and(|object| text(object, source) == "self") {
                         names.extend(left.child_by_field_name("attribute").map(range_of));
                     }
+                } else if is_in_class_body(ancestors) {
+                    let mut stack = vec![left];
+                    while let Some(target) = stack.pop() {
+                        match target.kind() {
+                            "identifier" => names.push(range_of(target)),
+                            "pattern_list" | "tuple_pattern" | "list_pattern"
+                            | "list_splat_pattern" => {
+                                let mut cursor = target.walk();
+                                stack.extend(target.named_children(&mut cursor));
+                            }
+                            _ => {}
+                        }
+                    }
+                    names.sort_unstable();
                 }
             }
         }
@@ -866,6 +894,49 @@ fn declared_names(
     names
 }
 
+/// Tells if a Python assignment is a statement of the body of a class. In
+/// `a = b = 0`, the second assignment is the value of the first assignment.
+fn is_in_class_body(ancestors: &[Node<'_>]) -> bool {
+    let mut outer = ancestors
+        .iter()
+        .rev()
+        .map(|ancestor| ancestor.kind())
+        .skip_while(|kind| *kind == "assignment");
+    outer.next() == Some("expression_statement")
+        && outer.next() == Some("block")
+        && outer.next() == Some("class_definition")
+}
+
+/// The name of the type that a Rust reference names. A path names its last
+/// type: `Kind::V0`, `kinds::Kind::V0`, and `Kind::new` name `Kind`. The type
+/// itself, `Self`, is not a reference, and a path of modules names no type.
+fn rust_type_name<'tree>(
+    node: Node<'tree>,
+    source: &[u8],
+    parent: Option<Node<'tree>>,
+) -> Option<Node<'tree>> {
+    let type_of_path = |path: Node<'tree>| -> Option<Node<'tree>> {
+        let last = match path.kind() {
+            "scoped_identifier" | "scoped_type_identifier" => path.child_by_field_name("name")?,
+            _ => path,
+        };
+        let name = ["identifier", "type_identifier"].contains(&last.kind());
+        (name && text(last, source).starts_with(char::is_uppercase)).then_some(last)
+    };
+    let name = if node.kind() == "scoped_identifier" {
+        type_of_path(node.child_by_field_name("path")?)?
+    } else {
+        // `Kind::V0 { x }` names the type `Kind`, and `kinds::Kind` names `Kind`.
+        parent
+            .filter(|parent| parent.kind() == "scoped_type_identifier")
+            .filter(|parent| parent.child_by_field_name("name") == Some(node))
+            .and_then(|parent| parent.child_by_field_name("path"))
+            .and_then(type_of_path)
+            .unwrap_or(node)
+    };
+    (text(name, source) != "Self").then_some(name)
+}
+
 fn first_child_of_kind<'tree>(node: Node<'tree>, kind: &str) -> Option<Node<'tree>> {
     let mut cursor = node.walk();
     let found = node
@@ -881,24 +952,49 @@ fn self_access(
     source: &[u8],
     scopes: &[Scope<'_>],
 ) -> Option<(usize, usize)> {
-    let through = |object: &str, name: &str, keyword: &str| -> Option<(usize, usize)> {
+    // The name of the class gives its static fields.
+    let class = || {
+        scopes
+            .iter()
+            .rev()
+            .find(|scope| scope.role == ScopeRole::Type)
+            .map(|scope| scope.name.as_str())
+    };
+    let through = |object: &str, name: &str, own: &dyn Fn(&str) -> bool| {
         let object = node.child_by_field_name(object)?;
-        if text(object, source) != keyword {
+        if !own(text(object, source)) {
             return None;
         }
         node.child_by_field_name(name).map(range_of)
     };
     match language {
-        Language::Python => through("object", "attribute", "self"),
+        Language::Python => through("object", "attribute", &|object| {
+            object == "self"
+                || object == "cls" && is_in_class_method(scopes, source)
+                || class() == Some(object)
+        }),
         Language::Ruby => Some(range_of(node)),
-        Language::Java => through("object", "field", "this"),
-        Language::CSharp => through("expression", "name", "this"),
-        Language::Cpp => through("argument", "field", "this"),
+        Language::Java => through("object", "field", &|object| {
+            object == "this" || class() == Some(object)
+        }),
+        Language::CSharp => through("expression", "name", &|object| {
+            object == "this" || class() == Some(object)
+        }),
+        Language::Cpp => through("argument", "field", &|object| object == "this"),
         Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
-            through("object", "property", "this")
+            through("object", "property", &|object| {
+                object == "this" || class() == Some(object)
+            })
         }
-        Language::Php => through("object", "name", "$this"),
-        Language::Rust => through("value", "field", "self"),
+        Language::Php if node.kind() == "scoped_property_access_expression" => {
+            through("scope", "name", &|scope| {
+                // The keywords and the class names of PHP have no case.
+                let is = |name: &str| scope.eq_ignore_ascii_case(name);
+                is("self") || is("static") || class().is_some_and(is)
+            })
+        }
+        Language::Php => through("object", "name", &|object| object == "$this"),
+        Language::Rust => through("value", "field", &|object| object == "self"),
         Language::Go => {
             let operand = node.child_by_field_name("operand")?;
             if operand.kind() != "identifier" {
@@ -912,6 +1008,17 @@ fn self_access(
         }
         Language::C | Language::Bash => None,
     }
+}
+
+/// Tells if the nearest Python method has `cls` as its first parameter.
+fn is_in_class_method(scopes: &[Scope<'_>], source: &[u8]) -> bool {
+    scopes
+        .iter()
+        .rposition(|scope| scope.role == ScopeRole::Type)
+        .and_then(|class| scopes.get(class + 1))
+        .and_then(|method| method.node.child_by_field_name("parameters"))
+        .and_then(|parameters| parameters.named_child(0))
+        .is_some_and(|first| text(first, source) == "cls")
 }
 
 /// The name of the receiver of the nearest Go method that contains the node.
