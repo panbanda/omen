@@ -16,7 +16,7 @@
 //! The original Nagappan & Ball research uses relative churn (churn / LOC)
 //! rather than absolute weights.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
 
@@ -29,7 +29,6 @@ use serde::{Deserialize, Serialize};
 use crate::core::{
     full_days, percentile, AnalysisContext, Analyzer as AnalyzerTrait, Error, Result,
 };
-use crate::git::GitRepo;
 
 /// Churn analyzer using git log.
 pub struct Analyzer {
@@ -74,7 +73,6 @@ impl AnalyzerTrait for Analyzer {
     fn analyze(&self, ctx: &AnalysisContext<'_>) -> Result<Self::Output> {
         let start = Instant::now();
 
-        let git_path = ctx.git_path.unwrap_or(ctx.root);
         let analysis_root = ctx
             .root
             .to_str()
@@ -91,29 +89,12 @@ impl AnalyzerTrait for Analyzer {
 
         // Convert to file metrics
         let mut file_metrics = commits_to_file_metrics(&commits);
-        let repo = GitRepo::open(git_path)?;
-        let repo_root = repo.root().canonicalize().map_err(Error::Io)?;
-        let analysis_root_canonical = ctx.root.canonicalize().map_err(Error::Io)?;
-        let prefix = analysis_root_canonical
-            .strip_prefix(&repo_root)
-            .map_err(|_| Error::git("Analysis path is outside the discovered repository"))?;
-        let allowed: HashMap<String, String> = ctx
+        let allowed: HashSet<String> = ctx
             .files
             .iter()
-            .map(|path| {
-                (
-                    prefix.join(path).to_string_lossy().replace('\\', "/"),
-                    path.to_string_lossy().replace('\\', "/"),
-                )
-            })
+            .map(|path| path.to_string_lossy().replace('\\', "/"))
             .collect();
-        file_metrics.retain(|repo_path, metrics| {
-            let Some(relative_path) = allowed.get(repo_path) else {
-                return false;
-            };
-            metrics.file.clone_from(relative_path);
-            true
-        });
+        file_metrics.retain(|path, _| allowed.contains(path));
 
         // Build analysis from metrics
         let mut analysis = build_analysis(file_metrics, analysis_root, self.days);

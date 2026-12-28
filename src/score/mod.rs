@@ -7,13 +7,16 @@ mod coupling_tests;
 mod debt;
 #[cfg(test)]
 mod determinism_tests;
+mod evidence;
 pub mod trend;
 
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::{AnalysisContext, Analyzer as AnalyzerTrait, Result};
+use crate::core::{AnalysisContext, Analyzer as AnalyzerTrait, Error, Result};
+
+use evidence::Evidence;
 
 pub use trend::{analyze_trend, default_sample_count};
 
@@ -95,44 +98,33 @@ impl AnalyzerTrait for Analyzer {
             ($name:expr, $weight:expr, $analyzer:expr, $score_fn:expr, $details:expr) => {
                 if $weight > 0.0 {
                     match $analyzer.analyze(ctx) {
-                        Ok(result) => {
-                            let score = $score_fn(&result);
-                            let details = $details(&result);
-                            acc.add($name, $weight, score, details);
-                        }
+                        Ok(result) => match result.missing() {
+                            Some(reason) => acc.skip($name, reason.to_string()),
+                            None => {
+                                let score = $score_fn(&result);
+                                let details = $details(&result);
+                                acc.add($name, $weight, score, details);
+                            }
+                        },
                         Err(error) => acc.skip($name, error.to_string()),
                     }
                 }
             };
         }
 
-        // Complexity needs inline handling: skip when no functions are detected,
-        // otherwise p90_cyclomatic == 0 produces a false perfect score of 100.
-        if self.weights.complexity > 0.0 {
-            match crate::analyzers::complexity::Analyzer::new().analyze(ctx) {
-                Ok(result) => {
-                    if result.summary.total_functions > 0 {
-                        let score = calculate_complexity_score(&result);
-                        acc.add(
-                            "complexity",
-                            self.weights.complexity,
-                            score,
-                            format!(
-                                "Analyzed {} files, p90 cyclomatic: {}, avg: {:.1}",
-                                result.files.len(),
-                                result.summary.p90_cyclomatic,
-                                result.summary.avg_cyclomatic
-                            ),
-                        );
-                    }
-                }
-                Err(error) => acc.skip("complexity", error.to_string()),
-            }
-        }
+        run_analyzer!(
+            "complexity",
+            self.weights.complexity,
+            crate::analyzers::complexity::Analyzer::new(),
+            calculate_complexity_score,
+            complexity_details
+        );
 
         // SATD needs file_count from ctx, so handle inline. Stubs fold into
         // the same "satd" debt component -- see `debt::debt_component`.
-        if self.weights.satd > 0.0 {
+        if self.weights.satd > 0.0 && ctx.files.files().is_empty() {
+            acc.skip("satd", evidence::NO_FILES.to_string());
+        } else if self.weights.satd > 0.0 {
             let (satd, satd_error) = match crate::analyzers::satd::Analyzer::new().analyze(ctx) {
                 Ok(result) => (Some(result), None),
                 Err(error) => (None, Some(error.to_string())),
@@ -293,11 +285,18 @@ impl ScoreAccumulator {
     }
 
     fn into_analysis(self, files_analyzed: usize) -> Result<Analysis> {
-        let overall_score = if self.total_weight > 0.0 {
-            self.weighted_sum / self.total_weight
-        } else {
-            100.0
-        };
+        if self.total_weight <= 0.0 {
+            let reasons: String = self
+                .skipped_components
+                .iter()
+                .map(|skipped| format!("; {}: {}", skipped.name, skipped.reason))
+                .collect();
+            return Err(Error::analysis(format!(
+                "There is nothing to score, because no component has data{}",
+                reasons
+            )));
+        }
+        let overall_score = self.weighted_sum / self.total_weight;
         let grade = score_to_grade(overall_score);
         let analyzers_run = self.components.len();
         let critical_issues = count_critical_issues(&self.components);
@@ -340,29 +339,26 @@ pub fn compute_from_components(components: &Components<'_>, file_count: usize) -
         ($result:expr, $name:expr, $weight:expr, $score_fn:expr, $details_fn:expr) => {
             if $weight > 0.0 {
                 if let Some(result) = $result {
-                    let score = $score_fn(result);
-                    let details = $details_fn(result);
-                    acc.add($name, $weight, score, details);
+                    match result.missing() {
+                        Some(reason) => acc.skip($name, reason.to_string()),
+                        None => {
+                            let score = $score_fn(result);
+                            let details = $details_fn(result);
+                            acc.add($name, $weight, score, details);
+                        }
+                    }
                 }
             }
         };
     }
 
-    // Complexity: skip when no functions detected to avoid false 100 score.
-    if weights.complexity > 0.0 {
-        if let Some(result) = components.complexity {
-            if result.summary.total_functions > 0 {
-                let score = calculate_complexity_score(result);
-                let details = format!(
-                    "Analyzed {} files, p90 cyclomatic: {}, avg: {:.1}",
-                    result.files.len(),
-                    result.summary.p90_cyclomatic,
-                    result.summary.avg_cyclomatic
-                );
-                acc.add("complexity", weights.complexity, score, details);
-            }
-        }
-    }
+    score_component!(
+        components.complexity,
+        "complexity",
+        weights.complexity,
+        calculate_complexity_score,
+        complexity_details
+    );
 
     // SATD + stubs fold into a single "satd" debt component (see
     // `debt::debt_component`); handled manually rather than via
@@ -370,10 +366,10 @@ pub fn compute_from_components(components: &Components<'_>, file_count: usize) -
     // present -- a report with a stubs.json but a missing/unreadable
     // satd.json must not silently drop stub findings.
     if weights.satd > 0.0 {
-        if let Some((score, details)) =
-            debt::debt_component(components.satd, None, components.stubs, file_count)
-        {
-            acc.add("satd", weights.satd, score, details);
+        match debt::debt_component(components.satd, None, components.stubs, file_count) {
+            Some(_) if file_count == 0 => acc.skip("satd", evidence::NO_FILES.to_string()),
+            Some((score, details)) => acc.add("satd", weights.satd, score, details),
+            None => {}
         }
     }
 
@@ -483,6 +479,15 @@ pub fn compute_from_documents(
             smells: smells.as_ref(),
         },
         file_count,
+    )
+}
+
+fn complexity_details(result: &crate::analyzers::complexity::Analysis) -> String {
+    format!(
+        "Analyzed {} files, p90 cyclomatic: {}, avg: {:.1}",
+        result.files.len(),
+        result.summary.p90_cyclomatic,
+        result.summary.avg_cyclomatic
     )
 }
 
@@ -822,12 +827,61 @@ mod tests {
 
     #[test]
     fn test_compute_from_empty_components() {
-        let result = compute_from_components(&Components::default(), 5).unwrap();
+        let error = compute_from_components(&Components::default(), 5)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("nothing to score"), "{error}");
+    }
 
-        assert_eq!(result.overall_score, 100.0);
-        assert_eq!(result.grade, "A");
-        assert_eq!(result.summary.files_analyzed, 5);
-        assert_eq!(result.summary.analyzers_run, 0);
+    #[test]
+    fn test_a_repository_without_source_files_has_no_score() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("README"), "text").unwrap();
+        let config = crate::config::Config::default();
+        let files = crate::core::FileSet::from_path(directory.path(), &config).unwrap();
+        let ctx = AnalysisContext::new(&files, &config, Some(directory.path()));
+
+        let error = Analyzer::new().analyze(&ctx).unwrap_err().to_string();
+        assert!(error.contains("nothing to score"), "{error}");
+    }
+
+    /// A component that has no data is not a component with a full score.
+    #[test]
+    fn test_a_component_without_data_is_skipped_with_its_reason() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("a.py"),
+            "def run(value):\n    return value\n",
+        )
+        .unwrap();
+        let config = crate::config::Config::default();
+        let files = crate::core::FileSet::from_path(directory.path(), &config).unwrap();
+        let ctx = AnalysisContext::new(&files, &config, Some(directory.path()));
+
+        let result = Analyzer::new().analyze(&ctx).unwrap();
+        assert!(!result.components.contains_key("cohesion"));
+        let skipped: Vec<(&str, &str)> = result
+            .skipped_components
+            .iter()
+            .map(|component| (component.name.as_str(), component.reason.as_str()))
+            .collect();
+        assert_eq!(skipped, [("cohesion", "the code has no classes")]);
+
+        let cohesion = crate::analyzers::cohesion::Analyzer::new()
+            .analyze(&ctx)
+            .unwrap();
+        let satd = debt::empty_satd();
+        let from_components = compute_from_components(
+            &Components {
+                satd: Some(&satd),
+                cohesion: Some(&cohesion),
+                ..Default::default()
+            },
+            1,
+        )
+        .unwrap();
+        assert!(!from_components.components.contains_key("cohesion"));
+        assert_eq!(from_components.skipped_components.len(), 1);
     }
 
     #[test]

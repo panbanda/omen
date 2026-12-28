@@ -138,13 +138,16 @@ fn analyze_commits_parallel(
     let path_buf = path.to_path_buf();
 
     // Analyze all commits in parallel using TreeSource
-    let all_points: Vec<TrendPoint> = sample_commits
+    let all_points: Vec<Result<TrendPoint>> = sample_commits
         .par_iter()
         .zip(windows.par_iter())
-        .filter_map(|((time, sha), &(window_start, window_end))| {
+        .map(|((time, sha), &(window_start, window_end))| {
             // Create TreeSource for this commit
-            let tree_source = TreeSource::new(&path_buf, sha).ok()?;
-            let result = analyze_at_tree(&tree_source, config).ok()?;
+            let result = TreeSource::new(&path_buf, sha)
+                .and_then(|tree_source| analyze_at_tree(&tree_source, config))
+                .inspect_err(|error| {
+                    tracing::warn!(commit = %sha, %error, "The trend has no point for the commit");
+                })?;
 
             // Update progress
             let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
@@ -154,7 +157,7 @@ fn analyze_commits_parallel(
 
             let notable = collect_commits_in_range(all_commits, window_start, window_end);
 
-            Some(TrendPoint {
+            Ok(TrendPoint {
                 date: time.strftime("%Y-%m-%d").to_string(),
                 score: result.overall_score as i32,
                 components: result
@@ -167,8 +170,21 @@ fn analyze_commits_parallel(
         })
         .collect();
 
+    // A commit can have no code to score, or it can be older than the
+    // directory. When no commit has a score, the error tells why.
+    let mut sorted_points = Vec::with_capacity(total);
+    let mut first_error = None;
+    for point in all_points {
+        match point {
+            Ok(point) => sorted_points.push(point),
+            Err(error) => first_error = first_error.or(Some(error)),
+        }
+    }
+    if let (true, Some(error)) = (sorted_points.is_empty(), first_error) {
+        return Err(error);
+    }
+
     // Sort by date
-    let mut sorted_points = all_points;
     sorted_points.sort_by(|a, b| a.date.cmp(&b.date));
 
     Ok(sorted_points)
@@ -447,7 +463,8 @@ fn calculate_component_trends(points: &[TrendPoint]) -> HashMap<String, Componen
                 name,
                 ComponentTrendStats {
                     slope,
-                    correlation: r_squared.sqrt(), // Correlation is sqrt of R-squared
+                    // R-squared has no sign. The slope has it.
+                    correlation: r_squared.max(0.0).sqrt() * slope.signum(),
                 },
             );
         }
@@ -562,6 +579,26 @@ mod tests {
         let now = Timestamp::now();
         let result = parse_since_to_datetime("invalid", now);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_correlation_of_a_component_has_the_sign_of_its_slope() {
+        let points: Vec<TrendPoint> = [90, 80, 70]
+            .iter()
+            .enumerate()
+            .map(|(day, &score)| TrendPoint {
+                date: format!("2026-01-0{}", day + 1),
+                score,
+                components: HashMap::from([
+                    ("falls".to_string(), score),
+                    ("rises".to_string(), 100 - score),
+                ]),
+                notable_commits: Vec::new(),
+            })
+            .collect();
+        let trends = calculate_component_trends(&points);
+        assert!((trends["falls"].correlation + 1.0).abs() < 1e-9);
+        assert!((trends["rises"].correlation - 1.0).abs() < 1e-9);
     }
 
     #[test]

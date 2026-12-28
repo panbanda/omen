@@ -113,6 +113,34 @@ command again with a wider window. Use the value of `next_since` when the
 report has it. A window with fewer than 20 commits gives weak percentiles, and
 `changes` then uses fixed thresholds.
 
+`report generate --since` sets the window of `churn`, `temporal`, and the
+trend. The files `hotspot.json`, `defect.json`, and `changes.json` have the
+window of the configuration key of the command. The HTML report gives the
+window of its hotspots, its churn, and its temporal coupling. `all` uses the
+default window of `churn` and `temporal`, and the configuration key of each
+other command.
+
+### A directory of a repository
+
+`-p` can be a directory in a repository. The history is then the part of the
+history of the repository that is in that directory: the commits that change a
+file below it, and the changes of those files. Each path is relative to the
+directory. The window ends at the date of the analyzed revision, as for the
+root of the repository.
+
+### Renames
+
+A rename does not divide the history of a file. A change before the rename
+counts for the path that the file has at the analyzed revision. Git finds a
+rename by the similarity of the content, thus a file that moves and changes
+much in one commit is a new file. A commit on a branch that uses the old path
+after the rename in a different branch keeps the old path.
+
+### Authors
+
+The names of the authors come from the `.mailmap` of the repository, as
+`git shortlog` gives them.
+
 ### The window block
 
 `churn`, `hotspot`, `defect`, `temporal`, and `changes` give the same block:
@@ -145,6 +173,14 @@ window to try: `90d`, then `6m`, then `1y`, then `all`. `changes` does not
 accept `all`, thus its last value is `1y`. An MCP tool also gives a hint: the
 same call with `since` set to that value.
 
+### Ownership
+
+`ownership` and the ownership signal of `changes` and `diff` read the blame of
+the commit `HEAD`. A change that is not in a commit has no owner and has no
+effect. A file that `HEAD` does not have is not in `files`. A file for which
+git gives an error is also not in `files`, and `summary.files_without_blame`
+counts these files.
+
 ### A shallow clone
 
 A shallow clone has only a part of the history. `history_complete` is then
@@ -172,10 +208,15 @@ not use it as the bus factor of the repository.
 - A window with 20 or more commits has percentile thresholds: `high` is the
   95th percentile of the scores of the window, and `medium` is the 80th.
   `risk_thresholds.basis` is then `percentile`.
+- An automated commit, such as a merge or a version bump, always has the level
+  `low`. It is not one of the 20 commits, and its score has no part in the
+  percentiles.
 - A window with fewer commits has the fixed thresholds 0.6 and 0.3, and
   `risk_thresholds.basis` is `absolute`. A percentile of a few scores is one of
   those scores: with one commit, each threshold is the score of that commit,
   and the commit would be a high risk whatever its score is.
+- A window in which the 80th percentile is the lowest score also has the fixed
+  thresholds, because each commit would then be at the threshold.
 
 ## The values of a hotspot row
 

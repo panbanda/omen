@@ -56,6 +56,23 @@ new behaviour, and the necessary change in a client.
 |---|---|---|---|
 | A Go function literal that a declaration of more than one name binds, as in `f, g := func() {}, func(t *testing.T) {}` or `var f, g = ...` | The span started at the name. It contained the later names and the earlier literals, and the signature of `g` was `g := func() {}, func(t *testing.T)`. | The span is the literal alone. The signature of `g` is `func(t *testing.T)`, and `start_line` and the source are those of the literal. This changes `outline`, `symbol`, and each other output that gives the signature or the range of a symbol. A declaration of one name keeps the span from the name. The keys do not change. | Read the name from `name`, not from `signature`. |
 
+### The history, the score, and the report
+
+| Area | 5.1.0 | Now | Change in a client |
+|---|---|---|---|
+| `-p` with a directory of a repository | `hotspot`, `defect`, `temporal`, `ownership`, `changes`, `diff`, and `score trend` gave empty or incorrect results. | The history of that directory, with paths relative to it. | None. |
+| A renamed file in `churn`, `hotspot`, `defect`, `temporal`, `changes`, and `diff` | The history started at the rename. | The history includes the changes before the rename. | None. |
+| The author names of the history | The names of the commits. | The names of the `.mailmap`. | None. |
+| `ownership` with changes that are not in a commit | The author `Not Committed Yet` had those lines. | The lines of `HEAD`. `summary.files_without_blame` counts the files for which git gives an error. | None. |
+| An automated commit in `changes` | It could have a high risk, and it moved the percentiles. | It always has a low risk. | None. |
+| `factors` of `diff` | No part for the experience and the number of developers. | `experience` and `num_developers` are present, and the sum of the factors is the score. | None. |
+| `score` of code without data for a component, such as code without classes | The component had the score 100. | `skipped_components` has the component and the reason. | Read `skipped_components`. |
+| `score` of a directory without data for each component | The score 100 and the grade A. | An error. | Give a directory with source files. |
+| `report validate --schema` | The command ignored the option. | An error. The command compares the files with the data that the report reads. | Remove the option. |
+| `report render --insights` | The command ignored the option. | The directory of the insight files. | None. |
+| A data file or an insight file with an incorrect form in `report validate` and `report render` | The report had no section for the file, and no command gave a message. | An error that names the file. | Correct the file. |
+| `report serve` | It gave the file `report.html` of an earlier `report render`. | It renders the data directory for each request. | None. |
+
 ## Removed in 5.0
 
 Omen 5.0 removed each item in this section. There is no alias and no shim.

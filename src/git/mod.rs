@@ -1,8 +1,12 @@
 //! Git operations for repository analysis.
 
 mod blame;
+#[cfg(test)]
+mod history_tests;
 mod log;
 mod remote;
+#[cfg(test)]
+pub(crate) mod test_repo;
 
 use std::path::{Path, PathBuf};
 
@@ -11,34 +15,42 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::{Error, Result};
 
-pub use blame::BlameInfo;
+pub use blame::{BlameInfo, Blamer};
+pub(crate) use log::directory_tree;
 pub use log::{
     is_since_all, parse_since_to_days, since_to_days, ChangeType, Commit, CommitStats, FileChange,
     FileChurnEntry,
 };
+pub(crate) use remote::without_user_information;
 pub use remote::{clone_remote, is_remote_repo, CloneOptions};
 
 /// Parsed `git log --numstat` history shared by analyzers in one context.
+///
+/// The history of a directory has the commits that change a file of it, and
+/// its paths are relative to the directory.
 pub struct GitLogData {
     root: PathBuf,
+    anchor: Option<i64>,
     commits: Vec<Commit>,
     history_complete: bool,
 }
 
 impl GitLogData {
-    /// Load the complete repository history once so every requested window can
-    /// be produced without another numstat parse.
-    pub fn load(path: &Path) -> Result<Self> {
-        let repo = GitRepo::open(path)?;
+    /// Load the complete history of a directory once so every requested window
+    /// can be produced without another numstat parse.
+    pub fn load(directory: &Path) -> Result<Self> {
+        let repo = GitRepo::open(directory)?;
         let root = repo.root().to_path_buf();
         // Asked while the repository is open: in a worktree, a submodule or a
         // separate git dir, `.git` is a file and the shallow marker lives in
         // the resolved common directory, so looking for `root/.git/shallow`
         // would call a shallow clone complete.
         let history_complete = !repo.is_shallow();
+        let anchor = repo.head_commit_time()?;
         let commits = repo.log_with_stats(None, None)?;
         Ok(Self {
             root,
+            anchor,
             commits,
             history_complete,
         })
@@ -49,13 +61,10 @@ impl GitLogData {
         self.history_complete
     }
 
-    /// The committer time of the newest commit reachable from HEAD, which is
-    /// the date of the revision being analyzed.
-    ///
-    /// `log_with_stats(None, None)` is reverse-chronological from HEAD, so
-    /// this is `commits[0]`.
+    /// The committer time of HEAD, which is the date of the revision being
+    /// analyzed. It is the same for each directory of the repository.
     pub fn anchor(&self) -> Option<i64> {
-        self.commits.first().map(|commit| commit.commit_time)
+        self.anchor
     }
 
     /// Return the exact subset that `git log --since` would select.
@@ -185,18 +194,40 @@ impl ChurnWindow {
     }
 }
 
+/// The path of a directory relative to the root of its repository.
+pub(crate) fn prefix_of(root: &Path, directory: &Path) -> Result<PathBuf> {
+    // The root of a repository in the current directory can be an empty path.
+    let root = if root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        root
+    };
+    let root = root.canonicalize().map_err(Error::Io)?;
+    let directory = directory.canonicalize().map_err(Error::Io)?;
+    directory
+        .strip_prefix(&root)
+        .map(Path::to_path_buf)
+        .map_err(|_| Error::git("Analysis path is outside the discovered repository"))
+}
+
 /// Git repository wrapper for analysis operations.
+///
+/// The path that opens the repository can be a directory in it. The history,
+/// the differences, and the blame are then those of that directory, and their
+/// paths are relative to it.
 pub struct GitRepo {
     /// The gix repository handle.
     repo: Repository,
     /// Repository root path.
     root: PathBuf,
+    /// The opened directory, relative to the root.
+    prefix: PathBuf,
     /// The commits at which a shallow clone stops, read one time.
     shallow_boundary: std::sync::OnceLock<std::collections::HashSet<String>>,
 }
 
 impl GitRepo {
-    /// Open a git repository at the given path.
+    /// Open the git repository that has the given directory.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let repo = gix::discover(path)
@@ -205,10 +236,12 @@ impl GitRepo {
             .workdir()
             .ok_or_else(|| Error::git("Not a work tree"))?
             .to_path_buf();
+        let prefix = prefix_of(&root, path)?;
 
         Ok(Self {
             repo,
             root,
+            prefix,
             shallow_boundary: std::sync::OnceLock::new(),
         })
     }
@@ -290,12 +323,19 @@ impl GitRepo {
         paths: Option<&[PathBuf]>,
         limit: Option<usize>,
     ) -> Result<Vec<Commit>> {
-        log::get_log(&self.repo, since, paths, limit)
+        if self.prefix.as_os_str().is_empty() {
+            return log::get_log(&self.repo, since, paths, limit);
+        }
+        let paths: Vec<PathBuf> = match paths {
+            Some(paths) => paths.iter().map(|path| self.prefix.join(path)).collect(),
+            None => vec![self.prefix.clone()],
+        };
+        log::get_log(&self.repo, since, Some(&paths), limit)
     }
 
     /// Get commit log with file change statistics (equivalent to git log --numstat).
     pub fn log_with_stats(&self, since: Option<&str>, limit: Option<usize>) -> Result<Vec<Commit>> {
-        log::get_log_with_stats(&self.repo, since, limit)
+        log::get_log_with_stats(&self.repo, &self.prefix, since, limit)
     }
 
     /// Get per-file churn (commit count + authors) for specific paths.
@@ -306,12 +346,24 @@ impl GitRepo {
         &self,
         paths: &[String],
     ) -> Result<std::collections::HashMap<String, FileChurnEntry>> {
-        log::get_file_churn(&self.repo, paths)
+        log::get_file_churn(&self.repo, &self.prefix, paths)
     }
 
-    /// Get blame information for a file.
+    /// A reader of the blame of the files at `HEAD`. Threads can share it.
+    pub fn blamer(&self) -> Result<Blamer> {
+        Blamer::new(
+            &self.repo,
+            &self.root,
+            &self.prefix,
+            self.shallow_boundary().clone(),
+        )
+    }
+
+    /// Get blame information for a file at `HEAD`.
     pub fn blame(&self, path: &Path) -> Result<BlameInfo> {
-        blame::get_blame(&self.repo, &self.root, path, self.shallow_boundary())
+        self.blamer()?
+            .blame(path)?
+            .ok_or_else(|| Error::git(format!("{} is not a file of `HEAD`", path.display())))
     }
 
     /// Get commit statistics for a specific commit.
@@ -321,7 +373,7 @@ impl GitRepo {
 
     /// Get diff stats between two refs.
     pub fn diff_stats(&self, from: &str, to: &str) -> Result<Vec<FileChange>> {
-        log::get_diff_stats(&self.repo, from, to)
+        log::get_diff_stats(&self.repo, &self.prefix, from, to)
     }
 
     /// Get the merge base between two refs.
@@ -334,9 +386,20 @@ impl GitRepo {
         self.repo.rev_parse_single(refname.as_bytes()).is_ok()
     }
 
-    /// Count commits between two refs (equivalent to git rev-list --count from..to).
+    /// The commits that `to` has and `from` does not have (equivalent to
+    /// git rev-list from..to).
+    pub fn commits_between(&self, from: &str, to: &str) -> Result<Vec<String>> {
+        log::get_commits_between(&self.repo, &self.prefix, from, to)
+    }
+
+    /// The number of commits of each author in a revision or a range.
+    pub fn commits_by_author(&self, range: &str) -> Result<std::collections::HashMap<String, i32>> {
+        log::get_commits_by_author(&self.repo, &self.prefix, range)
+    }
+
+    /// Count the commits that `to` has and `from` does not have.
     pub fn commit_count(&self, from: &str, to: &str) -> Result<i32> {
-        log::get_commit_count(&self.repo, from, to)
+        Ok(self.commits_between(from, to)?.len() as i32)
     }
 }
 

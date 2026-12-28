@@ -1211,6 +1211,7 @@ fn test_score_records_git_components_skipped_outside_repository() {
     use omen::core::{AnalysisContext, Analyzer as _, FileSet};
 
     let temp = TempDir::new().unwrap();
+    std::fs::write(temp.path().join("a.py"), "value = 1\n").unwrap();
     let config = omen::config::Config::default();
     let files = FileSet::from_path(temp.path(), &config).unwrap();
     let ctx = AnalysisContext::new(&files, &config, Some(temp.path()));
@@ -1219,7 +1220,7 @@ fn test_score_records_git_components_skipped_outside_repository() {
         ownership: 1.0,
         defect: 1.0,
         complexity: 0.0,
-        satd: 0.0,
+        satd: 1.0,
         deadcode: 0.0,
         duplicates: 0.0,
         cohesion: 0.0,

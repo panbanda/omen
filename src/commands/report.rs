@@ -153,7 +153,8 @@ fn unix_mode_of(metadata: &std::fs::Metadata) -> u32 {
     }
 }
 
-/// The one history window of `report generate`. Each part reads it.
+/// The history window of `report generate`, for `churn`, `temporal`, and the
+/// trend. The other analyzers have the window of their configuration.
 struct GenerateWindow {
     /// The text of the window in `metadata.json`.
     label: String,
@@ -413,12 +414,12 @@ fn generate_with(
                 "churn"
             );
             run_analyzer!(
-                crate::analyzers::temporal::Analyzer::default(),
+                crate::analyzers::temporal::Analyzer::new().with_days(window.days),
                 "temporal",
                 "temporal"
             );
             run_analyzer!(
-                crate::analyzers::changes::Analyzer::default(),
+                super::analyzers::changes_analyzer(config.changes.since.days()),
                 "changes",
                 "changes"
             );
@@ -656,7 +657,15 @@ pub fn run(
             generate(path, config, args, git_ref, None, &commit_outputs)?
         }
         ReportSubcommand::Validate(args) => {
-            // Basic validation: check that expected JSON files exist and are valid JSON
+            if args.schema.is_some() {
+                return Err(crate::core::Error::InvalidArgument(
+                    "--schema has no function. The command compares the files with the data that the report reads."
+                        .to_string(),
+                ));
+            }
+
+            // Check that the expected files exist, are valid JSON, and have
+            // the data that the report reads.
             // File list matches Go version
             let expected_files = EXPECTED_DATA_FILES;
 
@@ -685,6 +694,13 @@ pub fn run(
                 }
             }
 
+            for problem in crate::report::Renderer::new()?.problems(&args.data) {
+                let file = problem.split(": ").next().unwrap_or_default();
+                if !errors.iter().any(|error| error.starts_with(file)) {
+                    errors.push(problem);
+                }
+            }
+
             errors.extend(crate::report::generation::check(
                 &args.data,
                 &EXPECTED_DATA_FILES,
@@ -707,7 +723,7 @@ pub fn run(
         ReportSubcommand::Render(args) => {
             use crate::report::Renderer;
 
-            let renderer = Renderer::new()?;
+            let renderer = Renderer::new()?.with_insights(args.insights.clone())?;
             let output = args
                 .output
                 .output
@@ -724,43 +740,7 @@ pub fn run(
             eprintln!("Starting server at http://{}:{}/", args.host, args.port);
             eprintln!("Serving data from: {}", args.data.display());
             eprintln!("Press Ctrl+C to stop.");
-
-            // Simple HTTP server using std::net
-            use std::io::{Read, Write};
-            use std::net::TcpListener;
-
-            let addr = format!("{}:{}", args.host, args.port);
-            let listener = TcpListener::bind(&addr)?;
-
-            for mut stream in listener.incoming().flatten() {
-                let mut buffer = [0; 1024];
-                if stream.read(&mut buffer).is_ok() {
-                    let request = String::from_utf8_lossy(&buffer);
-
-                    let response = if request.starts_with("GET / ")
-                        || request.starts_with("GET /index.html ")
-                    {
-                        // Serve rendered report
-                        let report_path = args.data.parent().unwrap_or(path).join("report.html");
-                        if report_path.exists() {
-                            match std::fs::read_to_string(&report_path) {
-                                Ok(html) => format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{}",
-                                    html.len(),
-                                    html
-                                ),
-                                Err(_) => "HTTP/1.1 500 Internal Server Error\r\n\r\nFailed to read report".to_string(),
-                            }
-                        } else {
-                            "HTTP/1.1 404 Not Found\r\n\r\nReport not found. Run 'omen report render' first.".to_string()
-                        }
-                    } else {
-                        "HTTP/1.1 404 Not Found\r\n\r\nNot Found".to_string()
-                    };
-
-                    let _ = stream.write_all(response.as_bytes());
-                }
-            }
+            crate::report::serve(&args.data, &args.host, args.port)?;
         }
     }
 

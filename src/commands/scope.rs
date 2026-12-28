@@ -103,8 +103,9 @@ pub fn changed_files_since(path: &Path, base: &str) -> Result<Vec<PathBuf>> {
     changed_files_between(path, base, None)
 }
 
-/// The files that changed between `base` and `target`. Without a target, the
-/// files that changed between `base` and the working tree.
+/// The files of `path` that changed between `base` and `target`, relative to
+/// `path`. Without a target, the files that changed between `base` and the
+/// working tree.
 pub fn changed_files_between(
     path: &Path,
     base: &str,
@@ -120,6 +121,8 @@ pub fn changed_files_between(
         .args([
             "diff",
             "--name-only",
+            "--relative",
+            "-z",
             "--diff-filter=ACMR",
             "--end-of-options",
         ])
@@ -138,8 +141,8 @@ pub fn changed_files_between(
     }
 
     Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter(|line| !line.trim().is_empty())
+        .split('\0')
+        .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .collect())
 }

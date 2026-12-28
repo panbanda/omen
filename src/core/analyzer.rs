@@ -42,7 +42,7 @@ pub struct AnalysisContext<'a> {
     pub root: &'a Path,
     /// Set of files to analyze.
     pub files: &'a FileSet,
-    /// Git repository path (for creating thread-local repos).
+    /// Git repository path. An analyzer that needs git gives an error without it.
     pub git_path: Option<&'a Path>,
     /// Configuration.
     pub config: &'a Config,
@@ -119,20 +119,17 @@ impl<'a> AnalysisContext<'a> {
         self
     }
 
-    /// Open a thread-local git repository (for parallel operations).
+    /// Open the git repository of the analyzed directory, if the context has a
+    /// repository. Its paths are relative to the analyzed directory.
     pub fn open_git(&self) -> Result<Option<GitRepo>> {
-        if let Some(path) = self.git_path {
-            Ok(Some(GitRepo::open(path)?))
-        } else {
-            Ok(None)
-        }
+        self.git_path.map(|_| GitRepo::open(self.root)).transpose()
     }
 
     /// Return the lazily loaded history shared by every analyzer in this context.
+    /// It is the history of the analyzed directory, with paths relative to it.
     pub fn git_log_data(&self) -> Result<Arc<GitLogData>> {
         let result = self.git_log_data.get_or_init(|| {
-            let path = self.git_path.unwrap_or(self.root);
-            GitLogData::load(path)
+            GitLogData::load(self.root)
                 .map(Arc::new)
                 .map_err(|error| error.to_string())
         });
