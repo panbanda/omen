@@ -1402,7 +1402,7 @@ impl<'a> Context<'a> {
                     let flags = match node.kind() {
                         "return_statement" | "goto_statement" => below | EXIT_LEAVE,
                         "break_statement" | "continue_statement"
-                            if node.named_child_count() > 0 =>
+                            if syntax::first_item(node).is_some() =>
                         {
                             below | EXIT_LEAVE
                         }
@@ -1419,8 +1419,8 @@ impl<'a> Context<'a> {
                             flags
                         }
                         "for_statement" => {
-                            let endless = node.named_child_count() == 1
-                                || node.named_child(0).is_some_and(|clause| {
+                            let endless = named_nodes(node).len() == 1
+                                || syntax::first_item(node).is_some_and(|clause| {
                                     clause.kind() == "for_clause"
                                         && clause.child_by_field_name("condition").is_none()
                                 });
@@ -1441,8 +1441,7 @@ impl<'a> Context<'a> {
                         // recover. A named function, a method, a variable, or a function of
                         // another package can.
                         "defer_statement" => {
-                            let literal = node
-                                .named_child(0)
+                            let literal = syntax::first_item(node)
                                 .and_then(|call| call.child_by_field_name("function"))
                                 .is_some_and(|callee| callee.kind() == "func_literal");
                             // A `defer` in a deferred literal can recover too.
@@ -1498,7 +1497,7 @@ impl<'a> Context<'a> {
                         }
                     }
                     "for_statement" => {
-                        let never = current.named_child(0).and_then(literal) == Some(false);
+                        let never = syntax::first_item(current).and_then(literal) == Some(false);
                         current.child_by_field_name("body").filter(|_| never)
                     }
                     _ => None,
@@ -2238,7 +2237,7 @@ fn package_name(root: Node<'_>, source: &[u8]) -> String {
     let name = root
         .named_children(&mut cursor)
         .find(|node| node.kind() == "package_clause")
-        .and_then(|clause| clause.named_child(0))
+        .and_then(|clause| syntax::first_item(clause))
         .map(|name| syntax::text(name, source).to_string());
     name.unwrap_or_default()
 }
@@ -2477,13 +2476,9 @@ impl<'a> Context<'a> {
                         "short_var_declaration" | "assignment_statement" => {
                             let left = node.child_by_field_name("left");
                             let right = node.child_by_field_name("right");
-                            let names: Vec<Node<'_>> = left
-                                .map(|list| list.named_children(&mut cursor).collect())
-                                .unwrap_or_default();
-                            let mut inner = node.walk();
-                            let values: Vec<Node<'_>> = right
-                                .map(|list| list.named_children(&mut inner).collect())
-                                .unwrap_or_default();
+                            let names: Vec<Node<'_>> = left.map(syntax::items).unwrap_or_default();
+                            let values: Vec<Node<'_>> =
+                                right.map(syntax::items).unwrap_or_default();
                             let define = node.kind() == "short_var_declaration";
                             for (position, binder) in names.iter().enumerate() {
                                 let makes_one = define
@@ -2495,10 +2490,9 @@ impl<'a> Context<'a> {
                         "var_spec" => {
                             let names: Vec<Node<'_>> =
                                 node.children_by_field_name("name", &mut cursor).collect();
-                            let mut inner = node.walk();
                             let values: Vec<Node<'_>> = node
                                 .child_by_field_name("value")
-                                .map(|list| list.named_children(&mut inner).collect())
+                                .map(syntax::items)
                                 .unwrap_or_default();
                             for (position, binder) in names.iter().enumerate() {
                                 let makes_one =
@@ -3336,8 +3330,7 @@ impl<'t, 'c> FileUses<'t, 'c> {
         ) {
             return true;
         }
-        let mut cursor = list.walk();
-        let values: Vec<Node<'t>> = list.named_children(&mut cursor).collect();
+        let values = syntax::items(list);
         let Some(position) = values.iter().position(|candidate| *candidate == value) else {
             return true;
         };
@@ -3350,8 +3343,7 @@ impl<'t, 'c> FileUses<'t, 'c> {
             let Some(left) = declaration.child_by_field_name("left") else {
                 return true;
             };
-            let mut inner = left.walk();
-            left.named_children(&mut inner).collect()
+            syntax::items(left)
         };
         let Some(target) = names.get(position).filter(|_| names.len() == values.len()) else {
             return true;
@@ -3543,8 +3535,7 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
     }
 
     fn named_children(node: Node<'t>) -> Vec<Node<'t>> {
-        let mut cursor = node.walk();
-        node.named_children(&mut cursor).collect()
+        syntax::items(node)
     }
 
     fn run(&mut self, root: Node<'t>) {
@@ -3920,8 +3911,7 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
             }
             "for_statement" => {
                 let body = node.child_by_field_name("body");
-                let dead = node
-                    .named_child(0)
+                let dead = syntax::first_item(node)
                     .is_some_and(|first| self.constant_condition(first) == Some(false));
                 let mut cursor = node.walk();
                 let children: Vec<Node<'t>> = node.named_children(&mut cursor).collect();
@@ -4185,11 +4175,11 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
                 }
             }
             "parenthesized_expression" | "unary_expression" => {
-                let mut inner = expression.named_child(0);
+                let mut inner = syntax::first_item(expression);
                 while let Some(node) = inner.filter(|node| {
                     matches!(node.kind(), "parenthesized_expression" | "unary_expression")
                 }) {
-                    inner = node.named_child(0);
+                    inner = syntax::first_item(node);
                 }
                 if let Some(inner) = inner {
                     self.escape(inner);
@@ -4447,7 +4437,7 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
 
     fn router_of_type(&mut self, kind: Node<'t>) -> Option<usize> {
         let kind = if kind.kind() == "pointer_type" {
-            kind.named_child(0)?
+            syntax::first_item(kind)?
         } else {
             kind
         };
@@ -4652,8 +4642,7 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
     }
 
     fn return_statement(&mut self, node: Node<'t>) {
-        let values = node
-            .named_child(0)
+        let values = syntax::first_item(node)
             .map(Self::named_children)
             .unwrap_or_default();
         let mut routers = Vec::new();
@@ -4716,7 +4705,7 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
     /// The router inside a literal that a function returns, as `&Server{Mux: router}` has.
     fn wrapped_router(&mut self, value: Node<'t>) -> Option<(usize, String)> {
         let literal = if value.kind() == "unary_expression" {
-            value.named_child(0)?
+            syntax::first_item(value)?
         } else {
             value
         };
@@ -4766,7 +4755,7 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
             let depth = self.eval_depth;
             self.eval_depth += 1;
             let found = match expression.kind() {
-                "parenthesized_expression" => match expression.named_child(0) {
+                "parenthesized_expression" => match syntax::first_item(expression) {
                     Some(inner) => {
                         levels.push((Level::Parenthesis, depth));
                         expression = inner;
@@ -4985,7 +4974,7 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
             .into_iter()
             .map(|element| {
                 let element = if element.kind() == "literal_element" {
-                    element.named_child(0)?
+                    syntax::first_item(element)?
                 } else {
                     element
                 };
@@ -7344,8 +7333,7 @@ const EXIT_RECOVER: u8 = 16;
 const EXIT_LEAVES: u8 = EXIT_ABORT | EXIT_LEAVE | EXIT_BREAK | EXIT_CONTINUE;
 
 fn named_nodes(node: Node<'_>) -> Vec<Node<'_>> {
-    let mut cursor = node.walk();
-    node.named_children(&mut cursor).collect()
+    syntax::items(node)
 }
 
 /// The specs of a `var` declaration. A group `var ( ... )` puts its specs in a

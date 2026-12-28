@@ -2809,3 +2809,67 @@ fn a_method_call_on_a_local_type_that_hides_the_receiver_reaches_the_file() {
     );
     assert_all_conditional(SORT_SYNC, &source);
 }
+
+// Go: a comment is not an argument, a name, or a value.
+
+#[test]
+fn a_comment_does_not_move_the_names_and_the_values_of_a_go_declaration() {
+    for (imports, body, expected) in [
+        (
+            CHI,
+            "func main() {\n\tr, /* c */ s := /* d */ chi.NewRouter(), 1\n\tr.Get(\"/x\", first)\n\t_ = s\n}",
+            "chi GET /x first",
+        ),
+        (
+            CHI,
+            "func main() {\n\tr, s := chi.NewRouter(), /* d */ 1\n\tr.Get(\"/x\", first)\n\t_ = s\n}",
+            "chi GET /x first",
+        ),
+        (
+            CHI,
+            "var r, /* c */ s = /* d */ chi.NewRouter(), 1\n\nfunc main() {\n\tr.Get(\"/x\", first)\n}",
+            "chi GET /x first",
+        ),
+        (
+            CHI,
+            "func main() {\n\tr := (/* c */ chi.NewRouter())\n\tr.Get(\"/x\", first)\n}",
+            "chi GET /x first",
+        ),
+        (
+            CHI,
+            "func routes() chi.Router {\n\tr := chi.NewRouter()\n\treturn r, /* c */ nil\n}\n\nfunc main() {\n\tr := chi.NewRouter()\n\tr.Get(\"/x\", first)\n}",
+            "chi GET /x first",
+        ),
+        (
+            "",
+            "func main() {\n\tm, /* c */ s := /* d */ http.NewServeMux(), 1\n\tm.HandleFunc(\"/x\", first)\n\t_ = s\n}",
+            "net/http ANY /x first",
+        ),
+        (
+            "",
+            "func main() {\n\tm, s := http.NewServeMux(), /* d */ 1\n\tm.HandleFunc(\"/x\", first)\n\t_ = s\n}",
+            "net/http ANY /x first",
+        ),
+        (
+            "",
+            "var m, s = http.NewServeMux(), /* d */ 1\n\nfunc main() {\n\tm.HandleFunc(\"/x\", first)\n}",
+            "net/http ANY /x first",
+        ),
+    ] {
+        assert_eq!(go_rows(imports, body), [expected], "{body}");
+    }
+}
+
+#[test]
+fn a_comment_does_not_move_the_arguments_of_a_go_factory_use() {
+    // The call of the factory in the other file is the second value.
+    let factory = go(
+        CHI,
+        "func newAPI() *chi.Mux {\n\tr := chi.NewRouter()\n\tr.Get(\"/x\", first)\n\treturn r\n}",
+    );
+    let main = "package p\n\nimport \"net/http\"\n\nfunc main() {\n\tn, r := 1, /* c */ newAPI()\n\t_ = n\n\thttp.ListenAndServe(\":80\", r)\n}\n";
+    assert_eq!(
+        http_rows(Language::Go, &[("a.go", &factory), ("main.go", main)]),
+        ["chi GET /x first"]
+    );
+}

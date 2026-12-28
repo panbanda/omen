@@ -1054,6 +1054,16 @@ mod tests {
     }
 
     #[test]
+    fn a_comment_beside_a_tls_setting_does_not_hide_the_sink_go() {
+        let source = "package main\n\nimport \"crypto/tls\"\n\nfunc run() {\n\tconfig := &tls.Config{}\n\tconfig.InsecureSkipVerify /* a */ = /* b */ true\n\tconfig.InsecureSkipVerify = (/* b */ true)\n\tconfig.InsecureSkipVerify = true // b\n\t_ = &tls.Config{InsecureSkipVerify: /* a */ true /* b */}\n\t_ = &tls.Config{InsecureSkipVerify /* a */ : true}\n}\n";
+        let lines: Vec<u32> = found(Language::Go, &[("a.go", source)])
+            .iter()
+            .map(|sink| sink.1)
+            .collect();
+        assert_eq!(lines, [7, 8, 9, 10, 11]);
+    }
+
+    #[test]
     fn a_tls_setting_that_is_not_a_constant_is_a_sink_with_the_flag_python() {
         let source = "import requests\n\ndef run(url, check):\n    requests.get(url, verify=False)\n    requests.get(url, verify=True)\n    requests.get(url, verify=check)\n    requests.get(url, verify=\"/etc/ca.pem\")\n    requests.get(url)\n";
         assert_eq!(

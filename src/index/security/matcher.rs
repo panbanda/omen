@@ -271,9 +271,10 @@ fn single_expression(node: Node<'_>) -> Option<Node<'_>> {
     if node.kind() != "expression_list" {
         return Some(node);
     }
-    (node.named_child_count() == 1)
-        .then(|| node.named_child(0))
-        .flatten()
+    match syntax::items(node).as_slice() {
+        [item] => Some(*item),
+        _ => None,
+    }
 }
 
 /// The loaders of PyYAML that build arbitrary objects.
