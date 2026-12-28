@@ -187,7 +187,9 @@ pub fn clone_remote(url: &str, options: CloneOptions) -> Result<PathBuf> {
         .map_err(|e| Error::Remote(format!("Failed to run git clone: {e}")))?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        // Git can write the URL in its message.
+        let stderr = String::from_utf8_lossy(&output.stderr)
+            .replace(&repo_url, &without_user_information(&repo_url));
         return Err(Error::Remote(format!("Git clone failed: {stderr}")));
     }
 
@@ -200,15 +202,50 @@ pub fn clone_remote(url: &str, options: CloneOptions) -> Result<PathBuf> {
     Ok(target)
 }
 
+/// The URL without its user information, such as a token in
+/// `https://token@host/owner/repo`. A message must not have it.
+pub(crate) fn without_user_information(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let authority_start = scheme_end + "://".len();
+    let authority_end = url[authority_start..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |end| authority_start + end);
+    match url[authority_start..authority_end].rfind('@') {
+        Some(at) => format!(
+            "{}{}",
+            &url[..authority_start],
+            &url[authority_start + at + 1..]
+        ),
+        None => url.to_string(),
+    }
+}
+
 /// Parse a remote URL, extracting any reference suffix.
 fn parse_remote_url(url: &str) -> Result<(String, Option<String>)> {
-    // Check for @ref suffix
-    let (base, reference) = if let Some(at_pos) = url.rfind('@') {
-        let base = &url[..at_pos];
-        let reference = &url[at_pos + 1..];
-        (base, Some(reference.to_string()))
-    } else {
-        (url, None)
+    let invalid = || {
+        Error::Remote(format!(
+            "Invalid repository URL: {}",
+            without_user_information(url)
+        ))
+    };
+    // Check for @ref suffix. An at sign before the path of a URL is the end
+    // of the user information.
+    let path_start = match url.find("://") {
+        Some(scheme_end) => {
+            let authority_start = scheme_end + "://".len();
+            let path = url[authority_start..].find('/').ok_or_else(invalid)?;
+            authority_start + path
+        }
+        None => 0,
+    };
+    let (base, reference) = match url[path_start..].rfind('@') {
+        Some(at) => {
+            let at = path_start + at;
+            (&url[..at], Some(url[at + 1..].to_string()))
+        }
+        None => (url, None),
     };
 
     // Convert shorthand to full URL
@@ -220,7 +257,7 @@ fn parse_remote_url(url: &str) -> Result<(String, Option<String>)> {
         // Assume GitHub shorthand: owner/repo
         format!("https://github.com/{base}")
     } else {
-        return Err(Error::Remote(format!("Invalid repository URL: {url}")));
+        return Err(invalid());
     };
 
     Ok((repo_url, reference))
@@ -347,6 +384,57 @@ mod tests {
         let (url, reference) = parse_remote_url("github.com/owner/repo").unwrap();
         assert_eq!(url, "https://github.com/owner/repo");
         assert!(reference.is_none());
+    }
+
+    #[test]
+    fn test_an_at_sign_in_the_user_information_is_not_a_reference() {
+        for (text, url, reference) in [
+            (
+                "https://user:token@example.com/owner/repo",
+                "https://user:token@example.com/owner/repo",
+                None,
+            ),
+            (
+                "https://token@example.com/owner/repo@v1.0.0",
+                "https://token@example.com/owner/repo",
+                Some("v1.0.0"),
+            ),
+            (
+                "https://token@example.com/owner/repo.git@feature/login",
+                "https://token@example.com/owner/repo.git",
+                Some("feature/login"),
+            ),
+            (
+                "https://example.com/owner/repo@feature/login",
+                "https://example.com/owner/repo",
+                Some("feature/login"),
+            ),
+        ] {
+            assert_eq!(
+                parse_remote_url(text).unwrap(),
+                (url.to_string(), reference.map(str::to_string)),
+                "{text}"
+            );
+        }
+        assert!(parse_remote_url("https://user:token@example.com").is_err());
+    }
+
+    /// Git writes the URL in its error, and the port 1 has no server.
+    #[test]
+    fn test_an_error_of_a_clone_has_no_credentials() {
+        let target = tempfile::tempdir().unwrap();
+        let options = || CloneOptions {
+            target: Some(target.path().join("clone")),
+            ..Default::default()
+        };
+        for url in [
+            "http://user:s3cret@127.0.0.1:1/owner/repo",
+            "http://s3cret@127.0.0.1:1/owner/repo@main",
+            "http://user:s3cret@127.0.0.1:1",
+        ] {
+            let message = clone_remote(url, options()).unwrap_err().to_string();
+            assert!(!message.contains("s3cret"), "{message}");
+        }
     }
 
     #[test]

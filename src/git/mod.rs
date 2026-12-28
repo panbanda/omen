@@ -16,6 +16,7 @@ pub use log::{
     is_since_all, parse_since_to_days, since_to_days, ChangeType, Commit, CommitStats, FileChange,
     FileChurnEntry,
 };
+pub(crate) use remote::without_user_information;
 pub use remote::{clone_remote, is_remote_repo, CloneOptions};
 
 /// Parsed `git log --numstat` history shared by analyzers in one context.
