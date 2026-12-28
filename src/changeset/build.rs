@@ -253,13 +253,15 @@ impl ComplexityMap {
 }
 
 /// Builds the change set of `HEAD` against the merge base of `HEAD` and
-/// `target`. Without `target`, the function uses `main` or `master`.
-pub fn compute(repository: &Path, target: Option<&str>, config: &Config) -> Result<ChangeSet> {
+/// `target`. Without `target`, the function uses `main` or `master`. A change
+/// set is for the full repository, also when `path` is a directory in it.
+pub fn compute(path: &Path, target: Option<&str>, config: &Config) -> Result<ChangeSet> {
+    let repo = GitRepo::open(path)?;
+    let repository = repo.root();
     let target = match target {
         Some(target) => target.to_string(),
         None => crate::analyzers::changes::detect_default_branch(repository)?,
     };
-    let repo = GitRepo::open(repository)?;
     let base_sha = repo.merge_base(&target, "HEAD")?;
     let head_sha = repo.head_sha()?;
     let file_changes = repo.diff_stats(&base_sha, "HEAD")?;
@@ -322,6 +324,7 @@ pub fn compute(repository: &Path, target: Option<&str>, config: &Config) -> Resu
 }
 
 /// The renames of git between two commits, from the old path to the new path.
+/// The paths are from the directory `repository`, and only its files count.
 pub(crate) fn renames_between(
     repository: &Path,
     base: &str,
@@ -330,7 +333,15 @@ pub(crate) fn renames_between(
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(repository)
-        .args(["diff", "--name-status", "-M", "-z", base, head])
+        .args([
+            "diff",
+            "--name-status",
+            "-M",
+            "-z",
+            "--relative",
+            base,
+            head,
+        ])
         .output()
         .map_err(crate::core::Error::Io)?;
     if !output.status.success() {

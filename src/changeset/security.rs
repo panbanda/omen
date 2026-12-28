@@ -259,14 +259,17 @@ pub fn diff_with_renames(
     }
 }
 
-/// Analyzes the tree of one commit.
+/// Analyzes the tree of one commit. A commit without the directory has no files.
 fn analyze_revision(
     repository: &Path,
     revision: &str,
     config: &Config,
     options: &Options,
 ) -> Result<Analysis> {
-    let source = TreeSource::new(repository, revision)?;
+    let Some(source) = TreeSource::find(repository, revision)? else {
+        let index = CodeIndex::build(Path::new(""), &[], &|_| Ok(Vec::new()), &|_| Vec::new());
+        return analyze_with_index(&index, Path::new(""), &[], &|_| Ok(Vec::new()), options);
+    };
     let file_set = FileSet::from_tree_source(&source, config)?;
     let files: Vec<PathBuf> = file_set.index_files();
     let read = |path: &Path| source.read(path);
@@ -276,7 +279,8 @@ fn analyze_revision(
     analyze_with_index(&index, Path::new(""), &files, &read, options)
 }
 
-/// Computes the security block of `HEAD` against the merge base with `target`.
+/// Computes the security block of `HEAD` against the merge base with `target`,
+/// for the files in the directory `repository`.
 /// `changed` has the keys of the symbols that the change added or changed.
 pub fn compute_with(
     repository: &Path,
@@ -298,7 +302,8 @@ pub fn compute_with(
     Ok(diff_with_renames(&base, &head, changed, &renames))
 }
 
-/// Computes the security block for the change set of `HEAD` against `target`.
+/// Computes the security block for the change set of `HEAD` against `target`, for
+/// the full repository of `repository`.
 pub fn compute(
     repository: &Path,
     target: Option<&str>,
@@ -311,7 +316,7 @@ pub fn compute(
         .filter(|symbol| matches!(symbol.state, ChangeState::Added | ChangeState::Changed))
         .map(|symbol| symbol.key.clone())
         .collect();
-    compute_with(repository, target, config, &changed)
+    compute_with(GitRepo::open(repository)?.root(), target, config, &changed)
 }
 
 /// The section "Security" of the pull-request comment.
