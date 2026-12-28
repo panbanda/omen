@@ -27,16 +27,16 @@
 //! println!("Analyzed {} functions", result.summary.total_functions);
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::core::{
-    percentile, AnalysisContext, Analyzer as AnalyzerTrait, Language, Result, SourceFile,
+    percentile, AnalysisContext, Analyzer as AnalyzerTrait, Error, Language, Result, SourceFile,
 };
 use crate::index::model::Symbol;
 use crate::parser::queries::{
@@ -46,6 +46,66 @@ use crate::parser::queries::{
 use crate::parser::{self, ParseResult, Parser};
 
 use std::path::Path;
+
+/// Maximum file size to analyze (1MB). Larger files are likely minified bundles.
+const MAX_FILE_SIZE: u64 = 1_000_000;
+
+fn check_size(path: &Path, bytes: u64) -> Result<()> {
+    if bytes > MAX_FILE_SIZE {
+        return Err(Error::FileTooLarge {
+            path: path.to_path_buf(),
+            bytes,
+            limit: MAX_FILE_SIZE,
+        });
+    }
+    Ok(())
+}
+
+/// Writes a warning with the names of the files over the size limit, for a
+/// command whose output has no place for them. `files` are paths in `root`.
+pub(crate) fn warn_over_size_limit<'a>(root: &Path, files: impl IntoIterator<Item = &'a Path>) {
+    let mut names: Vec<String> = files
+        .into_iter()
+        .filter(|file| {
+            std::fs::metadata(root.join(file)).is_ok_and(|data| data.len() > MAX_FILE_SIZE)
+        })
+        .map(|file| {
+            file.strip_prefix(root)
+                .unwrap_or(file)
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    warn_files_without_complexity(&names);
+}
+
+/// Writes one warning for each file in a process, also when more than one
+/// analyzer reads the complexity.
+fn warn_files_without_complexity(names: &[String]) {
+    static WRITTEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let mut written = WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let new: Vec<&str> = names
+        .iter()
+        .filter(|name| written.insert(name.to_string()))
+        .map(String::as_str)
+        .collect();
+    if let Some(warning) = size_limit_warning(&new) {
+        eprintln!("{warning}");
+    }
+}
+
+fn size_limit_warning(names: &[&str]) -> Option<String> {
+    let files = match names.len() {
+        0 => return None,
+        1 => "1 file is".to_string(),
+        count => format!("{count} files are"),
+    };
+    Some(format!(
+        "Warning: {files} over the size limit of {MAX_FILE_SIZE} bytes, so the complexity is not measured: {}",
+        names.join(", ")
+    ))
+}
 
 /// Complexity analyzer.
 pub struct Analyzer {
@@ -66,23 +126,11 @@ impl Analyzer {
         }
     }
 
-    /// Maximum file size to analyze (1MB). Larger files are likely minified bundles.
-    const MAX_FILE_SIZE: u64 = 1_000_000;
-
     /// Analyze complexity for a single file.
     pub fn analyze_file(&self, path: &std::path::Path) -> Result<FileResult> {
         // Skip files that are too large (likely minified bundles)
         if let Ok(metadata) = std::fs::metadata(path) {
-            if metadata.len() > Self::MAX_FILE_SIZE {
-                return Err(crate::core::Error::Parse {
-                    path: path.to_path_buf(),
-                    message: format!(
-                        "File too large: {} bytes (max {})",
-                        metadata.len(),
-                        Self::MAX_FILE_SIZE
-                    ),
-                });
-            }
+            check_size(path, metadata.len())?;
         }
         let result = self.parser.parse_file(path)?;
         Ok(analyze_parse_result(&result))
@@ -91,16 +139,7 @@ impl Analyzer {
     /// Analyze complexity for file content (without reading from filesystem).
     pub fn analyze_content(&self, path: &Path, content: Vec<u8>) -> Result<FileResult> {
         // Skip files that are too large
-        if content.len() > Self::MAX_FILE_SIZE as usize {
-            return Err(crate::core::Error::Parse {
-                path: path.to_path_buf(),
-                message: format!(
-                    "File too large: {} bytes (max {})",
-                    content.len(),
-                    Self::MAX_FILE_SIZE
-                ),
-            });
-        }
+        check_size(path, content.len() as u64)?;
 
         let language =
             Language::detect(path).ok_or_else(|| crate::core::Error::UnsupportedLanguage {
@@ -129,34 +168,46 @@ impl AnalyzerTrait for Analyzer {
         let total_files = ctx.files.len();
         let counter = Arc::new(AtomicUsize::new(0));
 
-        let results: Vec<FileResult> = ctx
+        // The name of a file over the size limit is in the place of its result.
+        let measured: Vec<std::result::Result<FileResult, String>> = ctx
             .files
             .files()
             .par_iter()
             .filter_map(|path| {
-                let mut result = if ctx.content_source.is_some() {
+                let result = if ctx.content_source.is_some() {
                     // Read via content source (e.g., git tree)
                     ctx.read_file(path)
-                        .ok()
-                        .and_then(|content| self.analyze_content(path, content).ok())
+                        .and_then(|content| self.analyze_content(path, content))
                 } else {
                     // Read from filesystem using absolute path
                     let full_path = ctx.root.join(path);
-                    self.analyze_file(&full_path).ok()
+                    self.analyze_file(&full_path)
                 };
 
                 // Report progress
                 let current = counter.fetch_add(1, Ordering::Relaxed) + 1;
                 ctx.report_progress(current, total_files);
 
-                if let Some(result) = result.as_mut() {
-                    result.file = path.to_string_lossy().to_string();
+                let file = path.to_string_lossy().to_string();
+                match result {
+                    Ok(result) => Some(Ok(FileResult { file, ..result })),
+                    Err(Error::FileTooLarge { .. }) => Some(Err(file)),
+                    Err(_) => None,
                 }
-                result
             })
             .collect();
+        let (mut results, mut skipped_files) = (Vec::new(), Vec::new());
+        for result in measured {
+            match result {
+                Ok(result) => results.push(result),
+                Err(file) => skipped_files.push(file),
+            }
+        }
+        warn_files_without_complexity(&skipped_files);
 
-        let summary = build_summary(&results);
+        let mut summary = build_summary(&results);
+        summary.files_over_size_limit = skipped_files.len();
+        summary.skipped_files = skipped_files;
         let analysis = Analysis {
             files: results,
             summary,
@@ -311,6 +362,13 @@ pub struct AnalysisSummary {
     pub p90_cognitive: u32,
     /// P95 cognitive complexity.
     pub p95_cognitive: u32,
+    /// The number of files over the size limit of 1 MB. They are not measured,
+    /// and `total_files` does not count them.
+    #[serde(default)]
+    pub files_over_size_limit: usize,
+    /// The names of these files, in the order of the path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_files: Vec<String>,
 }
 
 /// Analyze a parsed file and extract complexity metrics.
@@ -1195,6 +1253,48 @@ mod tests {
         let path = directory.path().join("App.vue");
         std::fs::write(&path, "<template><p @click=\"() => go()\"/></template>\n<script setup>\nfunction go() {}\n</script>\n").unwrap();
         assert!(Analyzer::new().analyze_file(&path).is_err());
+    }
+
+    /// A file over the size limit is not in the result, thus the summary names
+    /// it: for the working tree and for the tree of a commit.
+    #[test]
+    fn test_the_summary_names_each_file_over_the_size_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let line = "function f() { if (a) { b(); } }\n";
+        let over = line.repeat(MAX_FILE_SIZE as usize / line.len() + 1);
+        let limit = format!("{line}{}", " ".repeat(MAX_FILE_SIZE as usize - line.len()));
+        for (name, text) in [
+            ("z.js", over.as_str()),
+            ("b.py", over.as_str()),
+            ("limit.js", limit.as_str()),
+            ("small.js", line),
+        ] {
+            std::fs::write(directory.path().join(name), text).unwrap();
+        }
+        let config = crate::config::Config::default();
+        let files = crate::core::FileSet::from_path(directory.path(), &config).unwrap();
+        let context = || AnalysisContext::new(&files, &config, Some(directory.path()));
+        let tree = Arc::new(crate::core::FilesystemSource::new(directory.path()));
+        for context in [context(), context().with_content_source(tree)] {
+            let analysis = Analyzer::new().analyze(&context).unwrap();
+            assert_eq!(analysis.summary.files_over_size_limit, 2);
+            assert_eq!(analysis.summary.skipped_files, ["b.py", "z.js"]);
+            assert_eq!(analysis.summary.total_files, 2);
+            let names: Vec<&str> = analysis.files.iter().map(|file| &*file.file).collect();
+            assert_eq!(names, ["limit.js", "small.js"]);
+        }
+    }
+
+    #[test]
+    fn test_the_size_limit_warning_has_the_count_and_the_names() {
+        assert_eq!(size_limit_warning(&[]), None);
+        assert_eq!(
+            size_limit_warning(&["a.js"]).unwrap(),
+            "Warning: 1 file is over the size limit of 1000000 bytes, so the complexity is not measured: a.js"
+        );
+        let two = size_limit_warning(&["a.js", "b.js"]).unwrap();
+        assert!(two.starts_with("Warning: 2 files are"), "{two}");
+        assert!(two.ends_with(": a.js, b.js"), "{two}");
     }
 
     #[test]

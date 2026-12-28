@@ -141,6 +141,9 @@ pub fn report_with_reader(
         let analyzed = content
             .ok_or_else(|| crate::core::Error::analysis("the file has no content"))
             .and_then(|content| complexity_analyzer.analyze_content(Path::new(&sym.file), content));
+        if let Err(error @ crate::core::Error::FileTooLarge { .. }) = &analyzed {
+            eprintln!("Warning: the complexity is not measured. {error}");
+        }
         if let Ok(file_result) = analyzed {
             // Find the function matching name + start_line
             let same_name = || file_result.functions.iter().filter(|f| f.name == sym.name);

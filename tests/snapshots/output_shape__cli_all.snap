@@ -280,6 +280,7 @@ expression: "shape(&output, case.dynamic_key_objects)"
       "summary": {
         "avg_cognitive": "number",
         "avg_cyclomatic": "number",
+        "files_over_size_limit": "number",
         "max_cognitive": "number",
         "max_cyclomatic": "number",
         "p50_cognitive": "number",
