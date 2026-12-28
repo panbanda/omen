@@ -41,10 +41,13 @@ enum Base {
 }
 
 /// The classes of the repository that a class has as itself or as an
-/// ancestor, and the full names of its ancestors outside the repository.
-struct Ancestry {
+/// ancestor, and what its ancestors outside the repository are.
+pub(super) struct Ancestry {
     repository: Vec<Id>,
-    external: Vec<String>,
+    /// An ancestor is outside the repository.
+    external: bool,
+    /// An ancestor is the Django model base class.
+    django_model: bool,
 }
 
 impl<'a> Resolver<'a> {
@@ -98,7 +101,7 @@ impl<'a> Resolver<'a> {
         let Some(ancestry) = self.python_ancestry(class) else {
             return false;
         };
-        !ancestry.external.is_empty()
+        ancestry.external
             && ancestry.repository[1..].iter().all(|id| {
                 self.class_body(*id)
                     .is_some_and(|body| !body.names.contains(name))
@@ -117,10 +120,7 @@ impl<'a> Resolver<'a> {
         let Some(ancestry) = self.python_ancestry(class) else {
             return false;
         };
-        ancestry
-            .external
-            .iter()
-            .any(|base| DJANGO_MODELS.contains(&base.as_str()))
+        ancestry.django_model
             && ancestry.repository.iter().all(|id| {
                 self.class_body(*id)
                     .is_some_and(|body| !body.names.contains("objects"))
@@ -186,11 +186,22 @@ impl<'a> Resolver<'a> {
 
     /// The ancestry of a Python class, with the class first. `None` when a
     /// base is not known, when a class of the repository can add attributes
-    /// that the source does not show, or when the ancestry is too large.
-    fn python_ancestry(&self, class: Id) -> Option<Ancestry> {
+    /// that the source does not show, or when the ancestry is too large. The
+    /// resolver finds the ancestry of each class one time.
+    fn python_ancestry(&self, class: Id) -> Option<std::sync::Arc<Ancestry>> {
+        if let Some(found) = self.python_ancestries.read().get(&class) {
+            return found.clone();
+        }
+        let found = self.find_python_ancestry(class).map(std::sync::Arc::new);
+        self.python_ancestries.write().insert(class, found.clone());
+        found
+    }
+
+    fn find_python_ancestry(&self, class: Id) -> Option<Ancestry> {
         let mut ancestry = Ancestry {
             repository: Vec::new(),
-            external: Vec::new(),
+            external: false,
+            django_model: false,
         };
         let mut seen = HashSet::from([class]);
         let mut pending = VecDeque::from([class]);
@@ -215,7 +226,10 @@ impl<'a> Resolver<'a> {
                             pending.push_back(parent);
                         }
                     }
-                    Base::External(full) => ancestry.external.push(full),
+                    Base::External(full) => {
+                        ancestry.external = true;
+                        ancestry.django_model |= DJANGO_MODELS.contains(&full.as_str());
+                    }
                     Base::Unknown => return None,
                 }
             }
@@ -525,5 +539,51 @@ mod tests {
     #[ignore = "timing: run in release"]
     fn timing_calls_into_external_bases_resolve_in_linear_time() {
         crate::index::timing::assert_scales_linearly("bases", 1_000, calls_into_external_bases_at);
+    }
+
+    /// A model with `size` external bases, and `size` calls of its default
+    /// manager.
+    fn calls_with_many_bases_at(size: usize) -> std::time::Duration {
+        let bases: Vec<String> = (0..size)
+            .map(|position| format!("Mixin{position}"))
+            .collect();
+        let mut source = format!(
+            "from django.db import models\nfrom ext import {}\n\n\nclass Product(models.Model, {}):\n    pass\n",
+            bases.join(", "),
+            bases.join(", ")
+        );
+        for position in 0..size {
+            source.push_str(&format!(
+                "\n\ndef get{position}():\n    return Product.objects.filter(name={position})\n"
+            ));
+        }
+        let files = [("app.py", source.as_str())];
+        let started = crate::index::timing::Stopwatch::start();
+        let (mut facts, manifests) = crate::index::imports::testing::index_with_manifests(&files);
+        crate::index::resolve::resolve_references_with(&mut facts, &manifests);
+        let elapsed = started.elapsed();
+        let external = facts
+            .iter()
+            .flat_map(|file| &file.references)
+            .filter(|reference| {
+                reference.name == "filter"
+                    && reference.resolution.status
+                        == crate::index::model::ResolutionStatus::External
+            })
+            .count();
+        assert_eq!(external, size);
+        elapsed
+    }
+
+    #[test]
+    fn test_calls_into_a_class_with_many_bases_are_external() {
+        calls_with_many_bases_at(20);
+    }
+
+    /// A call must not read each base of its class again.
+    #[test]
+    #[ignore = "timing: run in release"]
+    fn timing_calls_into_a_class_with_many_bases_resolve_in_linear_time() {
+        crate::index::timing::assert_scales_linearly("many bases", 1_000, calls_with_many_bases_at);
     }
 }

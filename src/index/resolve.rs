@@ -279,6 +279,9 @@ struct Resolver<'a> {
     /// type that contains them.
     constructors_by_container: Vec<HashMap<&'a str, Vec<usize>>>,
     by_name: HashMap<&'a str, Vec<Id>>,
+    /// The symbols of `by_name` that are at the top level of their file: no
+    /// container and no parent definition.
+    top_level_by_name: HashMap<&'a str, Vec<Id>>,
     /// The symbols by the name of their container and their own name.
     by_container: HashMap<(&'a str, &'a str), Vec<Id>>,
     by_file: HashMap<&'a str, usize>,
@@ -342,12 +345,16 @@ struct Resolver<'a> {
     /// For each file, the names that its imports from outside the repository
     /// provide by the rules of its language.
     provided_names: OnceLock<Vec<HashSet<&'static str>>>,
+    /// The names of the top-level definitions of each Python file.
+    python_top_level: OnceLock<HashSet<(usize, &'a str)>>,
     /// The Python classes that a class of the repository can follow in a
     /// method resolution order. See `python_bases`.
     python_followed: OnceLock<HashSet<Id>>,
     /// The attributes that a Python file of the repository writes on an
     /// object other than `self`.
     python_writes: OnceLock<HashSet<&'a str>>,
+    /// The ancestry of each Python class that a rule of `python_bases` read.
+    python_ancestries: RwLock<HashMap<Id, Option<Arc<python_bases::Ancestry>>>>,
     /// The results of `constructor_position`, by the function and the type
     /// parameter.
     constructor_position_cache: RwLock<HashMap<(Id, String), Option<usize>>>,
@@ -471,6 +478,7 @@ impl Packages<'_> {
 impl<'a> Resolver<'a> {
     fn new(files: &'a [FileSymbols], manifests: &'a Manifests) -> Self {
         let mut by_name: HashMap<&str, Vec<Id>> = HashMap::new();
+        let mut top_level_by_name: HashMap<&str, Vec<Id>> = HashMap::new();
         let mut by_container: HashMap<(&str, &str), Vec<Id>> = HashMap::new();
         let mut by_file = HashMap::new();
         for (file, facts) in files.iter().enumerate() {
@@ -480,6 +488,12 @@ impl<'a> Resolver<'a> {
                     .entry(symbol.name.as_str())
                     .or_default()
                     .push((file, position));
+                if symbol.container.is_none() && facts.link_facts[position].parent.is_none() {
+                    top_level_by_name
+                        .entry(symbol.name.as_str())
+                        .or_default()
+                        .push((file, position));
+                }
                 if let Some(container) = &symbol.container {
                     by_container
                         .entry((container.as_str(), symbol.name.as_str()))
@@ -613,11 +627,14 @@ impl<'a> Resolver<'a> {
             imports_by_path,
             repository_wildcards: OnceLock::new(),
             provided_names: OnceLock::new(),
+            python_top_level: OnceLock::new(),
             python_followed: OnceLock::new(),
             python_writes: OnceLock::new(),
+            python_ancestries: RwLock::new(HashMap::new()),
             php_names,
             constructors_by_container,
             by_name,
+            top_level_by_name,
             by_container,
             by_file,
             locals_by_name,
@@ -3186,16 +3203,17 @@ impl<'a> Resolver<'a> {
                 .unwrap_or_else(|| Outcome::none(Status::Unresolved));
         }
         let anywhere: Vec<Id> = self
-            .named(name, file)
+            .top_level_by_name
+            .get(name)
+            .into_iter()
+            .flatten()
+            .copied()
             .filter(|id| {
                 // A definition that its file does not export is not a
                 // candidate for a call from a different file.
                 let visible = id.0 == file
                     || self.symbol(*id).exported != super::model::Exported::NotExported;
-                callable(id)
-                    && visible
-                    && self.symbol(*id).container.is_none()
-                    && self.facts(*id).parent.is_none()
+                self.family(id.0) == family && callable(id) && visible
             })
             .collect();
         let anywhere = self.definitions(anywhere, file, arity);
@@ -3816,6 +3834,20 @@ impl<'a> Resolver<'a> {
         // The other rules found no candidate. The source can still show a
         // definition outside the repository.
         if outcome.status == Status::Unresolved && outcome.candidates.is_empty() {
+            if let Some(external) = self.external(file, position, reference, depth) {
+                return external;
+            }
+        }
+        // By the LEGB rule, a bare Python name that its module does not bind
+        // is a builtin. A definition of the same name in a different module
+        // is not a candidate, unless an import binds it, which `external`
+        // checks.
+        if self.family(file) == Family::Python
+            && outcome.basis == Some(Basis::NameOnly)
+            && reference.kind == ReferenceKind::Call
+            && reference.receiver.is_none()
+            && reference.qualifier.is_none()
+        {
             if let Some(external) = self.external(file, position, reference, depth) {
                 return external;
             }

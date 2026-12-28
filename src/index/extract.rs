@@ -1955,7 +1955,99 @@ fn has_import_tokens(node: Node<'_>, source: &[u8]) -> bool {
         || tokens.last().is_some_and(|last| last.1 == b"use")
 }
 
+/// The rebound name that stands for each Python builtin: a call of
+/// `setattr` on the builtins module with a name that is not a literal can
+/// bind each builtin again.
+pub const PYTHON_ANY_BUILTIN: &str = "<any builtin>";
+
+/// The builtins that a Python file binds again: `builtins.name = value`,
+/// `__builtins__.name = value`, `__builtins__['name'] = value`, and
+/// `setattr(builtins, 'name', value)`, also through an alias of the module.
+fn python_builtin_patches(parsed: &ParseResult) -> BTreeSet<String> {
+    let text =
+        |node: Node<'_>| String::from_utf8_lossy(&parsed.source[node.byte_range()]).to_string();
+    let string = |node: Node<'_>| {
+        (node.kind() == "string")
+            .then(|| {
+                let text = text(node);
+                ['"', '\''].iter().find_map(|quote| {
+                    Some(text.strip_prefix(*quote)?.strip_suffix(*quote)?.to_string())
+                })
+            })
+            .flatten()
+    };
+    let mut modules: BTreeSet<String> = ["builtins", "__builtins__"]
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+    // The object, and the name or `None` for a name that is not a literal.
+    let mut patches: Vec<(String, Option<String>)> = Vec::new();
+    let mut stack = vec![parsed.root_node()];
+    while let Some(node) = stack.pop() {
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+        match node.kind() {
+            "aliased_import" => {
+                let module = node.child_by_field_name("name").map(text);
+                let alias = node.child_by_field_name("alias").map(text);
+                if let (Some("builtins"), Some(alias)) = (module.as_deref(), alias) {
+                    modules.insert(alias);
+                }
+            }
+            "assignment" | "augmented_assignment" => {
+                let Some(left) = node.child_by_field_name("left") else {
+                    continue;
+                };
+                match left.kind() {
+                    "attribute" => {
+                        let object = left
+                            .child_by_field_name("object")
+                            .filter(|object| object.kind() == "identifier");
+                        let name = left.child_by_field_name("attribute");
+                        if let (Some(object), Some(name)) = (object, name) {
+                            patches.push((text(object), Some(text(name))));
+                        }
+                    }
+                    "subscript" => {
+                        let object = left
+                            .child_by_field_name("value")
+                            .filter(|object| object.kind() == "identifier");
+                        if let Some(object) = object {
+                            let name = left.child_by_field_name("subscript").and_then(string);
+                            patches.push((text(object), name));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "call" => {
+                let function = node.child_by_field_name("function").map(text);
+                if function.as_deref() != Some("setattr") {
+                    continue;
+                }
+                let Some(arguments) = node.child_by_field_name("arguments") else {
+                    continue;
+                };
+                let mut cursor = arguments.walk();
+                let mut values = arguments.named_children(&mut cursor);
+                if let Some(object) = values.next().filter(|object| object.kind() == "identifier") {
+                    patches.push((text(object), values.next().and_then(string)));
+                }
+            }
+            _ => {}
+        }
+    }
+    patches
+        .into_iter()
+        .filter(|(object, _)| modules.contains(object))
+        .map(|(_, name)| name.unwrap_or_else(|| PYTHON_ANY_BUILTIN.to_string()))
+        .collect()
+}
+
 fn rebound_names(parsed: &ParseResult) -> BTreeSet<String> {
+    if parsed.language == Language::Python {
+        return python_builtin_patches(parsed);
+    }
     // The walk is in source order. `path` holds the ancestors of the node, and
     // `bound[level]` the global object names that `path[..=level]` bind. The
     // tree-sitter parent of a node costs the depth of the node.
