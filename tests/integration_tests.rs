@@ -320,6 +320,15 @@ fn test_flags_runs_successfully() {
 }
 
 #[test]
+fn test_flags_with_an_unknown_provider_fails() {
+    omen()
+        .args(["-p", fixtures_dir(), "flags", "--provider", "generic"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("\"generic\" does not exist"));
+}
+
+#[test]
 fn test_clones_runs_successfully() {
     omen()
         .args(["-p", fixtures_dir(), "-f", "json", "clones"])

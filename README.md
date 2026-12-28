@@ -569,7 +569,7 @@ For each flag, Omen reports:
 - **Flag key** - The identifier used in code
 - **Provider** - Which SDK is being used
 - **References** - All locations where the flag is checked
-- **Staleness** - When the flag was first and last modified (with git history)
+- **Staleness** - When a commit of `HEAD` first added a reference to the flag, and when a commit last added or removed one. The text of the key in a different place, such as a README file, does not count.
 
 **Custom providers:** For in-house feature flag systems, define custom tree-sitter queries in your `omen.toml`:
 
@@ -588,6 +588,8 @@ query = '''
     (simple_symbol) @flag_key))
 '''
 ```
+
+The capture `@flag_key` (or `@key`) is the key of the flag. A provider or a language that does not exist, a query that does not compile for each of its languages, and a query without that capture are errors.
 
 **Why it matters:** [Meinicke et al. (2020)](https://dl.acm.org/doi/10.1145/3379597.3387463) studied feature flags across open-source projects and found that flag ownership (the developer who introduces a flag also removes it) correlates with shorter flag lifespans, helping keep technical debt in check. [Rahman et al. (2018)](https://link.springer.com/article/10.1007/s10664-018-9639-0) studied Google Chrome's 12,000+ feature toggles and found that while they enable rapid releases and flexible deployment, they also introduce technical debt and additional maintenance burden. Regular flag audits prevent your codebase from becoming a maze of unused toggles.
 

@@ -418,6 +418,23 @@ fn flags(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
         arguments.string("provider"),
         arguments.count_u32("stale_days"),
     );
+    // The server has a correct configuration, so an error is in the argument.
+    if let Some(provider) = arguments.string("provider") {
+        let flags = &config.feature_flags;
+        crate::analyzers::flags::check_providers(&flags.providers, &flags.custom_providers)
+            .map_err(|error| {
+                let custom = flags.custom_providers.iter().map(|own| own.name.as_str());
+                ToolError::new(ErrorCode::InvalidArgument, error.to_string())
+                    .with_param("provider")
+                    .with_expected("the name of a provider")
+                    .with_received(&serde_json::Value::String(provider.to_string()))
+                    .with_suggestions(
+                        crate::analyzers::flags::builtin_provider_names()
+                            .into_iter()
+                            .chain(custom),
+                    )
+            })?;
+    }
     server.analyze_with_config(
         arguments,
         &config,

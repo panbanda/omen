@@ -173,7 +173,10 @@ impl Config {
                     .to_string(),
             ));
         }
-        Ok(())
+        crate::analyzers::flags::check_providers(
+            &self.feature_flags.providers,
+            &self.feature_flags.custom_providers,
+        )
     }
 }
 
@@ -367,7 +370,7 @@ pub struct MutationConfig {
 pub struct FeatureFlagsConfig {
     /// Days before a flag is considered stale.
     pub stale_days: u32,
-    /// Built-in providers to enable (e.g., "launchdarkly", "flipper", "split", "unleash", "generic", "env").
+    /// Built-in providers to enable (e.g., "launchdarkly", "flipper", "split", "unleash", "env"). An unknown name is an error.
     /// If empty, no built-in providers are used; you must explicitly list providers to enable them.
     pub providers: Vec<String>,
     /// Custom providers defined via tree-sitter queries.
@@ -390,9 +393,10 @@ impl Default for FeatureFlagsConfig {
 pub struct CustomProvider {
     /// Provider name.
     pub name: String,
-    /// Supported languages.
+    /// The languages of the query. An empty list means each language whose
+    /// grammar accepts the query.
     pub languages: Vec<String>,
-    /// Tree-sitter query.
+    /// Tree-sitter query. The capture `@key` or `@flag_key` is the key of the flag.
     pub query: String,
 }
 
@@ -837,6 +841,50 @@ mod tests {
             jail.create_file("omen.toml", "[feature_flags]\nstale_days = 0\n")?;
             let error = Config::from_file("omen.toml").unwrap_err().to_string();
             assert!(error.contains("feature_flags.stale_days"), "{error}");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_flag_provider_that_can_find_nothing_is_rejected_with_its_key() {
+        let custom = |languages: &str, query: &str| {
+            format!(
+                "[[feature_flags.custom_providers]]\nname = \"own\"\nlanguages = {languages}\nquery = '{query}'\n"
+            )
+        };
+        let query = "(call arguments: (argument_list (simple_symbol) @key))";
+        for (text, expected) in [
+            (
+                "[feature_flags]\nproviders = [\"generic\"]\n".to_string(),
+                "feature_flags.providers",
+            ),
+            (custom("[\"rubby\"]", query), "\"rubby\""),
+            (custom("[\"ruby\"]", "(call"), "does not compile for Ruby"),
+            (custom("[\"ruby\"]", "(call) @flag"), "@flag_key"),
+        ] {
+            Jail::expect_with(|jail| {
+                jail.create_file("omen.toml", &text)?;
+                let error = Config::from_file("omen.toml").unwrap_err().to_string();
+                assert!(error.contains(expected), "{error}");
+                Ok(())
+            });
+        }
+    }
+
+    /// The custom provider in the comments of the example is correct.
+    #[test]
+    fn test_example_of_a_custom_provider_is_correct() {
+        let text = include_str!("../../omen.example.toml");
+        let start = text.find("# [[feature_flags.custom_providers]]").unwrap();
+        let example: String = text[start..]
+            .lines()
+            .take_while(|line| line.starts_with('#'))
+            .map(|line| format!("{}\n", line.trim_start_matches("# ")))
+            .collect();
+        Jail::expect_with(|jail| {
+            jail.create_file("omen.toml", &example)?;
+            let config = Config::from_file("omen.toml").unwrap();
+            assert_eq!(config.feature_flags.custom_providers.len(), 1);
             Ok(())
         });
     }

@@ -2377,6 +2377,23 @@ mod tests {
     }
 
     #[test]
+    fn a_flag_provider_that_does_not_exist_is_an_invalid_argument() {
+        let (server, temp_dir) = create_git_test_server();
+        let body = error_of(
+            &server,
+            "flags",
+            json!({"path": temp_dir.path(), "provider": "generic"}),
+        );
+        assert_eq!(body["error"]["code"], "invalid_argument");
+        assert_eq!(body["error"]["param"], "provider");
+        assert_eq!(body["error"]["received"], "generic");
+        assert_eq!(
+            body["error"]["suggestions"],
+            json!(["env", "flipper", "launchdarkly", "split", "unleash"])
+        );
+    }
+
+    #[test]
     fn a_since_that_is_not_a_window_is_an_invalid_argument() {
         let (server, temp_dir) = create_git_test_server();
         for tool in ["churn", "defect", "hotspot", "temporal"] {
@@ -2705,20 +2722,21 @@ mod tests {
     #[test]
     fn test_handle_tool_call_flags_honors_provider() {
         let (server, temp_dir) = create_test_server();
-        std::fs::write(
-            temp_dir.path().join("flags.rs"),
-            "fn f() { if std::env::var(\"FEATURE_ALPHA\").is_ok() {} }\n",
-        )
-        .unwrap();
-        let response = server
-            .handle_tool_call(Some(json!({
-                "name": "flags",
-                "arguments": {"path": temp_dir.path(), "provider": "nonexistent", "limit": 0}
-            })))
-            .unwrap();
-        let envelope: Value =
-            serde_json::from_str(response["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(envelope["result"]["summary"]["total_flags"], 0);
+        std::fs::write(temp_dir.path().join("flags.rb"), "Flipper[:alpha]\n").unwrap();
+        for (provider, flags) in [("flipper", 1), ("unleash", 0)] {
+            let response = server
+                .handle_tool_call(Some(json!({
+                    "name": "flags",
+                    "arguments": {"path": temp_dir.path(), "provider": provider, "limit": 0}
+                })))
+                .unwrap();
+            let envelope: Value =
+                serde_json::from_str(response["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                envelope["result"]["summary"]["total_flags"], flags,
+                "{provider}"
+            );
+        }
     }
 
     #[test]
