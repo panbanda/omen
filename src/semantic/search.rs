@@ -1,6 +1,7 @@
 //! Query engine for semantic search using TF-IDF.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -57,11 +58,12 @@ impl<'a> SearchEngine<'a> {
     /// When a symbol has multiple chunks, only the best-scoring chunk is
     /// returned so each symbol appears at most once in the results.
     pub fn search(&self, query: &str, top_k: usize) -> Result<Vec<SearchResult>> {
-        let tfidf = self.build_tfidf()?;
-        // Fetch extra results before dedup since chunks will be collapsed
-        let raw_results = tfidf.search(query, top_k.saturating_mul(3));
-        let deduped = deduplicate_chunks(raw_results);
-        Ok(deduped.into_iter().take(top_k).collect())
+        Ok(ranked_definitions(
+            &self.build_tfidf()?,
+            query,
+            top_k,
+            |_, _| true,
+        ))
     }
 
     /// Search for symbols with a minimum score threshold.
@@ -71,34 +73,27 @@ impl<'a> SearchEngine<'a> {
         top_k: usize,
         min_score: f32,
     ) -> Result<Vec<SearchResult>> {
-        let results = self.search(query, top_k)?;
-        Ok(results
-            .into_iter()
-            .filter(|r| r.score >= min_score)
-            .collect())
+        Ok(ranked_definitions(
+            &self.build_tfidf()?,
+            query,
+            top_k,
+            |_, score| score >= min_score,
+        ))
     }
 
     /// Search with combined filters: min score and max complexity.
-    ///
-    /// Over-fetches before filtering to compensate for results removed by
-    /// filters, so up to `top_k` results are returned when possible.
     pub fn search_filtered(
         &self,
         query: &str,
         top_k: usize,
         filters: &SearchFilters,
     ) -> Result<Vec<SearchResult>> {
-        let results = self.search(query, top_k.saturating_mul(3))?;
-        Ok(results
-            .into_iter()
-            .filter(|r| r.score >= filters.min_score)
-            .filter(|r| {
-                filters
-                    .max_complexity
-                    .is_none_or(|max| r.cyclomatic_complexity.is_none_or(|c| c <= max))
-            })
-            .take(top_k)
-            .collect())
+        Ok(ranked_definitions(
+            &self.build_tfidf()?,
+            query,
+            top_k,
+            |meta, score| filters.accept(meta, score),
+        ))
     }
 
     /// Search within specific files.
@@ -108,19 +103,53 @@ impl<'a> SearchEngine<'a> {
         file_paths: &[&str],
         top_k: usize,
     ) -> Result<Vec<SearchResult>> {
-        let tfidf = self.build_tfidf()?;
-        let raw_results = tfidf.search_in_files(query, file_paths, top_k.saturating_mul(3));
-        let deduped = deduplicate_chunks(raw_results);
-        Ok(deduped.into_iter().take(top_k).collect())
+        Ok(ranked_definitions(
+            &self.build_tfidf()?,
+            query,
+            top_k,
+            |meta, _| file_paths.contains(&meta.file_path.as_str()),
+        ))
     }
 }
 
-fn to_search_result((meta, score): (DocMeta, f32)) -> SearchResult {
+/// The definitions that agree best with the query, the best first.
+///
+/// A long definition has more than one chunk, and only its best chunk is a
+/// result. The filter applies to each definition before the cut to `top_k`.
+/// Thus a second chunk or a definition that the filter removes does not take
+/// the place of a result.
+pub fn ranked_definitions(
+    engine: &TfidfEngine,
+    query: &str,
+    top_k: usize,
+    accepts: impl Fn(&DocMeta, f32) -> bool,
+) -> Vec<SearchResult> {
+    // The file, the name, the first line, and the ordinal identify a
+    // definition. Two definitions with one name in one file stay separate.
+    let mut seen: HashSet<(&str, &str, u32, u32)> = HashSet::new();
+    engine
+        .ranked(query)
+        .into_iter()
+        .filter(|(meta, _)| {
+            seen.insert((
+                &meta.file_path,
+                &meta.symbol_name,
+                meta.definition_line,
+                meta.definition_ordinal,
+            ))
+        })
+        .filter(|(meta, score)| accepts(meta, *score))
+        .take(top_k)
+        .map(|(meta, score)| to_search_result(meta, score))
+        .collect()
+}
+
+fn to_search_result(meta: &DocMeta, score: f32) -> SearchResult {
     SearchResult {
-        file: meta.file_path,
-        symbol_name: meta.symbol_name,
-        symbol_type: meta.symbol_type,
-        signature: meta.signature,
+        file: meta.file_path.clone(),
+        symbol_name: meta.symbol_name.clone(),
+        symbol_type: meta.symbol_type.clone(),
+        signature: meta.signature.clone(),
         start_line: meta.start_line,
         end_line: meta.end_line,
         score,
@@ -136,6 +165,17 @@ pub struct SearchFilters {
     pub min_score: f32,
     /// Maximum cyclomatic complexity. Symbols above this are excluded.
     pub max_complexity: Option<u32>,
+}
+
+impl SearchFilters {
+    /// True if a definition with this score passes the filters.
+    pub fn accept(&self, meta: &DocMeta, score: f32) -> bool {
+        score >= self.min_score
+            && self.max_complexity.is_none_or(|max| {
+                meta.cyclomatic_complexity
+                    .is_none_or(|complexity| complexity <= max)
+            })
+    }
 }
 
 /// The documents of the symbols for the TF-IDF engine.
@@ -187,43 +227,13 @@ fn definition_key(symbol: &CachedSymbol) -> DefinitionKey {
 /// The file, the name, the first line, and the ordinal of a definition.
 type DefinitionKey = (String, String, u32, u32);
 
-/// Collapse multiple chunks of the same symbol into a single result,
-/// keeping the highest score. The key is the file, the name, the first line,
-/// and the ordinal of the definition. Two definitions with one name in one file stay separate.
-pub fn deduplicate_chunks(results: Vec<(DocMeta, f32)>) -> Vec<SearchResult> {
-    let mut best: HashMap<DefinitionKey, SearchResult> = HashMap::new();
-    // Track insertion order to preserve ranking stability
-    let mut order: Vec<DefinitionKey> = Vec::new();
-
-    for (meta, score) in results {
-        let key = (
-            meta.file_path.clone(),
-            meta.symbol_name.clone(),
-            meta.definition_line,
-            meta.definition_ordinal,
-        );
-        match best.get(&key) {
-            Some(existing) if existing.score >= score => {}
-            _ => {
-                if !best.contains_key(&key) {
-                    order.push(key.clone());
-                }
-                best.insert(key, to_search_result((meta, score)));
-            }
-        }
-    }
-
-    order
-        .into_iter()
-        .filter_map(|key| best.remove(&key))
-        .collect()
-}
-
 /// Overall search result container.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchOutput {
     /// The original query.
     pub query: String,
+    /// The directory that the search used as its root.
+    pub root: String,
     /// Number of indexed symbols searched.
     pub total_symbols: usize,
     /// Search results.
@@ -232,9 +242,16 @@ pub struct SearchOutput {
 
 impl SearchOutput {
     /// Create a new search output.
-    pub fn new(query: String, total_symbols: usize, results: Vec<SearchResult>) -> Self {
+    pub fn new(
+        query: String,
+        root: &Path,
+        total_symbols: usize,
+        results: Vec<SearchResult>,
+    ) -> Self {
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         Self {
             query,
+            root: root.to_string_lossy().into_owned(),
             total_symbols,
             results,
         }
@@ -272,6 +289,7 @@ mod tests {
     fn test_search_output_serialization() {
         let output = SearchOutput {
             query: "test query".to_string(),
+            root: "/work/app".to_string(),
             total_symbols: 100,
             results: vec![SearchResult {
                 file: "src/main.rs".to_string(),
@@ -387,43 +405,120 @@ mod tests {
         assert_eq!(results[0].file, "src/a.rs");
     }
 
-    fn meta_at(definition_line: u32, definition_ordinal: u32) -> DocMeta {
-        DocMeta {
+    /// A document of a definition in `src/lib.rs`, with one chunk of its text.
+    fn chunk(name: &str, line: u32, ordinal: u32, text: &str) -> (String, DocMeta) {
+        let meta = DocMeta {
             file_path: "src/lib.rs".to_string(),
-            symbol_name: "area".to_string(),
+            symbol_name: name.to_string(),
             symbol_type: "function".to_string(),
-            signature: "fn area()".to_string(),
-            definition_line,
-            definition_ordinal,
-            start_line: definition_line,
-            end_line: definition_line + 3,
+            signature: format!("fn {name}()"),
+            definition_line: line,
+            definition_ordinal: ordinal,
+            start_line: line,
+            end_line: line + 3,
             cyclomatic_complexity: None,
             cognitive_complexity: None,
-        }
+        };
+        (text.to_string(), meta)
+    }
+
+    fn lines_and_scores(chunks: &[(String, DocMeta)]) -> Vec<(u32, f32)> {
+        ranked_definitions(&TfidfEngine::fit(chunks), "area", usize::MAX, |_, _| true)
+            .iter()
+            .map(|result| (result.start_line, result.score))
+            .collect()
     }
 
     #[test]
-    fn deduplication_keeps_definitions_with_one_name_in_one_file() {
-        let results = deduplicate_chunks(vec![(meta_at(10, 0), 0.5), (meta_at(20, 0), 0.4)]);
-        let lines: Vec<u32> = results.iter().map(|result| result.start_line).collect();
-        assert_eq!(lines, vec![10, 20]);
+    fn definitions_with_one_name_stay_separate() {
+        let one_file = [
+            chunk("area", 10, 0, "area"),
+            chunk("area", 20, 0, "area other"),
+        ];
+        let lines: Vec<u32> = lines_and_scores(&one_file)
+            .iter()
+            .map(|(line, _)| *line)
+            .collect();
+        assert_eq!(lines, [10, 20]);
+        let one_line = [
+            chunk("area", 10, 0, "area"),
+            chunk("area", 10, 1, "area other"),
+        ];
+        assert_eq!(lines_and_scores(&one_line).len(), 2);
     }
 
     #[test]
-    fn deduplication_joins_the_chunks_of_one_definition() {
-        let results = deduplicate_chunks(vec![
-            (meta_at(10, 0), 0.4),
-            (meta_at(10, 0), 0.6),
-            (meta_at(20, 0), 0.5),
+    fn a_definition_has_the_score_of_its_best_chunk() {
+        let best = chunk("area", 10, 0, "area");
+        let results = lines_and_scores(&[
+            chunk("area", 10, 0, "area with many other words"),
+            best.clone(),
+            chunk("area", 20, 0, "area other"),
         ]);
-        let scores: Vec<f32> = results.iter().map(|result| result.score).collect();
-        assert_eq!(scores, vec![0.6, 0.5]);
+        assert_eq!(results[0], (10, 1.0));
+        assert_eq!(results[1].0, 20);
+        assert_eq!(results.len(), 2);
+    }
+
+    /// A function with many chunks that agree with the query, and ten other
+    /// functions that agree less.
+    fn cache_with_a_long_function() -> EmbeddingCache {
+        let cache = EmbeddingCache::in_memory().unwrap();
+        for index in 0..60 {
+            cache
+                .upsert_symbol(&CachedSymbol {
+                    chunk_index: index,
+                    total_chunks: 60,
+                    cyclomatic_complexity: Some(90),
+                    ..test_symbol("long.rs", "parse_big", "parse widget", "h")
+                })
+                .unwrap();
+        }
+        for index in 0..10 {
+            let name = format!("small_{index}");
+            let text = format!("[small.rs] {name} calls the parse of a widget");
+            cache
+                .upsert_symbol(&CachedSymbol {
+                    cyclomatic_complexity: Some(1),
+                    ..test_symbol("small.rs", &name, &text, "h")
+                })
+                .unwrap();
+        }
+        cache
     }
 
     #[test]
-    fn deduplication_keeps_definitions_with_one_name_on_one_line() {
-        let results = deduplicate_chunks(vec![(meta_at(10, 0), 0.5), (meta_at(10, 1), 0.4)]);
-        assert_eq!(results.len(), 2);
+    fn the_chunks_of_one_function_do_not_take_the_place_of_other_results() {
+        let cache = cache_with_a_long_function();
+        let engine = SearchEngine::new(&cache);
+        for top in [1, 3, 5, 10, 11] {
+            let results = engine.search("parse widget", top).unwrap();
+            assert_eq!(results.len(), top);
+            assert_eq!(results[0].symbol_name, "parse_big");
+        }
+        assert_eq!(engine.search("parse widget", 50).unwrap().len(), 11);
+        let files = ["long.rs", "small.rs"];
+        let in_files = engine.search_in_files("parse widget", &files, 5).unwrap();
+        assert_eq!(in_files.len(), 5);
+    }
+
+    #[test]
+    fn a_filter_applies_before_the_cut() {
+        let cache = cache_with_a_long_function();
+        let engine = SearchEngine::new(&cache);
+        let filters = SearchFilters {
+            min_score: 0.0,
+            max_complexity: Some(10),
+        };
+        let results = engine
+            .search_filtered("parse widget", 10, &filters)
+            .unwrap();
+        assert_eq!(results.len(), 10);
+        let best = engine.search("parse widget", 1).unwrap()[0].score;
+        let results = engine
+            .search_with_threshold("parse widget", 10, best)
+            .unwrap();
+        assert_eq!(results.len(), 1);
     }
 
     #[test]

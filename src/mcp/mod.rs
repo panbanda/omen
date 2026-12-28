@@ -95,6 +95,8 @@ pub struct McpServer {
     index_cache: std::sync::Mutex<crate::task_context::cache::IndexCache>,
     /// The view of the shared index for `get_symbol` and `impact`.
     view_cache: std::sync::Mutex<crate::index::view::ViewCache>,
+    /// The fitted engines of `search`.
+    search_engines: parking_lot::Mutex<crate::semantic::multi_repo::EngineCache>,
 }
 
 impl McpServer {
@@ -113,6 +115,7 @@ impl McpServer {
             allow_external_paths,
             index_cache: std::sync::Mutex::new(crate::task_context::cache::IndexCache::default()),
             view_cache: std::sync::Mutex::new(crate::index::view::ViewCache::default()),
+            search_engines: parking_lot::Mutex::default(),
         }
     }
 
@@ -1039,6 +1042,57 @@ mod tests {
         )
         .unwrap();
         search.index(&Config::default()).unwrap();
+    }
+
+    #[test]
+    fn search_indexes_an_included_project_that_has_no_index() {
+        let (server, dir) = create_test_server();
+        std::fs::write(dir.path().join("a.py"), "def here():\n    pass\n").unwrap();
+        let project = dir.path().join("sub");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("w.py"), "def widget_unindexed():\n    pass\n").unwrap();
+        // The index obeys the configuration of the project.
+        std::fs::write(project.join("omen.toml"), "exclude = [\"no/**\"]\n").unwrap();
+        std::fs::create_dir(project.join("no")).unwrap();
+        std::fs::write(
+            project.join("no/n.py"),
+            "def widget_unindexed():\n    pass\n",
+        )
+        .unwrap();
+        let query = json!({"query": "widget_unindexed", "include_projects": ["sub"]});
+        // The root holds the project, thus it gives the same files also.
+        let in_project = |found: &Value| -> Vec<String> {
+            result_files(found)
+                .into_iter()
+                .filter(|file| file.starts_with("[sub]"))
+                .map(str::to_string)
+                .collect()
+        };
+        let found = search_results(&server, "search", query.clone());
+        assert_eq!(in_project(&found), ["[sub] w.py"]);
+
+        // The next search sees a change in the project.
+        std::fs::write(project.join("w.py"), "def renamed():\n    pass\n").unwrap();
+        let found = search_results(&server, "search", query);
+        assert_eq!(in_project(&found), [""; 0]);
+    }
+
+    #[test]
+    fn search_gives_its_root_and_follows_a_change_of_a_file() {
+        let (server, dir) = create_test_server();
+        std::fs::write(dir.path().join("a.py"), "def first_name():\n    pass\n").unwrap();
+        let find = |name: &str| search_results(&server, "search", json!({"query": name}));
+        let first = find("first_name");
+        assert_eq!(result_files(&first), ["a.py"]);
+        assert_eq!(
+            first["result"]["root"],
+            json!(dir.path().canonicalize().unwrap())
+        );
+        assert_eq!(find("first_name"), first);
+
+        std::fs::write(dir.path().join("a.py"), "def second_name():\n    pass\n").unwrap();
+        assert_eq!(result_files(&find("first_name")), [""; 0]);
+        assert_eq!(result_files(&find("second_name")), ["a.py"]);
     }
 
     fn result_files(envelope: &Value) -> Vec<&str> {

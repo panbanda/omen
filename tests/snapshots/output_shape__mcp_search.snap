@@ -29,6 +29,7 @@ expression: "shape(&response, &dynamic_key_objects)"
                 "symbol_type": "string"
               }
             ],
+            "root": "string",
             "total_symbols": "number"
           },
           "returned": "number",

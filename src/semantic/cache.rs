@@ -464,6 +464,33 @@ impl EmbeddingCache {
         Ok(files)
     }
 
+    /// The content hash of each indexed file.
+    pub(crate) fn file_hashes(&self) -> Result<std::collections::HashMap<String, String>> {
+        self.conn
+            .prepare_cached("SELECT file_path, file_hash FROM files")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect()
+            })
+            .map_err(|e| Error::analysis(format!("Failed to query files: {e}")))
+    }
+
+    /// A hash of the names and the content hashes of the indexed files. The
+    /// symbols of the cache come from these files alone, so two states with
+    /// one digest have the same symbols.
+    pub(crate) fn files_digest(&self) -> Result<blake3::Hash> {
+        let mut files: Vec<(String, String)> = self.file_hashes()?.into_iter().collect();
+        files.sort_unstable();
+        let mut hasher = blake3::Hasher::new();
+        for (path, hash) in files {
+            for part in [path, hash] {
+                hasher.update(&(part.len() as u64).to_le_bytes());
+                hasher.update(part.as_bytes());
+            }
+        }
+        Ok(hasher.finalize())
+    }
+
     /// Get the number of cached symbols.
     pub fn symbol_count(&self) -> Result<usize> {
         let count: i64 = self
