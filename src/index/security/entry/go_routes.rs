@@ -6796,11 +6796,20 @@ enum PathKind {
 }
 
 /// A trie of the literal start of path templates. A template is open when it matches more
-/// than one path: it has a variable, or it is a prefix. Otherwise it matches one path.
+/// than one path: it has a variable, or it is a prefix. Otherwise it matches one path. An edge
+/// holds a run of bytes, so the trie has at most two nodes for each template, whatever the
+/// length of the templates is.
 #[derive(Default)]
-struct PathTrie {
-    edges: HashMap<(usize, u8), usize>,
+struct PathTrie<'p> {
+    /// The edge that leaves a node with a byte.
+    edges: HashMap<(usize, u8), TrieEdge<'p>>,
     nodes: Vec<TrieNode>,
+}
+
+struct TrieEdge<'p> {
+    /// The bytes of the edge, with the byte of the key first.
+    label: &'p [u8],
+    to: usize,
 }
 
 /// The indexes of the records at one node of the trie.
@@ -6811,23 +6820,65 @@ struct TrieNode {
     below: BTreeSet<usize>,
 }
 
-impl PathTrie {
-    fn insert(&mut self, literal: &str, kind: PathKind, index: usize) {
+/// The number of bytes that the two texts have in common at their start.
+fn common_start(left: &[u8], right: &[u8]) -> usize {
+    left.iter()
+        .zip(right)
+        .take_while(|(left, right)| left == right)
+        .count()
+}
+
+impl<'p> PathTrie<'p> {
+    fn add_node(&mut self, node: TrieNode) -> usize {
+        self.nodes.push(node);
+        self.nodes.len() - 1
+    }
+
+    fn insert(&mut self, literal: &'p str, kind: PathKind, index: usize) {
         if self.nodes.is_empty() {
-            self.nodes.push(TrieNode::default());
+            self.add_node(TrieNode::default());
         }
         let mut node = 0;
-        for byte in literal.bytes() {
-            self.nodes[node].below.insert(index);
-            let next = match self.edges.get(&(node, byte)) {
-                Some(next) => *next,
+        let mut rest = literal.as_bytes();
+        while let Some(first) = rest.first() {
+            let key = (node, *first);
+            let next = match self.edges.get(&key) {
                 None => {
-                    self.nodes.push(TrieNode::default());
-                    let next = self.nodes.len() - 1;
-                    self.edges.insert((node, byte), next);
-                    next
+                    let to = self.add_node(TrieNode::default());
+                    self.edges.insert(key, TrieEdge { label: rest, to });
+                    self.nodes[node].below.insert(index);
+                    node = to;
+                    break;
+                }
+                Some(edge) => {
+                    let (label, to) = (edge.label, edge.to);
+                    let shared = common_start(label, rest);
+                    rest = &rest[shared..];
+                    if shared == label.len() {
+                        to
+                    } else {
+                        let (head, tail) = label.split_at(shared);
+                        let under = &self.nodes[to];
+                        let below = [&under.open, &under.exact, &under.below];
+                        let below = below.into_iter().flatten().copied().collect();
+                        let middle = self.add_node(TrieNode {
+                            below,
+                            ..TrieNode::default()
+                        });
+                        self.edges.insert(
+                            key,
+                            TrieEdge {
+                                label: head,
+                                to: middle,
+                            },
+                        );
+                        self.edges
+                            .insert((middle, tail[0]), TrieEdge { label: tail, to });
+                        middle
+                    }
                 }
             };
+            self.nodes[node].below.insert(index);
             node = next;
         }
         if kind == PathKind::Exact {
@@ -6840,9 +6891,12 @@ impl PathTrie {
     /// Removes a template that `insert` added.
     fn remove(&mut self, literal: &str, kind: PathKind, index: usize) {
         let mut node = 0;
-        for byte in literal.bytes() {
+        let mut rest = literal.as_bytes();
+        while let Some(first) = rest.first() {
             self.nodes[node].below.remove(&index);
-            node = self.edges[&(node, byte)];
+            let edge = &self.edges[&(node, *first)];
+            rest = &rest[edge.label.len()..];
+            node = edge.to;
         }
         if kind == PathKind::Exact {
             self.nodes[node].exact.remove(&index);
@@ -6863,14 +6917,27 @@ impl PathTrie {
             return;
         }
         let mut node = 0;
-        visit(&self.nodes[0].open);
-        for byte in literal.bytes() {
-            let Some(next) = self.edges.get(&(node, byte)) else {
+        let mut rest = literal.as_bytes();
+        while let Some(first) = rest.first() {
+            visit(&self.nodes[node].open);
+            let Some(edge) = self.edges.get(&(node, *first)) else {
                 return;
             };
-            node = *next;
-            visit(&self.nodes[node].open);
+            let shared = common_start(edge.label, rest);
+            rest = &rest[shared..];
+            if shared < edge.label.len() {
+                // The template ends in the edge, or another path starts there.
+                if rest.is_empty() && kind == PathKind::Constrained {
+                    let under = &self.nodes[edge.to];
+                    visit(&under.open);
+                    visit(&under.exact);
+                    visit(&under.below);
+                }
+                return;
+            }
+            node = edge.to;
         }
+        visit(&self.nodes[node].open);
         if matches!(kind, PathKind::Exact | PathKind::Constrained) {
             visit(&self.nodes[node].exact);
         }
@@ -6899,13 +6966,13 @@ impl PathTrie {
 
 /// The tries of one set of records, one for all methods and one for each method.
 #[derive(Default)]
-struct MethodTries {
-    all: PathTrie,
-    by_method: HashMap<String, PathTrie>,
+struct MethodTries<'p> {
+    all: PathTrie<'p>,
+    by_method: HashMap<String, PathTrie<'p>>,
 }
 
-impl MethodTries {
-    fn insert(&mut self, method: &str, literal: &str, kind: PathKind, index: usize) {
+impl<'p> MethodTries<'p> {
+    fn insert(&mut self, method: &str, literal: &'p str, kind: PathKind, index: usize) {
         self.all.insert(literal, kind, index);
         self.by_method
             .entry(method.to_string())
@@ -7422,5 +7489,104 @@ mod drop_tests {
             }
             drop(top);
         });
+    }
+}
+
+#[cfg(test)]
+mod trie_tests {
+    use super::*;
+
+    /// The rules of the trie without a trie: each template against each other template.
+    #[derive(Default)]
+    struct Plain(Vec<(String, PathKind, usize)>);
+
+    impl Plain {
+        fn matches(&self, literal: &str, kind: PathKind) -> Vec<usize> {
+            let one_or_some = matches!(kind, PathKind::Exact | PathKind::Constrained);
+            self.0
+                .iter()
+                .filter(|(known, known_kind, _)| {
+                    let above = *known_kind != PathKind::Exact && literal.starts_with(known);
+                    let same = *known_kind == PathKind::Exact && literal == known;
+                    let below = known.len() > literal.len() && known.starts_with(literal);
+                    above || (same && one_or_some) || (below && kind == PathKind::Constrained)
+                })
+                .map(|(_, _, index)| *index)
+                .collect()
+        }
+    }
+
+    const KINDS: [PathKind; 4] = [
+        PathKind::Exact,
+        PathKind::Prefix,
+        PathKind::Variable,
+        PathKind::Constrained,
+    ];
+
+    #[test]
+    fn the_path_trie_gives_the_result_of_a_comparison_of_each_pair() {
+        // A fixed sequence, so each run has the same paths.
+        let mut state = 7u64;
+        let mut next = |limit: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) % limit
+        };
+        for _ in 0..60 {
+            let paths: Vec<(String, PathKind)> = (0..40)
+                .map(|_| {
+                    let length = next(9);
+                    let path = (0..length)
+                        .map(|_| if next(2) == 0 { 'a' } else { 'b' })
+                        .collect();
+                    (path, KINDS[next(4) as usize])
+                })
+                .collect();
+            let mut trie = PathTrie::default();
+            let mut plain = Plain::default();
+            for (index, (path, kind)) in paths.iter().enumerate() {
+                trie.insert(path, *kind, index);
+                plain.0.push((path.clone(), *kind, index));
+                if index % 3 == 2 {
+                    let removed = next(plain.0.len() as u64) as usize;
+                    let (path, kind, index) = plain.0.remove(removed);
+                    trie.remove(&paths[index].0, kind, index);
+                    assert_eq!(path, paths[index].0);
+                }
+                for (path, _) in &paths {
+                    for kind in KINDS {
+                        let expected = plain.matches(path, kind);
+                        assert_eq!(trie.overlaps(path, kind), expected.len(), "{path}");
+                        assert_eq!(
+                            trie.earliest(path, kind),
+                            expected.into_iter().min(),
+                            "{path}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_nodes_of_the_path_trie_grow_with_the_routes_and_not_with_the_length_of_the_paths() {
+        let literals: Vec<String> = (0..50)
+            .map(|route| format!("/{}{route}/{}", "p".repeat(2_000), "s".repeat(2_000)))
+            .collect();
+        let mut trie = PathTrie::default();
+        for (index, literal) in literals.iter().enumerate() {
+            trie.insert(literal, PathKind::Exact, index);
+        }
+        assert!(
+            trie.nodes.len() <= 2 * literals.len() + 1,
+            "{} nodes",
+            trie.nodes.len()
+        );
+        let held: usize = trie.nodes.iter().map(|node| node.below.len()).sum();
+        assert!(held <= literals.len() * 4, "{held} indexes");
+        for (index, literal) in literals.iter().enumerate() {
+            assert_eq!(trie.earliest(literal, PathKind::Exact), Some(index));
+        }
     }
 }
