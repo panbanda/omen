@@ -244,7 +244,9 @@ impl GitRepo {
     /// Whether this is a shallow clone, where a valid HEAD coexists with
     /// truncated history.
     pub fn is_shallow(&self) -> bool {
-        self.repo.is_shallow()
+        // An error means that the shallow file cannot be read. The history is then not known
+        // to be complete, and omen must not say that it is.
+        self.repo.is_shallow().unwrap_or(true)
     }
 
     /// Get the current branch name.

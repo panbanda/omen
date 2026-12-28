@@ -185,7 +185,7 @@ pub fn file_digest(path: &Path) -> Result<String> {
 
     let mut hasher = Sha256::new();
     hasher.update(std::fs::read(path)?);
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(crate::core::hex(&hasher.finalize()))
 }
 
 /// Reject fixture paths that could escape the scratch directory.

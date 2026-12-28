@@ -713,7 +713,7 @@ fn get_commit_file_changes(repo: &Repository, commit: &gix::Commit<'_>) -> Resul
                         change_type,
                     });
                 }
-                Ok::<_, std::convert::Infallible>(std::ops::ControlFlow::Continue(()))
+                Ok(std::ops::ControlFlow::Continue(()))
             })
             .map_err(|e| Error::git(format!("{e}")))?;
     } else {
@@ -848,7 +848,7 @@ pub fn get_diff_stats(repo: &Repository, from: &str, to: &str) -> Result<Vec<Fil
                     change_type,
                 });
             }
-            Ok::<_, std::convert::Infallible>(std::ops::ControlFlow::Continue(()))
+            Ok(std::ops::ControlFlow::Continue(()))
         })
         .map_err(|e| Error::git(format!("{e}")))?;
 
@@ -867,7 +867,12 @@ pub fn get_merge_base(repo: &Repository, ref1: &str, ref2: &str) -> Result<Strin
 
     let base = repo
         .merge_base(id1, id2)
-        .map_err(|e| Error::git(format!("Failed to find merge base: {e}")))?;
+        .map_err(|e| Error::git(format!("Failed to find merge base: {e}")))?
+        .ok_or_else(|| {
+            Error::git(format!(
+                "Failed to find merge base: '{ref1}' and '{ref2}' have no common commit"
+            ))
+        })?;
 
     Ok(base.to_string())
 }

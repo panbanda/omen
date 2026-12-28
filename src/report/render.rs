@@ -7,6 +7,7 @@ use std::path::Path;
 
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use minijinja::value::Serde;
 use minijinja::{context, AutoEscape, Environment, Value};
 use pulldown_cmark::{html, Event, Options, Parser};
 
@@ -125,52 +126,52 @@ impl Renderer {
         let tmpl = self.env.get_template("report")?;
         let rendered = tmpl.render(context! {
             ReportCss => Value::from_safe_string(REPORT_CSS.to_string()),
-            Metadata => data.metadata,
-            Score => data.score,
+            Metadata => Serde(data.metadata),
+            Score => Serde(data.score),
             ScoreClass => data.score_class,
-            Complexity => data.complexity,
-            Hotspots => data.hotspots,
-            SATD => data.satd,
-            Churn => data.churn,
-            Ownership => data.ownership,
-            Duplicates => data.duplicates,
-            Cohesion => data.cohesion,
-            Flags => data.flags,
-            Trend => data.trend,
-            Summary => data.summary,
-            HotspotsInsight => data.hotspots_insight,
-            SATDInsight => data.satd_insight,
-            TrendsInsight => data.trends_insight,
-            ChurnInsight => data.churn_insight,
-            DuplicationInsight => data.duplication_insight,
-            ComponentsInsight => data.components_insight,
-            FlagsInsight => data.flags_insight,
-            OwnershipInsight => data.ownership_insight,
-            Temporal => data.temporal,
-            TemporalInsight => data.temporal_insight,
-            Smells => data.smells,
-            SmellsInsight => data.smells_insight,
-            Changes => data.changes,
-            ChangesRows => changes_rows,
-            ChangesGraphJson => changes_graph_json,
-            Stubs => data.stubs,
-            StubsInsight => data.stubs_insight,
-            Security => data.security,
-            SecurityInsight => data.security_insight,
-            SecurityJson => security_json,
-            Graph => data.graph,
-            GraphInsight => data.graph_insight,
-            Tdg => data.tdg,
-            TdgInsight => data.tdg_insight,
-            ComponentTrends => data.component_trends,
-            SATDStats => data.satd_stats,
-            HotspotsTableJson => hotspots_json,
-            SATDTableJson => satd_json,
-            ChurnTableJson => churn_json,
-            CohesionTableJson => cohesion_json,
-            GraphTableJson => graph_json,
-            TdgTableJson => tdg_json,
-            TemporalTableJson => temporal_json,
+            Complexity => Serde(data.complexity),
+            Hotspots => Serde(data.hotspots),
+            SATD => Serde(data.satd),
+            Churn => Serde(data.churn),
+            Ownership => Serde(data.ownership),
+            Duplicates => Serde(data.duplicates),
+            Cohesion => Serde(data.cohesion),
+            Flags => Serde(data.flags),
+            Trend => Serde(data.trend),
+            Summary => Serde(data.summary),
+            HotspotsInsight => Serde(data.hotspots_insight),
+            SATDInsight => Serde(data.satd_insight),
+            TrendsInsight => Serde(data.trends_insight),
+            ChurnInsight => Serde(data.churn_insight),
+            DuplicationInsight => Serde(data.duplication_insight),
+            ComponentsInsight => Serde(data.components_insight),
+            FlagsInsight => Serde(data.flags_insight),
+            OwnershipInsight => Serde(data.ownership_insight),
+            Temporal => Serde(data.temporal),
+            TemporalInsight => Serde(data.temporal_insight),
+            Smells => Serde(data.smells),
+            SmellsInsight => Serde(data.smells_insight),
+            Changes => Serde(data.changes),
+            ChangesRows => Serde(changes_rows),
+            ChangesGraphJson => Serde(changes_graph_json),
+            Stubs => Serde(data.stubs),
+            StubsInsight => Serde(data.stubs_insight),
+            Security => Serde(data.security),
+            SecurityInsight => Serde(data.security_insight),
+            SecurityJson => Serde(security_json),
+            Graph => Serde(data.graph),
+            GraphInsight => Serde(data.graph_insight),
+            Tdg => Serde(data.tdg),
+            TdgInsight => Serde(data.tdg_insight),
+            ComponentTrends => Serde(data.component_trends),
+            SATDStats => Serde(data.satd_stats),
+            HotspotsTableJson => Serde(hotspots_json),
+            SATDTableJson => Serde(satd_json),
+            ChurnTableJson => Serde(churn_json),
+            CohesionTableJson => Serde(cohesion_json),
+            GraphTableJson => Serde(graph_json),
+            TdgTableJson => Serde(tdg_json),
+            TemporalTableJson => Serde(temporal_json),
         })?;
 
         let minified = minify_html_output(rendered.as_bytes());
@@ -970,7 +971,7 @@ fn minify_html_output(input: &[u8]) -> Vec<u8> {
 
 /// Convert rows to a template value for simple-datatables' `data` option.
 fn rows_to_json(rows: &[Vec<String>]) -> Value {
-    Value::from_serialize(rows)
+    Value::from(Serde(rows))
 }
 
 /// Renders an analyst annotation as a verified/unverified badge followed by its

@@ -149,7 +149,7 @@ pub fn digest(value: &Value) -> String {
     let canonical = serde_json::to_string(value).expect("a JSON value always serializes");
     let mut hasher = Sha256::new();
     hasher.update(canonical.as_bytes());
-    format!("{:x}", hasher.finalize())
+    crate::core::hex(&hasher.finalize())
 }
 
 /// Validate and score a registration against its complete set of paired runs.

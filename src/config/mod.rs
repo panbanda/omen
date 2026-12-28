@@ -121,7 +121,7 @@ impl Config {
         }
         Self::extract(
             figment
-                .merge(Toml::file_exact(path))
+                .merge(Toml::file(path).search(false))
                 .merge(Env::prefixed("OMEN_").split("__")),
         )
     }

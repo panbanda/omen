@@ -19,17 +19,22 @@ pub use file_set::FileSet;
 pub use language::Language;
 pub use progress::{create_progress, create_spinner, is_tty, ProgressBuilder, ProgressTracker};
 pub use source_file::SourceFile;
-pub use utils::{is_test_file, percentile};
+pub use utils::{hex, is_test_file, percentile};
 
 #[cfg(test)]
 mod shared_helper_tests {
-    use super::{is_test_file, percentile};
+    use super::{hex, is_test_file, percentile};
     use std::path::Path;
 
     #[test]
     fn test_percentile_uses_rounded_len_minus_one_index() {
         let values: Vec<u32> = (1..=10).collect();
         assert_eq!(percentile(&values, 90.0), 9);
+    }
+
+    #[test]
+    fn test_hex_keeps_the_leading_zero_of_each_byte() {
+        assert_eq!(hex(&[0x00, 0x0f, 0xa0, 0xff]), "000fa0ff");
     }
 
     #[test]

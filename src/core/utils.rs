@@ -50,3 +50,8 @@ pub fn is_test_file(path: impl AsRef<Path>) -> bool {
                 .nth(1)
                 .is_some_and(|segment| segment == "test" || segment == "spec"))
 }
+
+/// The lowercase hexadecimal text of `bytes`, for a digest.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
