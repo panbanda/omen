@@ -18,7 +18,7 @@ use crate::parser::ParseResult;
 
 use super::super::operator::MutationOperator;
 use super::super::Mutant;
-use super::generate_binary_operator_mutants;
+use super::{generate_binary_operator_mutants, operator_changes};
 
 /// BOR (Bitwise Operator Replacement) operator.
 pub struct BitwiseOperator;
@@ -40,7 +40,7 @@ impl MutationOperator for BitwiseOperator {
             self.name(),
             node_types,
             is_bitwise_operator,
-            get_bitwise_replacements,
+            |_, op| operator_changes(get_bitwise_replacements(op)),
         )
     }
 

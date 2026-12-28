@@ -120,7 +120,30 @@ impl Parser {
         })
     }
 
+    /// Parses `content`, which is the source of `original` after `edit`. The
+    /// parser uses the parts of the tree of `original` that did not change, so
+    /// the work does not grow with the size of the file.
+    pub fn parse_edited(
+        &self,
+        original: &ParseResult,
+        content: &[u8],
+        edit: &tree_sitter::InputEdit,
+    ) -> Result<Tree> {
+        let mut tree = Tree::clone(&original.tree);
+        tree.edit(edit);
+        Self::parse_after(content, original.language, &original.path, Some(&tree))
+    }
+
     fn parse_text(content: &[u8], lang: Language, path: &Path) -> Result<Tree> {
+        Self::parse_after(content, lang, path, None)
+    }
+
+    fn parse_after(
+        content: &[u8],
+        lang: Language,
+        path: &Path,
+        earlier: Option<&Tree>,
+    ) -> Result<Tree> {
         let ts_lang = get_tree_sitter_language(lang)?;
         THREAD_PARSERS.with(|parsers| {
             let mut parsers = parsers.borrow_mut();
@@ -130,7 +153,7 @@ impl Parser {
                 p
             });
 
-            parser.parse(content, None).ok_or_else(|| Error::Parse {
+            parser.parse(content, earlier).ok_or_else(|| Error::Parse {
                 path: path.to_path_buf(),
                 message: "Failed to parse file".to_string(),
             })

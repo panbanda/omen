@@ -72,7 +72,28 @@ pub fn mutant_from_node(
     replacement: impl Into<String>,
     description: impl Into<String>,
 ) -> Mutant {
-    let start = node.start_position();
+    mutant_from_nodes(
+        id,
+        path,
+        operator_name,
+        (node, node),
+        original,
+        replacement,
+        description,
+    )
+}
+
+/// Create a `Mutant` that replaces the source from the first node to the last node.
+pub fn mutant_from_nodes(
+    id: String,
+    path: std::path::PathBuf,
+    operator_name: &'static str,
+    (first, last): (&tree_sitter::Node, &tree_sitter::Node),
+    original: impl Into<String>,
+    replacement: impl Into<String>,
+    description: impl Into<String>,
+) -> Mutant {
+    let start = first.start_position();
     Mutant::new(
         id,
         path,
@@ -82,8 +103,37 @@ pub fn mutant_from_node(
         original,
         replacement,
         description,
-        (node.start_byte(), node.end_byte()),
+        (first.start_byte(), last.end_byte()),
     )
+}
+
+/// What a binary operator mutant replaces.
+pub enum BinaryChange {
+    /// Replace the operator token.
+    Operator(String),
+    /// Replace the full expression, for example with a constant.
+    Expression(String),
+}
+
+/// Changes that replace the operator token with each of the given operators.
+pub fn operator_changes(operators: Vec<String>) -> Vec<BinaryChange> {
+    operators.into_iter().map(BinaryChange::Operator).collect()
+}
+
+/// Whether a Bash expression is in `[ ]` or `[[ ]]`, and not in an arithmetic
+/// expression.
+pub fn is_in_bash_test(node: &tree_sitter::Node) -> bool {
+    let mut parent = node.parent();
+    while let Some(node) = parent {
+        match node.kind() {
+            "test_command" => return true,
+            "arithmetic_expansion" | "compound_statement" | "c_style_for_statement" => {
+                return false
+            }
+            _ => parent = node.parent(),
+        }
+    }
+    false
 }
 
 /// Helper function for generating mutants from binary operators.
@@ -92,88 +142,58 @@ pub fn mutant_from_node(
 /// pattern. This function abstracts that pattern so individual operators only provide:
 /// - `node_types`: Which AST node types contain binary operations (varies by language)
 /// - `is_target_operator`: Predicate to identify target operator tokens
-/// - `get_replacements`: Function to get replacement operators
+/// - `get_changes`: Function to get the changes for an expression and its operator
 pub fn generate_binary_operator_mutants<F, G>(
     result: &ParseResult,
     mutant_id_prefix: &str,
     operator_name: &'static str,
     node_types: &[&str],
     is_target_operator: F,
-    get_replacements: G,
+    get_changes: G,
 ) -> Vec<Mutant>
 where
     F: Fn(&str) -> bool,
-    G: Fn(&str) -> Vec<String>,
+    G: Fn(&tree_sitter::Node, &str) -> Vec<BinaryChange>,
 {
-    let mut mutants = Vec::new();
-    let root = result.root_node();
-
     let mut counter = 0;
-    let mut cursor = root.walk();
-
-    loop {
-        let node = cursor.node();
-        let kind = node.kind();
-
-        if node_types.contains(&kind) {
-            // Find the operator child
-            for child in node.children(&mut node.walk()) {
-                if is_target_operator(child.kind()) {
-                    if let Ok(op_text) = child.utf8_text(&result.source) {
-                        let replacements = get_replacements(op_text);
-                        for replacement in replacements {
-                            counter += 1;
-                            let id = format!("{}-{}", mutant_id_prefix, counter);
-                            // When the replacement is a constant (e.g. `true` or
-                            // `false`), the byte range must cover the entire parent
-                            // binary expression, not just the operator token.
-                            let is_whole_expr_replacement = !is_target_operator(&replacement);
-                            let (range_node, original, desc) = if is_whole_expr_replacement {
-                                let expr_text = node.utf8_text(&result.source).unwrap_or(op_text);
-                                (
-                                    node,
-                                    expr_text,
-                                    format!("Replace `{}` with {}", expr_text, replacement),
-                                )
-                            } else {
-                                (
-                                    child,
-                                    op_text,
-                                    format!("Replace {} with {}", op_text, replacement),
-                                )
-                            };
-                            let start = range_node.start_position();
-                            mutants.push(Mutant::new(
-                                id,
-                                result.path.clone(),
-                                operator_name,
-                                (start.row + 1) as u32,
-                                (start.column + 1) as u32,
-                                original,
-                                replacement.clone(),
-                                desc,
-                                (range_node.start_byte(), range_node.end_byte()),
-                            ));
-                        }
+    walk_and_collect_mutants(result, |node| {
+        let mut mutants = Vec::new();
+        if !node_types.contains(&node.kind()) {
+            return mutants;
+        }
+        for child in node.children(&mut node.walk()) {
+            if !is_target_operator(child.kind()) {
+                continue;
+            }
+            let Ok(op_text) = child.utf8_text(&result.source) else {
+                continue;
+            };
+            for change in get_changes(&node, op_text) {
+                let (range_node, original, replacement, description) = match change {
+                    BinaryChange::Operator(replacement) => {
+                        let description = format!("Replace {op_text} with {replacement}");
+                        (child, op_text, replacement, description)
                     }
-                }
+                    BinaryChange::Expression(replacement) => {
+                        let text = node.utf8_text(&result.source).unwrap_or(op_text);
+                        let description = format!("Replace `{text}` with {replacement}");
+                        (node, text, replacement, description)
+                    }
+                };
+                counter += 1;
+                mutants.push(mutant_from_node(
+                    format!("{mutant_id_prefix}-{counter}"),
+                    result.path.clone(),
+                    operator_name,
+                    &range_node,
+                    original,
+                    replacement,
+                    description,
+                ));
             }
         }
-
-        // Tree traversal
-        if cursor.goto_first_child() {
-            continue;
-        }
-
-        loop {
-            if cursor.goto_next_sibling() {
-                break;
-            }
-            if !cursor.goto_parent() {
-                return mutants;
-            }
-        }
-    }
+        mutants
+    })
 }
 
 /// Walk the AST and collect mutants by calling a visitor on each node.
@@ -266,6 +286,51 @@ pub fn register_ruby_operators(registry: &mut OperatorRegistry) {
     registry.register(Box::new(RubySymbolOperator));
 }
 
+/// The tables of node kinds of the operators, with the name of each table.
+#[cfg(test)]
+pub(crate) fn node_kind_tables(
+    lang: crate::core::Language,
+) -> Vec<(&'static str, Vec<&'static str>)> {
+    vec![
+        (
+            "mutation_literal",
+            literal::get_literal_node_types(lang).to_vec(),
+        ),
+        (
+            "mutation_boolean",
+            literal::get_boolean_node_types(lang).to_vec(),
+        ),
+        (
+            "mutation_unary",
+            unary::get_unary_expression_types(lang).to_vec(),
+        ),
+        (
+            "mutation_subscript",
+            vec![boundary::subscript_expression_type(lang)],
+        ),
+        (
+            "mutation_assignment",
+            assignment::get_assignment_expression_types(lang).to_vec(),
+        ),
+        (
+            "mutation_statement",
+            statement::get_statement_node_types(lang).to_vec(),
+        ),
+        (
+            "mutation_statement_parent",
+            statement::get_statement_parent_types(lang).to_vec(),
+        ),
+        (
+            "mutation_control_flow",
+            statement::get_control_flow_node_types(lang).to_vec(),
+        ),
+        (
+            "mutation_return",
+            return_value::get_return_node_types(lang).to_vec(),
+        ),
+    ]
+}
+
 /// Create a registry optimized for fast execution.
 ///
 /// Uses only the most effective operators and excludes those that tend
@@ -334,7 +399,7 @@ mod tests {
             "TEST",
             &["binary_expression"],
             |kind| matches!(kind, "+" | "-" | "*"),
-            |_op| vec!["-".to_string(), "*".to_string()],
+            |_, _| operator_changes(vec!["-".to_string(), "*".to_string()]),
         );
 
         assert_eq!(mutants.len(), 2);
@@ -357,7 +422,7 @@ mod tests {
             "TEST",
             &["binary_expression"],
             |kind| kind == "+",
-            |_op| vec!["-".to_string()],
+            |_, _| operator_changes(vec!["-".to_string()]),
         );
 
         assert!(mutants.is_empty());
@@ -374,7 +439,7 @@ mod tests {
             "TEST",
             &["binary_expression"],
             |kind| matches!(kind, "+" | "-"),
-            |_op| vec!["-".to_string()],
+            |_, _| operator_changes(vec!["-".to_string()]),
         );
 
         let mut ids: Vec<_> = mutants.iter().map(|m| &m.id).collect();
@@ -395,7 +460,7 @@ mod tests {
             "TEST",
             &["binary_expression"],
             |kind| matches!(kind, "+" | "-"),
-            |_op| vec!["-".to_string()],
+            |_, _| operator_changes(vec!["-".to_string()]),
         );
 
         assert!(!mutants.is_empty());

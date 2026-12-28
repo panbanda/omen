@@ -68,12 +68,16 @@ pub fn run(
         s.set_message(format!("Analyzing {} files...", file_set.len()));
     }
 
-    // Parse operators
     let operators: Vec<String> = args
         .operators
-        .split(',')
-        .map(|s| s.trim().to_uppercase())
+        .iter()
+        .map(|name| name.trim().to_string())
         .collect();
+    let mode = match args.mode {
+        crate::cli::MutationMode::All => mutation::MutationMode::All,
+        crate::cli::MutationMode::Fast => mutation::MutationMode::Fast,
+        crate::cli::MutationMode::Thorough => mutation::MutationMode::Thorough,
+    };
 
     // Build analyzer. Note: the gate threshold is intentionally
     // *not* wired through `mutation::Analyzer::min_score` here (that would
@@ -82,6 +86,7 @@ pub fn run(
     // the threshold itself below, after the report has been emitted.
     let mut analyzer = mutation::Analyzer::new()
         .operators(operators)
+        .mode(mode)
         .test_command(args.test_command.clone())
         .timeout(args.timeout)
         .dry_run(args.dry_run)

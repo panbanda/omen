@@ -776,9 +776,12 @@ pub struct MutationArgs {
     #[arg(long, default_value = "30")]
     pub timeout: u64,
 
-    /// Mutation operators to use (comma-separated: CRR,ROR,AOR)
-    #[arg(long, default_value = "CRR,ROR,AOR")]
-    pub operators: String,
+    /// Mutation operators to use (comma-separated). They replace the operators
+    /// of the mode. The names are CRR, ROR, AOR, COR, UOR, BVO, BOR, ASR, SDL,
+    /// RVR, RustOption, RustResult, RustBorrow, GER, GNR, TER, TOR, PIR, PCR,
+    /// RNR, and RSM.
+    #[arg(long, value_delimiter = ',', num_args = 1)]
+    pub operators: Vec<String>,
 
     #[command(flatten)]
     pub gate: GateArgs,
@@ -803,7 +806,8 @@ pub struct MutationArgs {
     #[arg(long)]
     pub skip_equivalent: bool,
 
-    /// Mutation mode: all, fast, thorough
+    /// The operators of the run: all (CRR, ROR, AOR), fast (ROR, AOR), or
+    /// thorough (each operator)
     #[arg(long, value_enum, default_value = "all")]
     pub mode: MutationMode,
 
@@ -832,11 +836,11 @@ pub struct MutationArgs {
 #[derive(Clone, Copy, Debug, ValueEnum)]
 #[cfg(feature = "mutation")]
 pub enum MutationMode {
-    /// All operators, all mutants
+    /// The default operators: CRR, ROR, and AOR
     All,
-    /// Skip equivalent, limit per-location
+    /// ROR and AOR
     Fast,
-    /// All + language-specific operators
+    /// Each operator, also the operators for one language
     Thorough,
 }
 
@@ -1917,7 +1921,8 @@ mod tests {
     fn test_mutation_defaults() {
         let args = parse_mutation_args(&["omen", "mutation"]);
         assert_eq!(args.timeout, 30);
-        assert_eq!(args.operators, "CRR,ROR,AOR");
+        // The mode selects the operators.
+        assert!(args.operators.is_empty());
         assert!((args.min_score - 0.8).abs() < 0.001);
         assert!(!args.dry_run);
         assert!(args.coverage.is_none());
@@ -1955,7 +1960,7 @@ mod tests {
     fn test_mutation_operators() {
         assert_eq!(
             parse_mutation_args(&["omen", "mutation", "--operators", "CRR,ROR"]).operators,
-            "CRR,ROR"
+            ["CRR", "ROR"]
         );
     }
 

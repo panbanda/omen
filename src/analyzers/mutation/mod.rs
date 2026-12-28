@@ -67,18 +67,18 @@ use crate::core::{AnalysisContext, Analyzer as AnalyzerTrait, Error, Result};
 /// Mutation testing mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MutationMode {
-    /// All operators, all mutants.
+    /// The default operators: CRR, ROR, and AOR.
     #[default]
     All,
-    /// Skip equivalent, limit per-location.
+    /// ROR and AOR.
     Fast,
-    /// All + language-specific operators.
+    /// Each operator, also the operators for one language.
     Thorough,
 }
 
 /// Mutation testing analyzer.
 pub struct Analyzer {
-    /// Enabled operator names.
+    /// Enabled operator names. If the list is empty, the mode selects the operators.
     operators: Vec<String>,
     /// Test command to run.
     test_command: Option<String>,
@@ -118,7 +118,7 @@ impl Analyzer {
     /// Create a new mutation testing analyzer.
     pub fn new() -> Self {
         Self {
-            operators: vec!["CRR".to_string(), "ROR".to_string(), "AOR".to_string()],
+            operators: Vec::new(),
             test_command: None,
             timeout_secs: 30,
             dry_run: false,
@@ -135,7 +135,7 @@ impl Analyzer {
         }
     }
 
-    /// Set the enabled operators.
+    /// Set the enabled operators. They replace the operators of the mode.
     pub fn operators(mut self, operators: Vec<String>) -> Self {
         self.operators = operators;
         self
@@ -220,8 +220,18 @@ impl Analyzer {
         self
     }
 
+    /// The generator with the named operators. Without names, the mode selects
+    /// the operators.
+    fn generator(&self) -> Result<MutantGenerator> {
+        let operators = if self.operators.is_empty() {
+            self.get_registry().into_operators()
+        } else {
+            full_registry().select(&self.operators)?
+        };
+        Ok(MutantGenerator::new(operators))
+    }
+
     /// Get the appropriate registry based on mutation mode.
-    #[allow(dead_code)]
     fn get_registry(&self) -> OperatorRegistry {
         match self.mode {
             MutationMode::All => default_registry(),
@@ -245,25 +255,7 @@ impl Analyzer {
     pub fn generate_only(&self, ctx: &AnalysisContext<'_>) -> Result<Analysis> {
         let start = Instant::now();
 
-        // Build operator list
-        let registry = default_registry();
-        let operator_names: Vec<&str> = self.operators.iter().map(|s| s.as_str()).collect();
-        let operators = registry.get_by_names(&operator_names);
-
-        let generator = MutantGenerator::new(
-            operators
-                .into_iter()
-                .map(|op| -> Box<dyn MutationOperator> {
-                    match op.name() {
-                        "CRR" => Box::new(LiteralOperator),
-                        "ROR" => Box::new(RelationalOperator),
-                        "AOR" => Box::new(ArithmeticOperator),
-                        _ => Box::new(LiteralOperator), // Fallback
-                    }
-                })
-                .collect(),
-        );
-
+        let generator = self.generator()?;
         let total_files = ctx.files.len();
         let counter = Arc::new(AtomicUsize::new(0));
 
@@ -369,24 +361,7 @@ impl AnalyzerTrait for Analyzer {
                 Error::analysis("Could not detect test command. Please provide --test-command")
             })?;
 
-        // Build operator list
-        let registry = default_registry();
-        let operator_names: Vec<&str> = self.operators.iter().map(|s| s.as_str()).collect();
-        let operators = registry.get_by_names(&operator_names);
-
-        let generator = MutantGenerator::new(
-            operators
-                .into_iter()
-                .map(|op| -> Box<dyn MutationOperator> {
-                    match op.name() {
-                        "CRR" => Box::new(LiteralOperator),
-                        "ROR" => Box::new(RelationalOperator),
-                        "AOR" => Box::new(ArithmeticOperator),
-                        _ => Box::new(LiteralOperator),
-                    }
-                })
-                .collect(),
-        );
+        let generator = self.generator()?;
 
         let executor_config = ExecutorConfig::with_command(&test_cmd)
             .timeout(self.timeout_secs)
@@ -913,6 +888,53 @@ mod tests {
         let analyzer = Analyzer::new().mode(MutationMode::Thorough);
         let registry = analyzer.get_registry();
         assert!(registry.operators().len() >= 3);
+    }
+
+    /// The names of the operators that give a mutant in a dry run.
+    fn operators_of_dry_run(source: &str, analyzer: Analyzer) -> Result<Vec<String>> {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("m.go"), source).unwrap();
+        let files = FileSet::from_path_default(temp.path()).unwrap();
+        let config = crate::config::Config::default();
+        let ctx = AnalysisContext::new(&files, &config, Some(temp.path()));
+        let report = analyzer.dry_run(true).allow_dirty(true).analyze(&ctx)?;
+        let mut names: Vec<String> = report.summary.by_operator.into_keys().collect();
+        names.sort();
+        Ok(names)
+    }
+
+    const GO_SOURCE: &str = "package demo\n\nfunc Allowed(admin, active bool) bool {\n\tif !active {\n\t\treturn false\n\t}\n\treturn admin && active\n}\n\nfunc Add(a, b int) int {\n\ttotal := a - 7\n\ttotal += b\n\treturn total\n}\n";
+
+    #[test]
+    fn test_the_named_operators_give_the_mutants() {
+        for name in ["COR", "UOR", "SDL", "RVR", "ASR", "AOR", "CRR"] {
+            let analyzer = Analyzer::new().operators(vec![name.to_string()]);
+            let found = operators_of_dry_run(GO_SOURCE, analyzer).unwrap();
+            assert_eq!(found, [name]);
+        }
+    }
+
+    #[test]
+    fn test_the_mode_selects_the_operators_without_names() {
+        let of_mode = |mode| operators_of_dry_run(GO_SOURCE, Analyzer::new().mode(mode)).unwrap();
+
+        assert_eq!(of_mode(MutationMode::All), ["AOR", "CRR"]);
+        assert_eq!(of_mode(MutationMode::Fast), ["AOR"]);
+        assert_eq!(
+            of_mode(MutationMode::Thorough),
+            ["AOR", "ASR", "COR", "CRR", "RVR", "SDL", "UOR"]
+        );
+    }
+
+    #[test]
+    fn test_an_unknown_operator_is_an_error() {
+        let analyzer = Analyzer::new().operators(vec!["CRR".to_string(), "BOGUS".to_string()]);
+
+        let error = operators_of_dry_run(GO_SOURCE, analyzer)
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("`BOGUS`"), "{error}");
     }
 
     #[test]

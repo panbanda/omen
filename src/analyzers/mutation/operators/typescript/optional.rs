@@ -1,7 +1,7 @@
 //! TypeScript-specific optional chaining and nullish coalescing mutation operators.
 //!
 //! This operator mutates TypeScript/JavaScript optional operators:
-//! - `?.` -> `.` (remove optional chaining)
+//! - `a?.b` -> `a.b`, `a?.[i]` -> `a[i]`, `f?.()` -> `f()` (remove optional chaining)
 //! - `??` -> `||` (nullish coalescing to logical or)
 //! - `x!` -> `x` (remove non-null assertion)
 
@@ -9,7 +9,7 @@ use crate::core::Language;
 use crate::parser::ParseResult;
 
 use crate::analyzers::mutation::operator::MutationOperator;
-use crate::analyzers::mutation::operators::walk_and_collect_mutants;
+use crate::analyzers::mutation::operators::{mutant_from_node, walk_and_collect_mutants};
 use crate::analyzers::mutation::Mutant;
 
 /// TOR (TypeScript Optional Replacement) operator.
@@ -29,7 +29,7 @@ impl MutationOperator for TypeScriptOptionalOperator {
     fn generate_mutants(&self, result: &ParseResult, mutant_id_prefix: &str) -> Vec<Mutant> {
         let mut counter = 0;
         walk_and_collect_mutants(result, |node| match node.kind() {
-            "optional_chain_expression" | "member_expression" => self
+            "?." => self
                 .try_mutate_optional_chain(&node, result, mutant_id_prefix, &mut counter)
                 .map(|m| vec![m])
                 .unwrap_or_default(),
@@ -54,7 +54,7 @@ impl MutationOperator for TypeScriptOptionalOperator {
 }
 
 impl TypeScriptOptionalOperator {
-    /// Try to mutate optional chaining: `?.` -> `.`
+    /// Try to mutate the token of an optional chain.
     fn try_mutate_optional_chain(
         &self,
         node: &tree_sitter::Node<'_>,
@@ -62,38 +62,21 @@ impl TypeScriptOptionalOperator {
         prefix: &str,
         counter: &mut u32,
     ) -> Option<Mutant> {
-        let node_text = node.utf8_text(&result.source).ok()?;
-
-        // Look for ?. in the expression
-        if !node_text.contains("?.") {
-            return None;
-        }
-
-        // Find the position of ?. in the source
-        let node_start = node.start_byte();
-        let node_end = node.end_byte();
-        let source_slice = &result.source[node_start..node_end];
-
-        // Find ?. position within the node
-        let opt_chain_pos = source_slice.windows(2).position(|w| w == b"?.")?;
-
-        let chain_start = node_start + opt_chain_pos;
-        let chain_end = chain_start + 2;
+        // An index and a call have no `.` without the chain.
+        let parent = node.parent()?;
+        let is_member =
+            parent.kind() == "optional_chain" && parent.parent()?.kind() == "member_expression";
+        let replacement = if is_member { "." } else { "" };
 
         *counter += 1;
-        let id = format!("{}-{}", prefix, counter);
-        let start = node.start_position();
-
-        Some(Mutant::new(
-            id,
+        Some(mutant_from_node(
+            format!("{prefix}-{counter}"),
             result.path.clone(),
             self.name(),
-            (start.row + 1) as u32,
-            (start.column + opt_chain_pos + 1) as u32,
+            node,
             "?.",
-            ".",
-            "Remove optional chaining: ?. -> .",
-            (chain_start, chain_end),
+            replacement,
+            format!("Remove optional chaining: ?. -> {replacement}"),
         ))
     }
 

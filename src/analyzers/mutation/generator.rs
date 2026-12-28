@@ -3,8 +3,10 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use bstr::ByteSlice;
+
 use crate::core::{Language, Result};
-use crate::parser::{ParseResult, Parser};
+use crate::parser::{walk_preorder, ParseResult, Parser, Walk};
 
 use super::operator::MutationOperator;
 use super::Mutant;
@@ -56,12 +58,37 @@ impl MutantGenerator {
 
         for operator in &self.operators {
             if operator.supports_language(result.language) {
+                // Each operator counts from one, so the name of the operator
+                // is a part of the identifier.
+                let prefix = format!("{prefix}-{}", operator.name());
                 let mutants = operator.generate_mutants(result, &prefix);
                 all_mutants.extend(mutants);
             }
         }
 
-        deduplicate_mutants(all_mutants)
+        self.keep_different_programs(result, all_mutants)
+    }
+
+    /// Removes a mutant that does not change the source, a mutant that gives
+    /// the same source as an earlier mutant, and a mutant that adds a syntax
+    /// error. No test finds a syntax error: the program does not start, and
+    /// the test command fails for each such mutant.
+    fn keep_different_programs(&self, result: &ParseResult, mutants: Vec<Mutant>) -> Vec<Mutant> {
+        let syntax_errors = count_syntax_errors(result.root_node());
+        let mut seen = HashSet::from([xxhash_rust::xxh3::xxh3_128(&result.source)]);
+        mutants
+            .into_iter()
+            .filter(|mutant| {
+                let content = mutant.apply(&result.source);
+                if !seen.insert(xxhash_rust::xxh3::xxh3_128(&content)) {
+                    return false;
+                }
+                let edit = input_edit(mutant, &result.source, &content);
+                self.parser
+                    .parse_edited(result, &content, &edit)
+                    .is_ok_and(|tree| count_syntax_errors(tree.root_node()) <= syntax_errors)
+            })
+            .collect()
     }
 
     /// Get the operators used by this generator.
@@ -85,20 +112,41 @@ fn generate_mutant_prefix(result: &ParseResult) -> String {
     format!("{}-{:x}", filename, hash & 0xFFFF)
 }
 
-/// Remove duplicate mutants (same location and replacement).
-fn deduplicate_mutants(mutants: Vec<Mutant>) -> Vec<Mutant> {
-    let mut seen = HashSet::new();
-    let mut result = Vec::with_capacity(mutants.len());
-
-    for mutant in mutants {
-        // Key is (byte_range, replacement)
-        let key = (mutant.byte_range, mutant.replacement.clone());
-        if seen.insert(key) {
-            result.push(mutant);
+/// The number of errors, and of nodes that the parser added, below `root`.
+fn count_syntax_errors(root: tree_sitter::Node<'_>) -> usize {
+    let mut count = 0;
+    walk_preorder(root, |node| {
+        if node.is_error() || node.is_missing() {
+            count += 1;
         }
-    }
+        if node.has_error() {
+            Walk::Children
+        } else {
+            Walk::SkipChildren
+        }
+    });
+    count
+}
 
-    result
+/// The edit that changes `source` into `content`, for the parser.
+fn input_edit(mutant: &Mutant, source: &[u8], content: &[u8]) -> tree_sitter::InputEdit {
+    let (start_byte, old_end_byte) = mutant.byte_range;
+    let new_end_byte = start_byte + mutant.replacement.len();
+    tree_sitter::InputEdit {
+        start_byte,
+        old_end_byte,
+        new_end_byte,
+        start_position: point_at(source, start_byte),
+        old_end_position: point_at(source, old_end_byte),
+        new_end_position: point_at(content, new_end_byte),
+    }
+}
+
+/// The row and the column of a byte. Both start at zero, and the column is in bytes.
+fn point_at(source: &[u8], byte: usize) -> tree_sitter::Point {
+    let before = &source[..byte];
+    let line_start = before.rfind_byte(b'\n').map_or(0, |position| position + 1);
+    tree_sitter::Point::new(before.find_iter(b"\n").count(), byte - line_start)
 }
 
 /// Filter mutants based on line range.
@@ -196,14 +244,63 @@ mod tests {
 
     #[test]
     fn test_deduplicate_mutants() {
+        let code = b"const X: i32 = 42;";
+        let parsed = Parser::new()
+            .parse(code, Language::Rust, Path::new("test.rs"))
+            .unwrap();
+        let mutant = |id, original, replacement, range| {
+            Mutant::new(
+                id,
+                "test.rs",
+                "CRR",
+                1,
+                1,
+                original,
+                replacement,
+                "desc",
+                range,
+            )
+        };
         let mutants = vec![
-            Mutant::new("1", "test.rs", "CRR", 1, 1, "42", "0", "desc", (0, 2)),
-            Mutant::new("2", "test.rs", "CRR", 1, 1, "42", "0", "desc", (0, 2)), // Duplicate
-            Mutant::new("3", "test.rs", "CRR", 1, 1, "42", "1", "desc", (0, 2)), // Different replacement
+            mutant("1", "42", "0", (15, 17)),
+            mutant("2", "42", "0", (15, 17)),   // Duplicate
+            mutant("3", "42;", "0;", (15, 18)), // Different range, the same source
+            mutant("4", "42", "42", (15, 17)),  // No change
+            mutant("5", "42", "1", (15, 17)),   // Different replacement
         ];
 
-        let deduped = deduplicate_mutants(mutants);
-        assert_eq!(deduped.len(), 2);
+        let kept = create_generator().keep_different_programs(&parsed, mutants);
+
+        let ids: Vec<&str> = kept.iter().map(|mutant| mutant.id.as_str()).collect();
+        assert_eq!(ids, ["1", "5"]);
+    }
+
+    #[test]
+    fn test_a_mutant_with_a_syntax_error_is_not_a_mutant() {
+        let code = b"def f(x):\n    if x:\n        return 1\n    return 2\n";
+        let parsed = Parser::new()
+            .parse(code, Language::Python, Path::new("test.py"))
+            .unwrap();
+        let start = code.find(b"x:").unwrap();
+        let mutant = |id, replacement| {
+            Mutant::new(
+                id,
+                "test.py",
+                "CRR",
+                2,
+                8,
+                "x",
+                replacement,
+                "desc",
+                (start, start + 1),
+            )
+        };
+
+        let kept = create_generator()
+            .keep_different_programs(&parsed, vec![mutant("1", "x ="), mutant("2", "not x")]);
+
+        let ids: Vec<&str> = kept.iter().map(|mutant| mutant.id.as_str()).collect();
+        assert_eq!(ids, ["2"]);
     }
 
     #[test]

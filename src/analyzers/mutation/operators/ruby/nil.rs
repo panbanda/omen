@@ -2,8 +2,7 @@
 //!
 //! This operator mutates Ruby nil-related patterns:
 //! - `nil` -> `false`, `0`, `""`
-//! - `x.nil?` -> `true`, `false`
-//! - `x || default` -> `x`
+//! - `x.nil?` -> `true`
 //! - `x&.method` -> `x.method` (safe navigation removal)
 //!
 //! Kill probability estimate: ~70-80%
@@ -12,7 +11,7 @@ use crate::core::Language;
 use crate::parser::ParseResult;
 
 use crate::analyzers::mutation::operator::MutationOperator;
-use crate::analyzers::mutation::operators::walk_and_collect_mutants;
+use crate::analyzers::mutation::operators::{mutant_from_node, walk_and_collect_mutants};
 use crate::analyzers::mutation::Mutant;
 
 /// RNR (Ruby Nil Replacement) operator.
@@ -34,7 +33,7 @@ impl MutationOperator for RubyNilOperator {
         walk_and_collect_mutants(result, |node| {
             let mut mutants = Vec::new();
             match node.kind() {
-                "nil" => {
+                "nil" if node.is_named() => {
                     mutants.extend(self.mutate_nil(&node, result, mutant_id_prefix, &mut counter));
                 }
                 "call" => {
@@ -49,13 +48,6 @@ impl MutationOperator for RubyNilOperator {
                         mutant_id_prefix,
                         &mut counter,
                     ) {
-                        mutants.push(m);
-                    }
-                }
-                "method_call" => {
-                    if let Some(m) =
-                        self.try_mutate_nil_check(&node, result, mutant_id_prefix, &mut counter)
-                    {
                         mutants.push(m);
                     }
                 }
@@ -114,33 +106,21 @@ impl RubyNilOperator {
     ) -> Option<Mutant> {
         let node_text = node.utf8_text(&result.source).ok()?;
 
-        if !node_text.ends_with(".nil?") && !node_text.contains(".nil?") {
+        let method = node.child_by_field_name("method")?;
+        if method.utf8_text(&result.source).ok()? != "nil?" {
             return None;
         }
 
-        // Find the .nil? part
-        if let Some(pos) = node_text.find(".nil?") {
-            let receiver = &node_text[..pos];
-
-            *counter += 1;
-            let id = format!("{}-{}", prefix, counter);
-            let start = node.start_position();
-
-            // Replace x.nil? with true (always nil)
-            Some(Mutant::new(
-                id,
-                result.path.clone(),
-                self.name(),
-                (start.row + 1) as u32,
-                (start.column + 1) as u32,
-                node_text,
-                "true",
-                format!("Replace {}.nil? with true", receiver),
-                (node.start_byte(), node.end_byte()),
-            ))
-        } else {
-            None
-        }
+        *counter += 1;
+        Some(mutant_from_node(
+            format!("{prefix}-{counter}"),
+            result.path.clone(),
+            self.name(),
+            node,
+            node_text,
+            "true",
+            format!("Replace {node_text} with true"),
+        ))
     }
 
     /// Try to mutate safe navigation operator (&.).
@@ -151,29 +131,19 @@ impl RubyNilOperator {
         prefix: &str,
         counter: &mut u32,
     ) -> Option<Mutant> {
-        let node_text = node.utf8_text(&result.source).ok()?;
-
-        if !node_text.contains("&.") {
-            return None;
-        }
-
-        // Replace &. with . (remove safe navigation)
-        let replacement = node_text.replace("&.", ".");
+        let token = node
+            .children(&mut node.walk())
+            .find(|child| child.kind() == "&.")?;
 
         *counter += 1;
-        let id = format!("{}-{}", prefix, counter);
-        let start = node.start_position();
-
-        Some(Mutant::new(
-            id,
+        Some(mutant_from_node(
+            format!("{prefix}-{counter}"),
             result.path.clone(),
             self.name(),
-            (start.row + 1) as u32,
-            (start.column + 1) as u32,
-            node_text,
-            replacement.clone(),
-            "Remove safe navigation operator (&. -> .)".to_string(),
-            (node.start_byte(), node.end_byte()),
+            &token,
+            "&.",
+            ".",
+            "Remove safe navigation operator (&. -> .)",
         ))
     }
 }

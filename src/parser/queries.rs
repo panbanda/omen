@@ -448,10 +448,12 @@ pub fn get_binary_expression_types(lang: Language) -> &'static [&'static str] {
 /// Get node types for boolean/logical expressions.
 ///
 /// Used by COR mutation operator. Differs from `get_binary_expression_types`
-/// because Python uses `boolean_operator` for `and`/`or` rather than `binary_operator`.
+/// because Python uses `boolean_operator` for `and`/`or` rather than `binary_operator`,
+/// and Bash uses `list` for commands that `&&` or `||` joins.
 pub fn get_boolean_expression_types(lang: Language) -> &'static [&'static str] {
     match lang {
         Language::Python => &["boolean_operator"],
+        Language::Bash => &["binary_expression", "list"],
         _ => get_binary_expression_types(lang),
     }
 }

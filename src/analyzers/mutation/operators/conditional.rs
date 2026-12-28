@@ -15,7 +15,7 @@ use crate::parser::ParseResult;
 
 use super::super::operator::MutationOperator;
 use super::super::Mutant;
-use super::generate_binary_operator_mutants;
+use super::{generate_binary_operator_mutants, is_in_bash_test, BinaryChange};
 
 /// COR (Conditional Operator Replacement) operator.
 ///
@@ -40,7 +40,21 @@ impl MutationOperator for ConditionalOperator {
             self.name(),
             node_types,
             |kind| is_conditional_operator(kind, lang),
-            |op| get_conditional_replacements(op, lang),
+            |node, op| {
+                let mut replacements = get_conditional_replacements(op, lang).into_iter();
+                let mut changes: Vec<BinaryChange> = replacements
+                    .next()
+                    .map(BinaryChange::Operator)
+                    .into_iter()
+                    .collect();
+                changes.extend(replacements.map(|constant| {
+                    BinaryChange::Expression(match lang {
+                        Language::Bash => bash_constant(node, &constant),
+                        _ => constant,
+                    })
+                }));
+                changes
+            },
         )
     }
 
@@ -53,16 +67,18 @@ impl MutationOperator for ConditionalOperator {
 fn is_conditional_operator(kind: &str, lang: Language) -> bool {
     match lang {
         Language::Python => matches!(kind, "and" | "or"),
+        Language::Ruby | Language::Php | Language::Cpp => {
+            matches!(kind, "&&" | "||" | "and" | "or")
+        }
         _ => matches!(kind, "&&" | "||"),
     }
 }
 
-/// Get replacement operators for a conditional operator.
+/// Get the opposite operator, then the constant for the full expression.
 fn get_conditional_replacements(op: &str, lang: Language) -> Vec<String> {
     match op {
-        "&&" => vec!["||".to_string(), "true".to_string()],
-        "||" => vec!["&&".to_string(), "false".to_string()],
-        // Python uses 'and'/'or' keywords
+        "&&" => vec!["||".to_string(), get_true_literal(lang).to_string()],
+        "||" => vec!["&&".to_string(), get_false_literal(lang).to_string()],
         "and" => vec!["or".to_string(), get_true_literal(lang).to_string()],
         "or" => vec!["and".to_string(), get_false_literal(lang).to_string()],
         _ => Vec::new(),
@@ -73,7 +89,8 @@ fn get_conditional_replacements(op: &str, lang: Language) -> Vec<String> {
 fn get_true_literal(lang: Language) -> &'static str {
     match lang {
         Language::Python => "True",
-        Language::Ruby => "true",
+        // `true` is not a word of C before C23 without a header.
+        Language::C => "1",
         _ => "true",
     }
 }
@@ -82,9 +99,28 @@ fn get_true_literal(lang: Language) -> &'static str {
 fn get_false_literal(lang: Language) -> &'static str {
     match lang {
         Language::Python => "False",
-        Language::Ruby => "false",
+        Language::C => "0",
         _ => "false",
     }
+}
+
+/// The constant as a Bash command, as a test, or as an arithmetic expression.
+fn bash_constant(node: &tree_sitter::Node, constant: &str) -> String {
+    let is_true = constant == "true";
+    let text = if node.kind() == "list" {
+        constant
+    } else if is_in_bash_test(node) {
+        if is_true {
+            "1 = 1"
+        } else {
+            "1 = 0"
+        }
+    } else if is_true {
+        "1"
+    } else {
+        "0"
+    };
+    text.to_string()
 }
 
 #[cfg(test)]
