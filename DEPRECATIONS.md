@@ -56,6 +56,51 @@ new behaviour, and the necessary change in a client.
 |---|---|---|---|
 | A Go function literal that a declaration of more than one name binds, as in `f, g := func() {}, func(t *testing.T) {}` or `var f, g = ...` | The span started at the name. It contained the later names and the earlier literals, and the signature of `g` was `g := func() {}, func(t *testing.T)`. | The span is the literal alone. The signature of `g` is `func(t *testing.T)`, and `start_line` and the source are those of the literal. This changes `outline`, `symbol`, and each other output that gives the signature or the range of a symbol. A declaration of one name keeps the span from the name. The keys do not change. | Read the name from `name`, not from `signature`. |
 
+### Values that omen did not obey
+
+| Area | 5.1.0 | Now | Change in a client |
+|---|---|---|---|
+| A pattern of `--glob`, `--exclude`, or the `exclude` key that is not a glob | The pattern had no effect. | An error that names the flag or the key and the pattern, and the exit status 1. | Correct the pattern. |
+| `duplicates.min_similarity` out of 0.0 to 1.0, and `score.min` out of 0 to 100 | Each value was accepted. | A configuration error. | Correct the value. |
+| `score --fail-under`, `complexity --max-cyclomatic`, and `complexity --max-cognitive` without a gate | No effect and no message. | No effect, and a warning on stderr. | Add `--gate warn` or `--gate error`. |
+| `--changed-since` with `-p` on a directory of a repository, or with a file name that is not ASCII | The changed files were not found, thus the report was empty and its gate passed. | The command analyzes the changed files. | None. |
+| `--ref`, `diff`, and the gate of `security` with `-p` on a directory of a repository | A git error. | `--ref` and the gate of `security` read that directory. `diff` reads the full repository. | None. |
+
+### SARIF has only findings
+
+| Area | 5.1.0 | Now | Change in a client |
+|---|---|---|---|
+| `-f sarif` | One result for each JSON object with a file, also for a metric or a symbol, with the line 1 when it had none. | One result for each finding. A command without findings gives no results and a note on stderr. | None. |
+| `-f sarif complexity` | One result for each function. | One result for each function above a limit. The message gives the value and the limit. | Set the limits with `--max-cyclomatic` and `--max-cognitive`. |
+| `-f sarif clones`, `smells`, and `flags` | Results without a correct place. | The first place of a clone, with the second place in `relatedLocations`. Each component of a smell. Each reference to a flag. | None. |
+| `artifactLocation.uri` | The path of the file. | A URI reference: a space is `%20`. | Decode the URI. |
+
+### Search
+
+| Area | 5.1.0 | Now | Change in a client |
+|---|---|---|---|
+| `search query --include-project` with a path that is not a directory, or a project without an index | The search ignored the project, or made an empty index in it. | An error that names the path. | Run `omen -p <project> search index` first. |
+| `search query --files` with `--include-project` | No effect. | The filter applies to each project. A `[label] ` before the path selects one project. | None. |
+| MCP `search` with `include_projects` | A project without an index gave no results. | The tool updates the index of each project before the search. | None. |
+| Result of `search` | `query`, `total_symbols`, and `results`. | Also `root`, the absolute path of the project. | None, unless the client rejects unknown keys. |
+
+### The MCP connection
+
+| Area | 5.1.0 | Now | Change in a client |
+|---|---|---|---|
+| `ping` | An unknown method. | An empty result, also during a call. | None. |
+| `protocolVersion` of `initialize` | Always `2025-11-25`. | The version that the client requests, when the server obeys it. | None. |
+| `notifications/cancelled` | No effect. | The server gives no answer for the request and starts the next one. | Do not wait for an answer after a cancellation. |
+
+### Library
+
+| Area | 5.1.0 | Now | Change in a client |
+|---|---|---|---|
+| `FileSet::filter_by_glob` and `FileSet::exclude_by_glob` | They gave a `FileSet`. | They give a `Result<FileSet>`. | Handle the error. |
+| `semantic::multi_repo::multi_repo_search`, `semantic::search::deduplicate_chunks` | Public functions. | Removed. | Use `multi_repo::Projects` and `search::ranked_definitions`. |
+| `McpServer::run_stdio` | It borrowed the server. | It takes the server. | None. |
+| `SearchOutput::new` | `query`, `total_symbols`, and `results`. | Also the root of the project. | Send the root. |
+
 ## Removed in 5.0
 
 Omen 5.0 removed each item in this section. There is no alias and no shim.

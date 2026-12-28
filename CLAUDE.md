@@ -156,6 +156,9 @@ Top-level commands (flat structure):
 - Validation: the server validates each call against the tool specification. Each input schema has `additionalProperties: false`. A missing, invalid, or unknown argument is an error (`missing_argument`, `invalid_argument`, `unknown_argument`). The server does not replace an incorrect value with a default. One call reports all its problems.
 - Errors: a JSON-RPC error object is only for a protocol fault (parse error, unknown method, unknown tool). Each other failure is a tool result with `isError: true` and `{"error": {"code", "message", "param", "expected", "received", "suggestions", "next"}}`. The other codes are `not_found`, `ambiguous`, `path_outside_root`, `git_unavailable`, and `internal`.
 - Envelope: each tool gives `tool`, `total_items`, `returned`, `offset`, `has_more`, `next_offset`, `truncated`, and `result`. Each tool has `limit` (default 50) and `offset`, but not `task_context`, which has a byte budget. The JSON is compact.
+- Transport: `src/mcp/stdio.rs` reads stdin on one thread and runs one tool call at a time on a different thread. Thus `ping` gets its answer during a call, `notifications/cancelled` stops the wait for a call, and the server exits during a call when the client goes away. Stdout holds only JSON-RPC messages; logs go to stderr.
+
+**SARIF** (`src/output/sarif.rs`): a result is a finding, not each row with a file. `FINDING_LISTS` has the lists that hold findings. To give the findings of a new analyzer, add its list there.
 
 ### Report System
 
