@@ -1471,14 +1471,15 @@ impl<'a> Context<'a> {
     /// not track values, and a library call such as `once.Do(f)` or `sort.Sort(v)` can call a
     /// value of the file back.
     fn reference_key<'n>(&self, node: Node<'n>, names: &Names<'a>) -> Option<RefKey<'a>> {
-        let text = self.text(node);
+        // Only a name reads its text: the text of each level of a deep expression is as long as
+        // the levels in it.
         let known = |key: &RefKey<'a>| names.spans.contains_key(key);
         match node.kind() {
             "identifier" if !self.is_go_local(node) => [REF_FUNCTION, REF_VARIABLE]
                 .into_iter()
-                .map(|kind| (kind, text))
+                .map(|kind| (kind, self.text(node)))
                 .find(known),
-            "field_identifier" => Some((REF_METHOD, text)).filter(known),
+            "field_identifier" => Some((REF_METHOD, self.text(node))).filter(known),
             "call_expression" => {
                 let mut callee = node.child_by_field_name("function")?;
                 while callee.kind() == "parenthesized_expression" {
