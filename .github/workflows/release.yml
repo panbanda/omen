@@ -142,7 +142,7 @@ jobs:
         if: matrix.target != 'x86_64-apple-darwin'
         run: target/${{ matrix.target }}/release/omen --version
 
-      - name: Run the binary on the oldest supported distributions
+      - name: Run the binary on older distributions
         if: matrix.glibc
         run: |
           for image in debian:12 ubuntu:22.04; do
@@ -268,7 +268,7 @@ jobs:
             desc "Multi-language code analysis CLI"
             homepage "https://github.com/${SOURCE_REPOSITORY}"
             version "${VERSION}"
-            license "MIT"
+            license "Apache-2.0"
 
             on_macos do
               if Hardware::CPU.arm?

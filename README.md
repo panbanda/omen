@@ -472,14 +472,13 @@ Omen uses git blame to calculate:
 - **Primary owner** - Who wrote most of the code
 - **Ownership ratio** - What percentage one person owns
 - **Contributor count** - How many people have touched the file
-- **Bus factor** - Number of major contributors (>5% of code)
+- **Bus factor** - The smallest number of contributors that together own 50% of the lines
 
-| Ownership Ratio | Risk Level  | What it means             |
-| --------------- | ----------- | ------------------------- |
-| > 90%           | High risk   | Single point of failure   |
-| 70-90%          | Medium risk | Limited knowledge sharing |
-| 50-70%          | Low risk    | Healthy distribution      |
-| < 50%           | Very low    | Broad ownership           |
+| Ownership of the file                                             | Risk Level | What it means             |
+| ----------------------------------------------------------------- | ---------- | ------------------------- |
+| One contributor, or one contributor owns 80% or more              | High       | Single point of failure   |
+| Two contributors, or one contributor owns 60% or more             | Medium     | Limited knowledge sharing |
+| Three or more contributors, and each contributor owns less than 60% | Low        | Healthy distribution      |
 
 **Why it matters:** [Bird et al. (2011)](https://ieeexplore.ieee.org/document/6032488) found that code with many minor contributors has more bugs than code with clear ownership, but code owned by a single person creates organizational risk. The sweet spot is 2-4 significant contributors per module. [Nagappan et al. (2008)](https://www.microsoft.com/en-us/research/publication/the-influence-of-organizational-structure-on-software-quality/) showed that organizational metrics (like ownership) predict defects better than code metrics alone.
 
@@ -782,12 +781,12 @@ omen mutation --mode thorough
 
 # Fast mode (excludes operators that produce more equivalent mutants)
 omen mutation --mode fast
+
 # Use only the named operators
 omen mutation --operators COR,SDL
 
 # Give the test command and the build command
 omen mutation --test-command "cargo test --lib" --build-command "cargo test --lib --no-run"
-
 
 # Run with coverage data to skip untested code
 omen mutation --coverage coverage.json
@@ -913,6 +912,7 @@ Omen includes a Model Context Protocol (MCP) server that exposes all analyzers a
 - `get_symbol` - Source, signature, location, relationships, and complexity for one symbol
 - `task_context` - Bounded context for one definition, with a byte budget
 - `impact` - Transitive caller/callee blast-radius analysis
+- `security` - Sinks, entry points, and the paths between them
 
 The server validates the arguments of each call against the input schema of the tool. An unknown argument, a value of the wrong type, a value out of its bounds, and a value that is not in its enum are errors. The server does not replace an incorrect value with a default.
 
@@ -1009,7 +1009,7 @@ omen score -p ./service -f json
 omen deadcode --cargo-check
 ```
 
-The top-level commands are `complexity`, `satd`, `stubs`, `deadcode`, `churn`, `clones`, `defect`, `changes`, `diff`, `tdg`, `graph`, `hotspot`, `temporal`, `ownership`, `cohesion`, `repomap`, `smells`, `flags`, `score`, `mcp`, `all`, `context`, `report`, `search`, `mutation`, `outline`, `impact`, and `symbol`. Run `omen <command> --help` for that command's current options.
+The top-level commands are `complexity`, `satd`, `stubs`, `deadcode`, `churn`, `clones`, `defect`, `changes`, `diff`, `tdg`, `graph`, `hotspot`, `temporal`, `ownership`, `cohesion`, `repomap`, `smells`, `flags`, `score`, `mcp`, `all`, `context`, `report`, `search`, `mutation`, `outline`, `impact`, `symbol`, `security`, `eval`, and `benchmark`. Run `omen <command> --help` for that command's current options.
 
 ## Remote Repository Scanning
 
@@ -1072,7 +1072,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: panbanda/omen@omen-v4.26.1
+      - uses: panbanda/omen@omen-v5.1.0 # x-release-please-version
         id: omen
         with:
           version: latest
@@ -1098,7 +1098,7 @@ jobs:
 > `fetch-depth: 0` is required because history-based analysis needs complete git history. `pull-requests: write` is required when `comment` is enabled, and `issues: write` is required when `label` is enabled. Workflows that disable those features can omit the corresponding write permissions.
 
 > [!NOTE]
-> Pin the action to a release tag (the latest is [`omen-v4.26.1`](https://github.com/panbanda/omen/releases/latest)) and bump it as new releases ship. The `version: latest` input above controls which omen **binary** the action downloads and is independent of the action tag.
+> Pin the action to a release tag (the latest is [`omen-v5.1.0`](https://github.com/panbanda/omen/releases/latest)) and bump it as new releases ship. The `version: latest` input above controls which omen **binary** the action downloads and is independent of the action tag. <!-- x-release-please-version -->
 
 ### Inputs
 

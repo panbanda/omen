@@ -453,7 +453,7 @@ runs:
             complexity: {
               threshold: 80,
               label: 'Complexity',
-              command: 'omen complexity --sort cyclomatic',
+              command: 'omen complexity --top 20',
               advice: 'Focus on functions with cyclomatic complexity > 10. Extract helper functions, replace nested conditionals with early returns, and use polymorphism instead of switch statements.',
             },
             duplication: {
@@ -465,19 +465,19 @@ runs:
             cohesion: {
               threshold: 80,
               label: 'Cohesion',
-              command: 'omen cohesion --sort lcom',
+              command: 'omen cohesion --top 20',
               advice: 'Classes with high LCOM (Lack of Cohesion) are doing too many unrelated things. Split them into focused classes where methods share instance variables.',
             },
             tdg: {
               threshold: 75,
               label: 'TDG',
-              command: 'omen tdg --sort score',
+              command: 'omen tdg --top 20',
               advice: 'Files with low TDG scores have compounding debt across multiple dimensions. Focus on files graded D or F -- they accumulate complexity, duplication, and coupling simultaneously.',
             },
             satd: {
               threshold: 80,
               label: 'Known Debt (SATD)',
-              command: 'omen satd --sort severity',
+              command: 'omen satd --top 20',
               advice: 'Resolve high-severity items first (FIXME, BUG, SECURITY). Low-severity TODOs can be batch-addressed. Remove stale debt items that are no longer relevant.',
             },
             coupling: {

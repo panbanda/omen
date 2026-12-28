@@ -373,7 +373,10 @@ fn calculate_bus_factor(contributor_lines: &HashMap<String, u32>) -> usize {
         return 0;
     }
 
-    let total: u32 = contributor_lines.values().sum();
+    let total: u64 = contributor_lines
+        .values()
+        .map(|lines| u64::from(*lines))
+        .sum();
     if total == 0 {
         return 0;
     }
@@ -383,11 +386,10 @@ fn calculate_bus_factor(contributor_lines: &HashMap<String, u32>) -> usize {
     sorted.sort_by(|a, b| b.1.cmp(a.1));
 
     // Count how many needed to reach 50%
-    let threshold = total / 2;
-    let mut accumulated = 0u32;
+    let mut accumulated = 0u64;
     for (i, (_, lines)) in sorted.iter().enumerate() {
-        accumulated += *lines;
-        if accumulated >= threshold {
+        accumulated += u64::from(**lines);
+        if accumulated * 2 >= total {
             return i + 1;
         }
     }
@@ -692,6 +694,15 @@ mod tests {
         contributors.insert("Bob".to_string(), 35);
         contributors.insert("Carol".to_string(), 25);
         // 50 lines needed, Alice (40) + Bob (35) covers it
+        assert_eq!(calculate_bus_factor(&contributors), 2);
+    }
+
+    #[test]
+    fn test_bus_factor_of_an_odd_number_of_lines() {
+        let contributors = [("Alice", 2), ("Bob", 2), ("Carol", 1)]
+            .map(|(name, lines)| (name.to_string(), lines))
+            .into();
+        // Two of five lines are less than 50%.
         assert_eq!(calculate_bus_factor(&contributors), 2);
     }
 

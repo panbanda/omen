@@ -152,8 +152,8 @@ fn parse_line_porcelain(
 }
 
 impl BlameInfo {
-    /// Calculate the bus factor (number of significant contributors).
-    pub fn bus_factor(&self) -> usize {
+    /// The number of authors that own more than 5% of the lines.
+    pub fn significant_contributors(&self) -> usize {
         self.authors
             .values()
             .filter(|stats| stats.percentage > 5.0)
@@ -215,18 +215,18 @@ mod tests {
     }
 
     #[test]
-    fn test_bus_factor_empty() {
+    fn test_significant_contributors_empty() {
         let info = BlameInfo {
             path: "test.rs".to_string(),
             total_lines: 0,
             authors: HashMap::new(),
             boundary_lines: 0,
         };
-        assert_eq!(info.bus_factor(), 0);
+        assert_eq!(info.significant_contributors(), 0);
     }
 
     #[test]
-    fn test_bus_factor_with_authors() {
+    fn test_significant_contributors_with_authors() {
         let mut authors = HashMap::new();
         authors.insert(
             "Alice".to_string(),
@@ -263,7 +263,7 @@ mod tests {
             boundary_lines: 0,
         };
 
-        assert_eq!(info.bus_factor(), 2); // Alice and Bob have >5%
+        assert_eq!(info.significant_contributors(), 2); // Alice and Bob have >5%
     }
 
     #[test]
