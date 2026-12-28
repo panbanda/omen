@@ -4,8 +4,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use petgraph::algo::tarjan_scc;
 use petgraph::graph::{DiGraph, NodeIndex};
+
+use crate::index::graph::strongly_connected_components;
 
 pub(super) struct Condensed {
     /// The component of each node.
@@ -33,7 +34,10 @@ impl Condensed {
         }
         let mut component = vec![0; edges.len()];
         let mut members = Vec::new();
-        for (index, nodes) in tarjan_scc(&graph).into_iter().enumerate() {
+        for (index, nodes) in strongly_connected_components(&graph)
+            .into_iter()
+            .enumerate()
+        {
             let mut nodes: Vec<usize> = nodes.into_iter().map(NodeIndex::index).collect();
             nodes.sort_unstable();
             for node in &nodes {
@@ -269,5 +273,21 @@ mod region_tests {
         );
         reads.sort_unstable();
         assert_eq!(reads, [0, 1]);
+    }
+
+    /// A recursive search of the components overflows the stack on this graph.
+    #[test]
+    fn a_long_chain_of_nodes_is_condensed_on_a_small_stack() {
+        use crate::parser::deep::{on_small_stack, LARGE_DEPTH};
+        on_small_stack(|| {
+            let edges: Vec<Vec<usize>> = (0..LARGE_DEPTH)
+                .map(|node| (node + 1..(node + 2).min(LARGE_DEPTH)).collect())
+                .collect();
+            let graph = Condensed::new(&edges);
+            assert_eq!(graph.size(), 2 * LARGE_DEPTH - 1);
+            let last = graph.component(LARGE_DEPTH - 1);
+            let found = graph.reaching([last], &mut usize::MAX.clone()).unwrap();
+            assert_eq!(found.len(), LARGE_DEPTH);
+        });
     }
 }
