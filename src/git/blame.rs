@@ -37,6 +37,16 @@ pub struct AuthorStats {
     pub last_commit: i64,
 }
 
+/// Gives an error if the `git` program cannot start. An analyzer that blames
+/// many files ignores the error of one file, thus it must do this check first.
+pub fn check_git_program() -> Result<()> {
+    std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .map(|_| ())
+        .map_err(|error| Error::git(format!("Failed to run git: {error}")))
+}
+
 /// Get blame information for a file using git CLI (fast path).
 ///
 /// Uses `git blame --line-porcelain` which is much faster than gix's pure-Rust

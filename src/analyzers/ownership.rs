@@ -77,6 +77,7 @@ impl Analyzer {
 
     /// Analyzes ownership in a repository.
     pub fn analyze_repo(&self, repo_path: &Path) -> Result<Analysis> {
+        crate::git::check_git_program()?;
         let git_repo = GitRepo::open(repo_path)?;
 
         // Collect all files
@@ -265,6 +266,7 @@ impl AnalyzerTrait for Analyzer {
         let git_path = ctx
             .git_path
             .ok_or_else(|| Error::git("Ownership analysis requires git history"))?;
+        crate::git::check_git_program()?;
 
         // Use ctx.files (already filtered to source files) instead of walking all files
         let files: Vec<_> = ctx.files.iter().collect();

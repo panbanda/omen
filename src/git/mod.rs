@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::{Error, Result};
 
-pub use blame::BlameInfo;
+pub use blame::{check_git_program, BlameInfo};
 pub use log::{
     is_since_all, parse_since_to_days, since_to_days, ChangeType, Commit, CommitStats, FileChange,
     FileChurnEntry,

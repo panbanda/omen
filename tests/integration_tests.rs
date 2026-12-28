@@ -3743,3 +3743,20 @@ fn test_mutation_interrupt_at_the_end_of_a_test_command_exits_130() {
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), "");
 }
+
+/// Without the `git` program, the analysis has no data. An empty report would
+/// say that the repository has no owner.
+#[cfg(unix)]
+#[test]
+fn test_a_history_command_without_the_git_program_is_an_error() {
+    let repository = write_path_fixture();
+    let empty = TempDir::new().unwrap();
+    for command in ["ownership", "churn"] {
+        omen()
+            .env("PATH", empty.path())
+            .args(["-p", repository.path().to_str().unwrap(), command])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("Failed to run git"));
+    }
+}

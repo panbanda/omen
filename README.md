@@ -949,11 +949,11 @@ docker run --rm -v "$(pwd):/repo" ghcr.io/panbanda/omen:latest -p /repo complexi
 docker run --rm -v "$(pwd):/repo" ghcr.io/panbanda/omen:latest -p /repo score
 ```
 
-Multi-arch images are available for `linux/amd64` and `linux/arm64`.
+Multi-arch images are available for `linux/amd64` and `linux/arm64`. The image contains `git`, which the history analyzers need.
 
 ### Download Binary
 
-Download pre-built binaries from the [releases page](https://github.com/panbanda/omen/releases).
+Download pre-built binaries from the [releases page](https://github.com/panbanda/omen/releases). The Linux binaries need glibc 2.28 or later, for example Debian 10, Ubuntu 20.04, or RHEL 8.
 
 ### Build from Source
 
