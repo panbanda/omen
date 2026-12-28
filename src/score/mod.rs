@@ -1294,9 +1294,9 @@ mod tests {
 
     #[test]
     fn test_calculate_churn_score_low() {
-        use chrono::Utc;
+        use jiff::Timestamp;
         let result = crate::analyzers::churn::Analysis {
-            generated_at: Utc::now(),
+            generated_at: Timestamp::now(),
             period_days: Some(30),
             churn_window: None,
             repository_root: ".".to_string(),
@@ -1324,9 +1324,9 @@ mod tests {
 
     #[test]
     fn test_calculate_churn_score_medium() {
-        use chrono::Utc;
+        use jiff::Timestamp;
         let result = crate::analyzers::churn::Analysis {
-            generated_at: Utc::now(),
+            generated_at: Timestamp::now(),
             period_days: Some(30),
             churn_window: None,
             repository_root: ".".to_string(),
@@ -1354,9 +1354,9 @@ mod tests {
 
     #[test]
     fn test_calculate_churn_score_high() {
-        use chrono::Utc;
+        use jiff::Timestamp;
         let result = crate::analyzers::churn::Analysis {
-            generated_at: Utc::now(),
+            generated_at: Timestamp::now(),
             period_days: Some(30),
             churn_window: None,
             repository_root: ".".to_string(),

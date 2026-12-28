@@ -8,14 +8,16 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use chrono::Utc;
+use jiff::Timestamp;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use streaming_iterator::StreamingIterator;
 use tree_sitter::{Query, QueryCursor};
 
 use crate::config::CustomProvider;
-use crate::core::{AnalysisContext, Analyzer as AnalyzerTrait, Language, Result};
+use crate::core::{
+    full_days, rfc3339, AnalysisContext, Analyzer as AnalyzerTrait, Language, Result,
+};
 use crate::parser::{get_tree_sitter_language, Parser};
 
 /// Feature flags analyzer configuration.
@@ -666,7 +668,7 @@ impl Analyzer {
         let summary = calculate_summary(&flags);
 
         Ok(Analysis {
-            generated_at: Utc::now().to_rfc3339(),
+            generated_at: rfc3339(Timestamp::now()),
             flags,
             stale_count: summary.stale_flags,
             summary,
@@ -731,18 +733,18 @@ fn calculate_staleness_from_flag_timestamps(
 ) -> (Option<String>, Option<String>, u32, bool) {
     let (first_ts, last_ts) = timestamps.get(key).copied().unwrap_or((None, None));
 
-    let first_seen = first_ts.and_then(|ts| chrono::TimeZone::timestamp_opt(&Utc, ts, 0).single());
-    let last_seen = last_ts.and_then(|ts| chrono::TimeZone::timestamp_opt(&Utc, ts, 0).single());
+    let first_seen = first_ts.and_then(|ts| Timestamp::from_second(ts).ok());
+    let last_seen = last_ts.and_then(|ts| Timestamp::from_second(ts).ok());
 
     let age_days = first_seen
-        .map(|fs| (Utc::now() - fs).num_days().max(0) as u32)
+        .map(|fs| full_days(fs, Timestamp::now()).max(0) as u32)
         .unwrap_or(0);
 
     let stale = age_days > expected_ttl_days;
 
     (
-        first_seen.map(|t| t.to_rfc3339()),
-        last_seen.map(|t| t.to_rfc3339()),
+        first_seen.map(rfc3339),
+        last_seen.map(rfc3339),
         age_days,
         stale,
     )
@@ -814,6 +816,21 @@ mod tests {
         let config = AppConfig::default();
         let file_set = FileSet::from_path(path, &config).unwrap();
         (file_set, config)
+    }
+
+    #[test]
+    fn the_dates_of_a_flag_keep_a_numeric_utc_offset() {
+        let day = 86_400;
+        let dates = HashMap::from([("flag".to_string(), (Some(0), Some(19_000 * day + 5)))]);
+        let (first, last, age, stale) =
+            calculate_staleness_from_flag_timestamps(&dates, "flag", 14);
+        assert_eq!(first.as_deref(), Some("1970-01-01T00:00:00+00:00"));
+        assert_eq!(last.as_deref(), Some("2022-01-08T00:00:05+00:00"));
+        assert!(age > 19_000 && stale);
+        assert_eq!(
+            calculate_staleness_from_flag_timestamps(&dates, "other", 14),
+            (None, None, 0, false)
+        );
     }
 
     #[test]

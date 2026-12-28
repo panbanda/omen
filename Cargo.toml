@@ -91,7 +91,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 regex = "1.13"
 
 # Date/time
-chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
+jiff = { version = "1.1", default-features = false, features = ["std", "serde"] }
 
 # HTML report templating
 minijinja = { version = "3.1", features = ["builtins", "serde"] }

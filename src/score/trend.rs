@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use rayon::prelude::*;
 
 use crate::cli::TrendPeriod;
@@ -35,7 +35,7 @@ pub fn analyze_trend(
     let Some(anchor) = repo.head_commit_time()? else {
         return Ok(TrendData::default());
     };
-    let Some(anchor) = DateTime::from_timestamp(anchor, 0) else {
+    let Ok(anchor) = Timestamp::from_second(anchor) else {
         return Ok(TrendData::default());
     };
 
@@ -59,7 +59,7 @@ pub fn analyze_trend(
     };
 
     // Build list of commits to analyze at each sample point
-    let mut sample_commits: Vec<(DateTime<Utc>, String)> = Vec::new();
+    let mut sample_commits: Vec<(Timestamp, String)> = Vec::new();
 
     for sample_time in sample_times(window_start, window_end, samples, period) {
         if let Some(commit) = find_commit_at_time(&commits, sample_time) {
@@ -106,7 +106,7 @@ pub fn analyze_trend(
 fn analyze_commits_parallel(
     path: &Path,
     config: &Config,
-    sample_commits: &[(DateTime<Utc>, String)],
+    sample_commits: &[(Timestamp, String)],
     all_commits: &[Commit],
 ) -> Result<Vec<TrendPoint>> {
     if sample_commits.is_empty() {
@@ -128,9 +128,9 @@ fn analyze_commits_parallel(
             let start = if i == 0 {
                 0
             } else {
-                sample_commits[i - 1].0.timestamp()
+                sample_commits[i - 1].0.as_second()
             };
-            (start, time.timestamp())
+            (start, time.as_second())
         })
         .collect();
 
@@ -155,7 +155,7 @@ fn analyze_commits_parallel(
             let notable = collect_commits_in_range(all_commits, window_start, window_end);
 
             Some(TrendPoint {
-                date: time.format("%Y-%m-%d").to_string(),
+                date: time.strftime("%Y-%m-%d").to_string(),
                 score: result.overall_score as i32,
                 components: result
                     .components
@@ -179,7 +179,7 @@ fn analyze_commits_parallel(
 fn analyze_commits_sequential(
     path: &Path,
     config: &Config,
-    sample_commits: &[(DateTime<Utc>, String)],
+    sample_commits: &[(Timestamp, String)],
     all_commits: &[Commit],
 ) -> Result<Vec<TrendPoint>> {
     let mut points = Vec::new();
@@ -188,9 +188,9 @@ fn analyze_commits_sequential(
     for (time, sha) in sample_commits {
         if let Ok(tree_source) = TreeSource::new(path, sha) {
             if let Ok(score_data) = analyze_at_tree(&tree_source, config) {
-                let notable = collect_commits_in_range(all_commits, prev_ts, time.timestamp());
+                let notable = collect_commits_in_range(all_commits, prev_ts, time.as_second());
                 points.push(TrendPoint {
-                    date: time.format("%Y-%m-%d").to_string(),
+                    date: time.strftime("%Y-%m-%d").to_string(),
                     score: score_data.overall_score as i32,
                     components: score_data
                         .components
@@ -199,7 +199,7 @@ fn analyze_commits_sequential(
                         .collect(),
                     notable_commits: notable,
                 });
-                prev_ts = time.timestamp();
+                prev_ts = time.as_second();
             }
         }
     }
@@ -227,14 +227,14 @@ pub fn default_sample_count(days: f64) -> usize {
 /// a phantom final point dated today.
 fn trend_window(
     commits: &[Commit],
-    since: DateTime<Utc>,
-    anchor: DateTime<Utc>,
-) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    since: Timestamp,
+    anchor: Timestamp,
+) -> Option<(Timestamp, Timestamp)> {
     let first = commits.iter().map(|c| c.commit_time).min()?;
     let last = commits.iter().map(|c| c.commit_time).max()?;
 
-    let start = DateTime::from_timestamp(first, 0)?.max(since);
-    let end = DateTime::from_timestamp(last, 0)?.min(anchor);
+    let start = Timestamp::from_second(first).ok()?.max(since);
+    let end = Timestamp::from_second(last).ok()?.min(anchor);
 
     if end < start {
         return None;
@@ -250,12 +250,12 @@ fn trend_window(
 /// drift the final point away from `end`. Without one, points are spaced by the
 /// requested period, with `end` always included as the final point.
 fn sample_times(
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
+    start: Timestamp,
+    end: Timestamp,
     samples: Option<usize>,
     period: TrendPeriod,
-) -> Vec<DateTime<Utc>> {
-    let total_seconds = (end - start).num_seconds();
+) -> Vec<Timestamp> {
+    let total_seconds = end.duration_since(start).as_secs();
     if total_seconds <= 0 {
         return vec![start];
     }
@@ -267,21 +267,25 @@ fn sample_times(
         }
         let n = n as i64;
         return (0..n)
-            .map(|i| start + Duration::seconds(total_seconds * i / (n - 1)))
+            .map(|i| start + SignedDuration::from_secs(total_seconds * i / (n - 1)))
             .collect();
     }
 
     let interval = match period {
-        TrendPeriod::Daily => Duration::days(1),
-        TrendPeriod::Weekly => Duration::days(7),
-        TrendPeriod::Monthly => Duration::days(30),
+        TrendPeriod::Daily => day_span(1),
+        TrendPeriod::Weekly => day_span(7),
+        TrendPeriod::Monthly => day_span(30),
     };
 
     let mut times = Vec::new();
     let mut current = start;
     while current < end {
         times.push(current);
-        current += interval;
+        // The next point can be after the last date that a timestamp holds.
+        let Ok(next) = current.checked_add(interval) else {
+            break;
+        };
+        current = next;
     }
     times.push(end);
     times
@@ -289,28 +293,33 @@ fn sample_times(
 
 /// The start of a `--since` window. The shared parser of the git module reads the value, so a
 /// window has the same meaning here as in the other commands.
-fn parse_since_to_datetime(since: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>> {
+fn parse_since_to_datetime(since: &str, now: Timestamp) -> Result<Timestamp> {
     let days = crate::git::since_to_days(since)
         .map_err(|error| Error::config(format!("Invalid since value: {error}")))?;
     if days == u32::MAX {
         return Ok(since_all_start());
     }
     Ok(now
-        .checked_sub_signed(Duration::days(i64::from(days)))
-        .unwrap_or_else(since_all_start))
+        .checked_sub(day_span(i64::from(days)))
+        .unwrap_or_else(|_| since_all_start()))
+}
+
+/// `count` days of 24 hours.
+fn day_span(count: i64) -> SignedDuration {
+    SignedDuration::from_hours(count * 24)
 }
 
 /// The start of a window that covers any repository.
-fn since_all_start() -> DateTime<Utc> {
-    DateTime::UNIX_EPOCH
+fn since_all_start() -> Timestamp {
+    Timestamp::UNIX_EPOCH
 }
 
 /// Find the commit closest to the given time.
 fn find_commit_at_time(
     commits: &[crate::git::Commit],
-    target: DateTime<Utc>,
+    target: Timestamp,
 ) -> Option<&crate::git::Commit> {
-    let target_ts = target.timestamp();
+    let target_ts = target.as_second();
 
     // Committer time, matching the window bounds: a rebase can move an author
     // date far out of order and select the wrong tree.
@@ -468,47 +477,47 @@ mod tests {
 
     #[test]
     fn test_parse_since_days() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let result = parse_since_to_datetime("30d", now).unwrap();
-        let expected = now - Duration::days(30);
-        assert!((result.timestamp() - expected.timestamp()).abs() < 1);
+        let expected = now - day_span(30);
+        assert!((result.as_second() - expected.as_second()).abs() < 1);
     }
 
     #[test]
     fn test_parse_since_weeks() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let result = parse_since_to_datetime("2w", now).unwrap();
-        let expected = now - Duration::weeks(2);
-        assert!((result.timestamp() - expected.timestamp()).abs() < 1);
+        let expected = now - day_span(14);
+        assert!((result.as_second() - expected.as_second()).abs() < 1);
     }
 
     #[test]
     fn test_parse_since_months() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let result = parse_since_to_datetime("3m", now).unwrap();
-        let expected = now - Duration::days(90);
-        assert!((result.timestamp() - expected.timestamp()).abs() < 1);
+        let expected = now - day_span(90);
+        assert!((result.as_second() - expected.as_second()).abs() < 1);
     }
 
     #[test]
     fn test_parse_since_years() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let result = parse_since_to_datetime("1y", now).unwrap();
-        let expected = now - Duration::days(365);
-        assert!((result.timestamp() - expected.timestamp()).abs() < 1);
+        let expected = now - day_span(365);
+        assert!((result.as_second() - expected.as_second()).abs() < 1);
     }
 
     #[test]
     fn test_parse_since_all() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let result = parse_since_to_datetime("all", now).unwrap();
         // Should return epoch (Unix timestamp 0)
-        assert_eq!(result.timestamp(), 0);
+        assert_eq!(result.as_second(), 0);
     }
 
     #[test]
     fn test_a_window_beyond_the_date_range_is_all_the_history() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         for since in [
             "4294967295d",
             "99999999999999d",
@@ -521,13 +530,13 @@ mod tests {
         ] {
             let result = parse_since_to_datetime(since, now)
                 .unwrap_or_else(|error| panic!("{since}: {error}"));
-            assert_eq!(result.timestamp(), 0, "{since}");
+            assert_eq!(result.as_second(), 0, "{since}");
         }
     }
 
     #[test]
     fn test_a_negative_window_is_an_error() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         for since in ["-9223372036854775808d", "-1d", "-30d"] {
             assert!(parse_since_to_datetime(since, now).is_err(), "{since}");
         }
@@ -535,22 +544,22 @@ mod tests {
 
     #[test]
     fn test_trend_and_churn_read_a_window_in_the_same_way() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         for since in ["30d", "2w", "3m", "1y", "all", "18446744073709551615d"] {
             let days = crate::git::since_to_days(since).expect("a window");
             let start = parse_since_to_datetime(since, now).expect("a window");
             let expected = if days == u32::MAX {
                 0
             } else {
-                (now - Duration::days(i64::from(days))).timestamp()
+                (now - day_span(i64::from(days))).as_second()
             };
-            assert!((start.timestamp() - expected).abs() < 1, "{since}");
+            assert!((start.as_second() - expected).abs() < 1, "{since}");
         }
     }
 
     #[test]
     fn test_parse_since_invalid() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let result = parse_since_to_datetime("invalid", now);
         assert!(result.is_err());
     }
@@ -825,11 +834,11 @@ fn complex(x: i32) -> i32 {
 
         // "since all" starts at the epoch; the window must start at the first
         // commit and end at the last commit, not at wall-clock now.
-        let epoch = DateTime::from_timestamp(0, 0).unwrap();
-        let now = DateTime::from_timestamp(400 * day, 0).unwrap();
+        let epoch = Timestamp::from_second(0).unwrap();
+        let now = Timestamp::from_second(400 * day).unwrap();
         let (start, end) = trend_window(&commits, epoch, now).unwrap();
-        assert_eq!(start.timestamp(), 10 * day);
-        assert_eq!(end.timestamp(), 100 * day);
+        assert_eq!(start.as_second(), 10 * day);
+        assert_eq!(end.as_second(), 100 * day);
     }
 
     #[test]
@@ -840,24 +849,24 @@ fn complex(x: i32) -> i32 {
             commit_at("oldest", 10 * day),
         ];
 
-        let since = DateTime::from_timestamp(40 * day, 0).unwrap();
-        let now = DateTime::from_timestamp(400 * day, 0).unwrap();
+        let since = Timestamp::from_second(40 * day).unwrap();
+        let now = Timestamp::from_second(400 * day).unwrap();
         let (start, end) = trend_window(&commits, since, now).unwrap();
-        assert_eq!(start.timestamp(), 40 * day);
-        assert_eq!(end.timestamp(), 100 * day);
+        assert_eq!(start.as_second(), 40 * day);
+        assert_eq!(end.as_second(), 100 * day);
     }
 
     #[test]
     fn test_trend_window_empty_commits() {
-        let now = Utc::now();
-        assert!(trend_window(&[], now - Duration::days(10), now).is_none());
+        let now = Timestamp::now();
+        assert!(trend_window(&[], now - day_span(10), now).is_none());
     }
 
     #[test]
     fn test_sample_times_returns_requested_count() {
         let day = 86_400;
-        let start = DateTime::from_timestamp(0, 0).unwrap();
-        let end = DateTime::from_timestamp(100 * day, 0).unwrap();
+        let start = Timestamp::from_second(0).unwrap();
+        let end = Timestamp::from_second(100 * day).unwrap();
 
         for n in [2usize, 5, 20, 50, 100] {
             let times = sample_times(start, end, Some(n), TrendPeriod::Monthly);
@@ -870,12 +879,12 @@ fn complex(x: i32) -> i32 {
     #[test]
     fn test_sample_times_evenly_spaced() {
         let day = 86_400;
-        let start = DateTime::from_timestamp(0, 0).unwrap();
-        let end = DateTime::from_timestamp(100 * day, 0).unwrap();
+        let start = Timestamp::from_second(0).unwrap();
+        let end = Timestamp::from_second(100 * day).unwrap();
         let times = sample_times(start, end, Some(5), TrendPeriod::Monthly);
         let expected: Vec<i64> = vec![0, 25 * day, 50 * day, 75 * day, 100 * day];
         assert_eq!(
-            times.iter().map(|t| t.timestamp()).collect::<Vec<_>>(),
+            times.iter().map(|t| t.as_second()).collect::<Vec<_>>(),
             expected
         );
     }
@@ -883,12 +892,12 @@ fn complex(x: i32) -> i32 {
     #[test]
     fn test_sample_times_period_mode_ends_at_window_end() {
         let day = 86_400;
-        let start = DateTime::from_timestamp(0, 0).unwrap();
-        let end = DateTime::from_timestamp(10 * day, 0).unwrap();
+        let start = Timestamp::from_second(0).unwrap();
+        let end = Timestamp::from_second(10 * day).unwrap();
         let times = sample_times(start, end, None, TrendPeriod::Weekly);
         // Weekly steps: day 0, day 7, then the window end at day 10.
         assert_eq!(
-            times.iter().map(|t| t.timestamp()).collect::<Vec<_>>(),
+            times.iter().map(|t| t.as_second()).collect::<Vec<_>>(),
             vec![0, 7 * day, 10 * day]
         );
     }
@@ -896,8 +905,8 @@ fn complex(x: i32) -> i32 {
     #[test]
     fn test_sample_times_single_sample() {
         let day = 86_400;
-        let start = DateTime::from_timestamp(0, 0).unwrap();
-        let end = DateTime::from_timestamp(100 * day, 0).unwrap();
+        let start = Timestamp::from_second(0).unwrap();
+        let end = Timestamp::from_second(100 * day).unwrap();
 
         // A single sample is the latest state, not a two-point trend.
         assert_eq!(
@@ -911,8 +920,16 @@ fn complex(x: i32) -> i32 {
     }
 
     #[test]
+    fn test_sample_times_stop_at_the_last_date() {
+        let end = Timestamp::MAX;
+        let start = end - day_span(40);
+        let times = sample_times(start, end, None, TrendPeriod::Monthly);
+        assert_eq!(times, vec![start, start + day_span(30), end]);
+    }
+
+    #[test]
     fn test_sample_times_degenerate_window() {
-        let t = DateTime::from_timestamp(500, 0).unwrap();
+        let t = Timestamp::from_second(500).unwrap();
         assert_eq!(sample_times(t, t, Some(10), TrendPeriod::Monthly), vec![t]);
     }
 

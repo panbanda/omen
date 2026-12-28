@@ -7,13 +7,15 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use chrono::Utc;
 use ignore::WalkBuilder;
+use jiff::Timestamp;
 use petgraph::graph::DiGraph;
 use petgraph::Direction;
 use serde::{Deserialize, Serialize};
 
-use crate::core::{is_test_file, AnalysisContext, Analyzer as AnalyzerTrait, Language, Result};
+use crate::core::{
+    is_test_file, rfc3339, AnalysisContext, Analyzer as AnalyzerTrait, Language, Result,
+};
 use crate::index::build::CodeIndex;
 use crate::index::graph::{pagerank, PageRankOptions};
 use crate::index::model::SymbolKind as IndexKind;
@@ -161,7 +163,7 @@ impl Analyzer {
         let summary = calculate_summary(&output_symbols);
 
         Analysis {
-            generated_at: Utc::now().to_rfc3339(),
+            generated_at: rfc3339(Timestamp::now()),
             symbols: output_symbols,
             summary,
         }

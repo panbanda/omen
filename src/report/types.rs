@@ -1,6 +1,6 @@
 //! Types for HTML report generation matching Go version.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -8,7 +8,7 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Metadata {
     pub repository: String,
-    pub generated_at: DateTime<Utc>,
+    pub generated_at: Timestamp,
     pub since: String,
     pub omen_version: String,
     #[serde(default)]

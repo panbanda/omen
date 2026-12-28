@@ -62,7 +62,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use chrono::{DateTime, TimeZone, Utc};
+use jiff::Timestamp;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -212,7 +212,7 @@ impl AnalyzerTrait for Analyzer {
         };
         if raw_commits.is_empty() {
             return Ok(Analysis {
-                generated_at: Utc::now(),
+                generated_at: Timestamp::now(),
                 period_days: self.days,
                 commits: Vec::new(),
                 summary: Summary::default(),
@@ -334,7 +334,7 @@ impl AnalyzerTrait for Analyzer {
 
         let churn_window = churn_window(commit_risks.len());
         Ok(Analysis {
-            generated_at: Utc::now(),
+            generated_at: Timestamp::now(),
             period_days: self.days,
             commits: commit_risks,
             summary: Summary {
@@ -385,7 +385,7 @@ struct CommitFeatures {
     commit_hash: String,
     author: String,
     message: String,
-    timestamp: DateTime<Utc>,
+    timestamp: Timestamp,
     is_fix: bool,
     is_automated: bool,
     entropy: f64,
@@ -426,7 +426,7 @@ pub struct FileRiskSignals {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Analysis {
-    pub generated_at: DateTime<Utc>,
+    pub generated_at: Timestamp,
     pub period_days: u32,
     pub commits: Vec<CommitRisk>,
     pub summary: Summary,
@@ -443,7 +443,7 @@ pub struct CommitRisk {
     pub commit_hash: String,
     pub author: String,
     pub message: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub risk_score: f64,
     pub risk_level: RiskLevel,
     pub contributing_factors: HashMap<String, f64>,
@@ -602,7 +602,7 @@ fn commits_to_raw_commits(commits: &[crate::git::Commit]) -> Result<Vec<RawCommi
     let mut raw_commits = Vec::new();
 
     for commit in commits {
-        let timestamp = Utc.timestamp_opt(commit.timestamp, 0).single();
+        let timestamp = Timestamp::from_second(commit.timestamp).ok();
         let message = truncate_message(&commit.message);
 
         let mut lines_per_file: HashMap<String, i32> = HashMap::new();
@@ -628,7 +628,7 @@ fn commits_to_raw_commits(commits: &[crate::git::Commit]) -> Result<Vec<RawCommi
                 commit_hash: commit.sha.clone(),
                 author: commit.author.clone(),
                 message: message.clone(),
-                timestamp: timestamp.unwrap_or_else(Utc::now),
+                timestamp: timestamp.unwrap_or_else(Timestamp::now),
                 is_fix: is_bug_fix_commit(&commit.message),
                 is_automated: is_automated_commit(&message),
                 entropy,
@@ -671,9 +671,7 @@ fn parse_git_log(output: &str) -> Result<Vec<RawCommit>> {
             if parts.len() >= 4 {
                 let hash = parts[0].to_string();
                 let author = parts[1].to_string();
-                let timestamp = DateTime::parse_from_rfc3339(parts[2])
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now());
+                let timestamp = parts[2].parse().unwrap_or_else(|_| Timestamp::now());
                 let message = truncate_message(parts[3]);
 
                 current = Some(RawCommit {
@@ -1474,7 +1472,7 @@ mod tests {
 /// Result of analyzing a branch diff.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiffResult {
-    pub generated_at: DateTime<Utc>,
+    pub generated_at: Timestamp,
     pub source_branch: String,
     pub target_branch: String,
     pub merge_base: String,
@@ -1603,7 +1601,7 @@ impl Analyzer {
         );
 
         Ok(DiffResult {
-            generated_at: Utc::now(),
+            generated_at: Timestamp::now(),
             source_branch,
             target_branch,
             merge_base,

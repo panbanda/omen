@@ -28,11 +28,13 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use chrono::Utc;
+use jiff::Timestamp;
 use petgraph::graph::{DiGraph, NodeIndex};
 use serde::{Deserialize, Serialize};
 
-use crate::core::{is_test_file, AnalysisContext, Analyzer as AnalyzerTrait, Language, Result};
+use crate::core::{
+    is_test_file, rfc3339, AnalysisContext, Analyzer as AnalyzerTrait, Language, Result,
+};
 use crate::index::build::CodeIndex;
 use crate::index::extract::FileSymbols;
 use crate::index::graph::strongly_connected_components;
@@ -157,7 +159,7 @@ impl Analyzer {
         let summary = calculate_summary(&all_classes);
 
         Analysis {
-            generated_at: Utc::now().to_rfc3339(),
+            generated_at: rfc3339(Timestamp::now()),
             classes: all_classes,
             summary,
         }

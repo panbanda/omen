@@ -155,8 +155,8 @@ impl ChurnWindow {
         Self {
             days: (days != u32::MAX).then_some(days),
             anchor_date: anchor
-                .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
-                .map(|date| date.to_rfc3339()),
+                .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
+                .map(crate::core::rfc3339),
             commits_matched,
             history_complete,
             history_note: (!history_complete).then(|| SHALLOW_WINDOW_NOTE.to_string()),
@@ -344,6 +344,17 @@ impl GitRepo {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn the_anchor_date_of_a_window_keeps_a_numeric_utc_offset() {
+        let date = |seconds| ChurnWindow::new(30, Some(seconds), 1, true).anchor_date;
+        assert_eq!(date(0).as_deref(), Some("1970-01-01T00:00:00+00:00"));
+        assert_eq!(
+            date(1_710_273_601).as_deref(),
+            Some("2024-03-12T20:00:01+00:00")
+        );
+        assert_eq!(date(i64::MAX), None);
+    }
 
     #[test]
     fn test_next_wider_window_is_the_next_step_or_all() {

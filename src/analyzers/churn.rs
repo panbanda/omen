@@ -23,10 +23,12 @@ use std::time::Instant;
 #[cfg(test)]
 use std::io::{BufRead, BufReader};
 
-use chrono::{DateTime, TimeZone, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::core::{percentile, AnalysisContext, Analyzer as AnalyzerTrait, Error, Result};
+use crate::core::{
+    full_days, percentile, AnalysisContext, Analyzer as AnalyzerTrait, Error, Result,
+};
 use crate::git::GitRepo;
 
 /// Churn analyzer using git log.
@@ -135,7 +137,7 @@ fn commits_to_file_metrics(commits: &[crate::git::Commit]) -> HashMap<String, Fi
 
     for commit in commits {
         let author = commit.author.clone();
-        let timestamp = Utc.timestamp_opt(commit.timestamp, 0).single();
+        let timestamp = Timestamp::from_second(commit.timestamp).ok();
 
         for file_change in &commit.files {
             let path_str = file_change.path.to_string_lossy().to_string();
@@ -190,7 +192,7 @@ fn parse_git_log_numstat(output: &[u8]) -> Result<HashMap<String, FileMetrics>> 
     let reader = BufReader::new(output);
 
     let mut current_author = String::new();
-    let mut current_time: Option<DateTime<Utc>> = None;
+    let mut current_time: Option<Timestamp> = None;
 
     for line in reader.lines() {
         let line = line.map_err(|e| Error::git(format!("Failed to read git output: {e}")))?;
@@ -205,9 +207,7 @@ fn parse_git_log_numstat(output: &[u8]) -> Result<HashMap<String, FileMetrics>> 
             if parts.len() == 3 {
                 // parts[0] is hash (unused)
                 current_author = parts[1].to_string();
-                current_time = DateTime::parse_from_rfc3339(parts[2])
-                    .ok()
-                    .map(|dt| dt.with_timezone(&Utc));
+                current_time = parts[2].parse().ok();
                 continue;
             }
         }
@@ -296,7 +296,7 @@ fn build_analysis(
     let mut total_deleted = 0u32;
     let mut author_contributions: HashMap<String, u32> = HashMap::new();
 
-    let now = Utc::now();
+    let now = Timestamp::now();
     let mut files: Vec<FileMetrics> = Vec::with_capacity(file_metrics.len());
 
     for fm in file_metrics.values_mut() {
@@ -384,10 +384,10 @@ fn calculate_churn_score(fm: &mut FileMetrics, max_commits: u32, max_changes: u3
 }
 
 /// Calculate relative churn metrics.
-fn calculate_relative_churn(fm: &mut FileMetrics, repo_root: &str, _now: DateTime<Utc>) {
+fn calculate_relative_churn(fm: &mut FileMetrics, repo_root: &str, _now: Timestamp) {
     // Calculate days active
     if let (Some(first), Some(last)) = (fm.first_commit, fm.last_commit) {
-        let days = (last - first).num_days().max(1) as u32;
+        let days = full_days(first, last).max(1) as u32;
         fm.days_active = days;
     }
 
@@ -474,8 +474,8 @@ pub struct FileMetrics {
     #[serde(rename = "deletions")]
     pub lines_deleted: u32,
     pub churn_score: f64,
-    pub first_commit: Option<DateTime<Utc>>,
-    pub last_commit: Option<DateTime<Utc>>,
+    pub first_commit: Option<Timestamp>,
+    pub last_commit: Option<Timestamp>,
     #[serde(skip_serializing_if = "is_zero_u32")]
     pub total_loc: u32,
     #[serde(skip_serializing_if = "is_zero_f64")]
@@ -518,7 +518,7 @@ pub struct Summary {
 /// Full churn analysis result.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Analysis {
-    pub generated_at: DateTime<Utc>,
+    pub generated_at: Timestamp,
     /// The days of history that the analysis read. `None` is all the history.
     pub period_days: Option<u32>,
     pub repository_root: String,
@@ -902,7 +902,7 @@ mod tests {
         let mut fm = make_file_metrics("nonexistent_file.rs", 5, 100, 50, 0.5);
         fm.total_loc = 0;
 
-        calculate_relative_churn(&mut fm, "/tmp/fake_repo_does_not_exist", Utc::now());
+        calculate_relative_churn(&mut fm, "/tmp/fake_repo_does_not_exist", Timestamp::now());
 
         assert_eq!(fm.total_loc, 0);
         assert_eq!(fm.relative_churn, 0.0);
@@ -911,20 +911,39 @@ mod tests {
     #[test]
     fn test_churn_rate_zero_days() {
         // When first_commit == last_commit, days_active is clamped to 1 (not 0).
-        let t = Utc::now();
+        let t = Timestamp::now();
         let mut fm = make_file_metrics("test.rs", 3, 30, 10, 0.5);
         fm.first_commit = Some(t);
         fm.last_commit = Some(t);
         fm.total_loc = 100;
 
         // Manually set total_loc since the file won't exist on disk
-        calculate_relative_churn(&mut fm, "/tmp/fake_repo_does_not_exist", Utc::now());
+        calculate_relative_churn(&mut fm, "/tmp/fake_repo_does_not_exist", Timestamp::now());
 
         // days_active should be max(0, 1) = 1 due to .max(1)
         assert_eq!(fm.days_active, 1);
         // No division by zero: churn_rate and change_frequency should be finite
         assert!(fm.churn_rate.is_finite());
         assert!(fm.change_frequency.is_finite());
+    }
+
+    #[test]
+    fn test_the_dates_of_a_log_are_utc_text_in_the_json() {
+        // An offset, a zone letter, and a date that is not a date.
+        let log = b"h1|Ann|2024-03-10T01:30:00+05:30\n1\t0\ta.rs\n\
+                    h2|Ann|2024-03-12T20:00:01Z\n1\t0\ta.rs\n\
+                    h3|Ann|not a date\n1\t0\tb.rs\n";
+        let mut files = parse_git_log_numstat(log).expect("a log");
+        let mut a = files.remove("a.rs").expect("a.rs");
+        calculate_relative_churn(&mut a, "/tmp/fake_repo_does_not_exist", Timestamp::now());
+        // Three days and one second less than four: only full days count.
+        assert_eq!(a.days_active, 3);
+
+        let json = serde_json::to_value(&a).expect("json");
+        assert_eq!(json["first_commit"], "2024-03-09T20:00:00Z");
+        assert_eq!(json["last_commit"], "2024-03-12T20:00:01Z");
+        let b = files.remove("b.rs").expect("b.rs");
+        assert_eq!(b.first_commit, None);
     }
 
     #[test]
@@ -935,7 +954,7 @@ mod tests {
         fm.first_commit = None;
         fm.last_commit = None;
 
-        calculate_relative_churn(&mut fm, "/tmp/fake_repo_does_not_exist", Utc::now());
+        calculate_relative_churn(&mut fm, "/tmp/fake_repo_does_not_exist", Timestamp::now());
 
         assert_eq!(fm.days_active, 0);
         assert_eq!(fm.churn_rate, 0.0);

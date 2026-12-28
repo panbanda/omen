@@ -16,11 +16,11 @@
 
 use std::collections::HashMap;
 
-use chrono::Utc;
+use jiff::Timestamp;
 use petgraph::Direction;
 use serde::{Deserialize, Serialize};
 
-use crate::core::{AnalysisContext, Analyzer as AnalyzerTrait, Result};
+use crate::core::{rfc3339, AnalysisContext, Analyzer as AnalyzerTrait, Result};
 use crate::index::dependencies::{build_dependency_graph, file_dependencies};
 use crate::index::graph::cyclic_components;
 
@@ -288,7 +288,7 @@ impl Analyzer {
         let summary = calculate_summary(&smells, &components);
 
         Ok(Analysis {
-            generated_at: Utc::now().to_rfc3339(),
+            generated_at: rfc3339(Timestamp::now()),
             smells,
             components,
             summary,

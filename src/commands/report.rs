@@ -8,7 +8,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 use crate::cli::ReportSubcommand;
 use crate::config::Config;
 use crate::core::progress::is_tty;
-use crate::core::{AnalysisContext, Analyzer, FileSet};
+use crate::core::{rfc3339, AnalysisContext, Analyzer, FileSet};
 
 /// One change that `report generate` makes in the data directory.
 enum Output {
@@ -295,7 +295,7 @@ fn generate_with(
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "unknown".to_string());
-    let generated_at = chrono::Utc::now().to_rfc3339();
+    let generated_at = rfc3339(jiff::Timestamp::now());
 
     let changes_path = args.data.join("diff.json");
     let changes_text = changes

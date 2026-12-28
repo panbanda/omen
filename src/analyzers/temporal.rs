@@ -18,10 +18,12 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::core::{is_test_file, AnalysisContext, Analyzer as AnalyzerTrait, Error, Result};
+use crate::core::{
+    is_test_file, rfc3339, AnalysisContext, Analyzer as AnalyzerTrait, Error, Result,
+};
 use crate::git::GitRepo;
 
 /// Default minimum number of co-changes to consider files coupled.
@@ -208,12 +210,12 @@ impl Analyzer {
 
         rank_couplings(&mut couplings);
 
-        let generated_at = Utc::now();
+        let generated_at = Timestamp::now();
         let total_files = file_paths.len();
         let summary = calculate_summary(&couplings, total_files);
 
         Ok(Analysis {
-            generated_at: generated_at.to_rfc3339(),
+            generated_at: rfc3339(generated_at),
             period_days: (self.config.days != u32::MAX).then_some(self.config.days),
             min_cochanges: self.config.min_cochanges,
             couplings,

@@ -21,12 +21,12 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use chrono::Utc;
 use ignore::WalkBuilder;
+use jiff::Timestamp;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::core::{AnalysisContext, Analyzer as AnalyzerTrait, Error, Result};
+use crate::core::{rfc3339, AnalysisContext, Analyzer as AnalyzerTrait, Error, Result};
 use crate::git::GitRepo;
 
 /// Default threshold for considering a contributor "significant" (5%).
@@ -238,7 +238,7 @@ fn build_analysis(
         .chain(files.iter().map(|file| u64::from(file.unattributed_lines)))
         .sum();
     Analysis {
-        generated_at: Utc::now().to_rfc3339(),
+        generated_at: rfc3339(Timestamp::now()),
         files,
         summary,
         history_complete,
