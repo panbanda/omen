@@ -115,7 +115,9 @@ fn test_diff_in_a_directory_is_the_diff_of_the_repository() {
         let of = |path: &Path| {
             let output = omen(path, &["-f", format, "diff", "-t", "main"]);
             assert!(output.status.success(), "{output:?}");
-            output.stdout
+            let text = String::from_utf8(output.stdout).expect("UTF-8");
+            let lines = text.lines().filter(|line| !line.contains("Generated At"));
+            lines.map(str::to_string).collect::<Vec<_>>()
         };
         assert_eq!(of(&sub), of(repository.path()), "{format}");
     }
