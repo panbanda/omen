@@ -1,5 +1,9 @@
 //! Output formatters for analysis results.
 
+mod sarif;
+
+pub use sarif::uri_of;
+
 use std::io::Write;
 
 use serde::Serialize;
@@ -27,7 +31,7 @@ impl Format {
             Format::JsonCompact => format_json_compact(value, writer),
             Format::Markdown => format_markdown(value, writer),
             Format::Text => format_text(value, writer),
-            Format::Sarif => format_sarif(value, writer),
+            Format::Sarif => sarif::write(value, writer),
             Format::Mermaid => format_json(value, writer),
         }
     }
@@ -394,10 +398,6 @@ fn truncate_object_arrays_budget(
     }
 }
 
-/// Format a JSON value. `top` and `offset` apply to the JSON, Markdown, and text
-/// formats. SARIF keeps each finding.
-/// `top`: max items per array (None = unlimited). `offset`: skip first N items (None = 0).
-/// When only `offset` is set, truncation is applied with top=0 (unlimited after offset).
 /// Cuts only the array `field` of the object, as the MCP tool with the same
 /// list does. Adds `<field>_omitted` when items are omitted. Returns the
 /// number of omitted items.
@@ -420,6 +420,10 @@ pub fn truncate_field(value: &mut Value, field: &str, top: usize, offset: usize)
     omitted
 }
 
+/// Format a JSON value. `top` and `offset` apply to the JSON, Markdown, and text
+/// formats. SARIF keeps each finding.
+/// `top`: max items per array (None = unlimited). `offset`: skip first N items (None = 0).
+/// When only `offset` is set, truncation is applied with top=0 (unlimited after offset).
 pub fn format_with_limits<W: Write>(
     mut value: Value,
     format: Format,
@@ -443,132 +447,6 @@ fn format_markdown<W: Write>(value: &Value, writer: &mut W) -> Result<()> {
 fn format_text<W: Write>(value: &Value, writer: &mut W) -> Result<()> {
     format_value_as_text(value, writer, 0)?;
     Ok(())
-}
-
-fn format_sarif<W: Write>(value: &Value, writer: &mut W) -> Result<()> {
-    let mut findings = Vec::new();
-    collect_sarif_findings(value, &mut findings);
-
-    let rules = serde_json::json!([{
-        "id": "omen.finding",
-        "name": "Omen finding",
-        "shortDescription": {"text": "Omen code analysis finding"},
-        "helpUri": "https://github.com/panbanda/omen"
-    }]);
-
-    let results: Vec<Value> = findings
-        .into_iter()
-        .map(|finding| {
-            serde_json::json!({
-                "ruleId": "omen.finding",
-                "level": finding.level,
-                "message": {"text": finding.message},
-                "locations": [{
-                    "physicalLocation": {
-                        "artifactLocation": {"uri": finding.file},
-                        "region": {"startLine": finding.line}
-                    }
-                }]
-            })
-        })
-        .collect();
-
-    let sarif = serde_json::json!({
-        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
-        "version": "2.1.0",
-        "runs": [{
-            "tool": {
-                "driver": {
-                    "name": "omen",
-                    "informationUri": "https://github.com/panbanda/omen",
-                    "rules": rules
-                }
-            },
-            "results": results
-        }]
-    });
-
-    format_json(&sarif, writer)
-}
-
-#[derive(Debug)]
-struct SarifFinding {
-    file: String,
-    line: u64,
-    level: &'static str,
-    message: String,
-}
-
-fn collect_sarif_findings(value: &Value, findings: &mut Vec<SarifFinding>) {
-    collect_sarif_findings_with_path(value, findings, None);
-}
-
-fn collect_sarif_findings_with_path(
-    value: &Value,
-    findings: &mut Vec<SarifFinding>,
-    parent_path: Option<&str>,
-) {
-    match value {
-        Value::Object(map) => {
-            let path = ["file", "path", "file_path"]
-                .iter()
-                .find_map(|key| map.get(*key).and_then(Value::as_str))
-                .or(parent_path);
-            if let Some(finding) = sarif_finding_from_object(map, parent_path) {
-                findings.push(finding);
-            }
-            for child in map.values() {
-                collect_sarif_findings_with_path(child, findings, path);
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                collect_sarif_findings_with_path(item, findings, parent_path);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn sarif_finding_from_object(
-    map: &serde_json::Map<String, Value>,
-    parent_path: Option<&str>,
-) -> Option<SarifFinding> {
-    let file = ["file", "path", "file_path"]
-        .iter()
-        .find_map(|key| map.get(*key).and_then(Value::as_str))
-        .or(parent_path)?;
-    let line = ["line", "start_line", "line_start"]
-        .iter()
-        .find_map(|key| map.get(*key).and_then(Value::as_u64))
-        .unwrap_or(1)
-        .max(1);
-    let message = ["text", "reason", "message", "name", "marker"]
-        .iter()
-        .find_map(|key| map.get(*key).and_then(Value::as_str))
-        .unwrap_or("Omen finding")
-        .to_string();
-    let level = map
-        .get("severity")
-        .and_then(Value::as_str)
-        .map(sarif_level)
-        .unwrap_or("warning");
-
-    Some(SarifFinding {
-        file: file.to_string(),
-        line,
-        level,
-        message,
-    })
-}
-
-fn sarif_level(severity: &str) -> &'static str {
-    match severity.to_ascii_lowercase().as_str() {
-        "critical" | "high" => "error",
-        "medium" => "warning",
-        "low" | "info" | "note" => "note",
-        _ => "warning",
-    }
 }
 
 fn format_value_as_markdown<W: Write>(value: &Value, writer: &mut W, depth: usize) -> Result<()> {
@@ -654,6 +532,11 @@ fn is_table_compatible(arr: &[Value]) -> bool {
     })
 }
 
+/// The text of a cell. A `|` or a new line in the text would end the cell.
+fn table_cell(text: &str) -> String {
+    text.replace('|', "\\|").replace(['\n', '\r'], " ")
+}
+
 fn format_as_table<W: Write>(arr: &[Value], writer: &mut W) -> Result<()> {
     if arr.is_empty() {
         return Ok(());
@@ -686,7 +569,7 @@ fn format_as_table<W: Write>(arr: &[Value], writer: &mut W) -> Result<()> {
             write!(writer, "|")?;
             for header in &headers {
                 let value = map.get(*header).unwrap_or(&Value::Null);
-                write!(writer, " {} |", format_scalar(value))?;
+                write!(writer, " {} |", table_cell(&format_scalar(value)))?;
             }
             writeln!(writer)?;
         }
@@ -942,6 +825,18 @@ mod tests {
         // Should be formatted as markdown table
         assert!(output.contains("|"));
         assert!(output.contains("---"));
+    }
+
+    #[test]
+    fn test_a_cell_keeps_the_table_when_the_text_has_a_pipe_or_a_new_line() {
+        let value =
+            json!([{"text": "if a || b", "file": "a.rs"}, {"text": "x\ny", "file": "b.rs"}]);
+        let mut buf = Vec::new();
+        Format::Markdown.format_value(&value, &mut buf).unwrap();
+        let output = String::from_utf8(buf).unwrap();
+        assert!(output.contains("| if a \\|\\| b |"), "{output}");
+        assert!(output.contains("| x y |"), "{output}");
+        assert_eq!(output.trim_end().lines().count(), 4, "{output}");
     }
 
     #[test]

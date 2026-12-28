@@ -135,6 +135,24 @@ pub fn run_analyzer_instance<A: Analyzer>(
     analyzer: A,
     out: &mut dyn Write,
 ) -> Result<A::Output> {
+    let top = scope
+        .and_then(|scope| scope.top)
+        .or_else(|| (analyzer.name() == "hotspot").then_some(DEFAULT_TOP));
+    let offset = scope.and_then(|scope| scope.offset);
+    let (result, value) = analyze(path, config, scope, analyzer)?;
+    let mut out = out;
+    format_with_limits(value, format, top, offset, &mut out)?;
+    Ok(result)
+}
+
+/// Runs an analyzer and gives its result, also as the JSON of the report with
+/// all its rows.
+pub(super) fn analyze<A: Analyzer>(
+    path: &PathBuf,
+    config: &Config,
+    scope: Option<&Scope>,
+    analyzer: A,
+) -> Result<(A::Output, serde_json::Value)> {
     let (file_set, source) = match scope {
         Some(scope) => scoped_inputs(path, config, scope)?,
         None => (crate::core::FileSet::from_path(path, config)?, None),
@@ -177,16 +195,10 @@ pub fn run_analyzer_instance<A: Analyzer>(
         spinner.finish_and_clear();
     }
 
-    let top = scope
-        .and_then(|scope| scope.top)
-        .or_else(|| (analyzer_name == "hotspot").then_some(DEFAULT_TOP));
-    let offset = scope.and_then(|scope| scope.offset);
     let mut value = serde_json::to_value(&result)?;
     let exclude_tests = scope.is_some_and(|scope| scope.exclude_tests);
     super::test_rows::mark(&mut value, analyzer_name, &ctx, exclude_tests);
-    let mut out = out;
-    format_with_limits(value, format, top, offset, &mut out)?;
-    Ok(result)
+    Ok((result, value))
 }
 
 /// The commands that run an analyzer without options.
