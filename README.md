@@ -43,6 +43,8 @@ There are two types of complexity:
 > [!TIP]
 > Keep cyclomatic complexity under 10 and cognitive complexity under 15 per function.
 
+[docs/COMPLEXITY.md](docs/COMPLEXITY.md) gives the rules for each construct, for a function in a function, and for a closure.
+
 </details>
 
 <details>

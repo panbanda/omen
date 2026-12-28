@@ -14,9 +14,10 @@ use super::extract::{Local, Scope, ScopeRole};
 use super::model::{SharedStr, SymbolKind};
 use crate::core::Language;
 use crate::parser::queries::{
-    get_decision_node_types, get_nested_scope_node_types, get_operator, is_default_branch,
+    get_constant_node_types, get_decision_node_types, get_logical_expression_types,
+    is_default_branch, is_guard_of_case, is_logical_operator,
 };
-use crate::parser::Walk;
+use crate::parser::{get_function_node_types, is_function_node, Walk};
 
 /// The syntax of the classes of one language.
 #[derive(Debug, Clone, Copy)]
@@ -321,16 +322,17 @@ fn receiver_type_parameters(method: Node<'_>) -> Vec<(usize, usize)> {
     names
 }
 
-/// The kinds of the expressions whose operator can add a decision point.
-const LOGICAL_KINDS: &[&str] = &["binary_expression", "logical_expression"];
-
 /// The roles of a node kind, as a set of bits.
 pub fn kind_bits(language: Language, syntax: &ClassSyntax, kind: &str) -> u8 {
     let mut bits = 0;
-    if get_decision_node_types(language).contains(&kind) || LOGICAL_KINDS.contains(&kind) {
+    if get_decision_node_types(language).contains(&kind)
+        || get_logical_expression_types(language).contains(&kind)
+    {
         bits |= DECISION;
     }
-    if get_nested_scope_node_types(language).contains(&kind) {
+    if get_function_node_types(language).contains(&kind)
+        || get_constant_node_types(language).contains(&kind)
+    {
         bits |= BOUNDARY;
     }
     if syntax.references.contains(&kind) {
@@ -410,12 +412,31 @@ pub struct PendingBlock {
     pub end_line: u32,
 }
 
+/// A function, or a constant part of a function.
+struct Boundary {
+    start: usize,
+    end: usize,
+    /// The nearest boundary around this one.
+    parent: Option<usize>,
+    /// The decision points that are in no nearer boundary.
+    decisions: u32,
+}
+
+impl Boundary {
+    fn contains(&self, (start, end): (usize, usize)) -> bool {
+        self.start <= start && end <= self.end
+    }
+}
+
 /// Records the nodes that give member facts while the extraction walks the tree.
 pub struct Recorder {
     language: Language,
     pub syntax: ClassSyntax,
-    decisions: Vec<usize>,
-    boundaries: Vec<(usize, usize)>,
+    /// The functions that the complexity analysis reports, and the constant
+    /// parts of a function, in the order of the source.
+    boundaries: Vec<Boundary>,
+    /// The position in `boundaries` of the nearest one around the walk.
+    boundary: Option<usize>,
     uses: Vec<RawUse>,
     /// The range of each type-parameter name, and the range of the
     /// declaration in which the parameter is in scope.
@@ -436,15 +457,26 @@ fn range_of(node: Node<'_>) -> (usize, usize) {
 }
 
 impl Recorder {
-    /// A node of a decision kind adds a decision point, but the default case of a `switch` does not. A logical expression adds one when its operator is a logical operator.
-    fn adds_decision(&self, node: Node<'_>, source: &[u8]) -> bool {
-        if !LOGICAL_KINDS.contains(&node.kind()) {
-            return !is_default_branch(&node, source, self.language);
+    /// The number of decision points that the node adds: 1 for a node of a decision kind that
+    /// is not the default case of a `switch`, and 1 for each logical operator of an expression.
+    /// `omen complexity` has the same rules.
+    fn decisions_of(&self, node: Node<'_>, source: &[u8], parent_kind: &str) -> u32 {
+        let kind = node.kind();
+        let mut count = 0;
+        if get_logical_expression_types(self.language).contains(&kind) {
+            let mut cursor = node.walk();
+            count += node
+                .children(&mut cursor)
+                .filter(|child| !child.is_named() && is_logical_operator(child.kind()))
+                .count() as u32;
         }
-        matches!(
-            get_operator(&node, source),
-            Some("&&" | "||" | "and" | "or")
-        )
+        if get_decision_node_types(self.language).contains(&kind)
+            && !is_guard_of_case(kind, parent_kind)
+            && !is_default_branch(&node, source, self.language)
+        {
+            count += 1;
+        }
+        count
     }
 
     pub fn new(language: Language) -> Option<Self> {
@@ -453,8 +485,8 @@ impl Recorder {
             ClassModel::Classes(syntax) => Some(Self {
                 language,
                 syntax,
-                decisions: Vec::new(),
                 boundaries: Vec::new(),
+                boundary: None,
                 uses: Vec::new(),
                 type_parameters: Vec::new(),
                 declared_ends: HashMap::new(),
@@ -480,11 +512,34 @@ impl Recorder {
         scopes: &[Scope<'_>],
         ancestors: &[Node<'_>],
     ) {
-        if bits & DECISION != 0 && self.adds_decision(node, source) {
-            self.decisions.push(node.start_byte());
+        if bits & (DECISION | BOUNDARY) != 0 {
+            // The walk is in pre-order, thus a boundary that does not contain
+            // this node has ended.
+            while let Some(current) = self.boundary {
+                if self.boundaries[current].contains(range_of(node)) {
+                    break;
+                }
+                self.boundary = self.boundaries[current].parent;
+            }
         }
-        if bits & BOUNDARY != 0 {
-            self.boundaries.push(range_of(node));
+        if bits & DECISION != 0 {
+            if let Some(current) = self.boundary {
+                let parent_kind = ancestors.last().map_or("", |parent| parent.kind());
+                self.boundaries[current].decisions += self.decisions_of(node, source, parent_kind);
+            }
+        }
+        if bits & BOUNDARY != 0
+            && (is_function_node(&node, source, self.language)
+                || get_constant_node_types(self.language).contains(&node.kind()))
+        {
+            let (start, end) = range_of(node);
+            self.boundaries.push(Boundary {
+                start,
+                end,
+                parent: self.boundary,
+                decisions: 0,
+            });
+            self.boundary = Some(self.boundaries.len() - 1);
         }
         if bits & TYPE_PARAMETER != 0 {
             let declaration = match node.kind() {
@@ -570,10 +625,7 @@ impl Recorder {
         positions: &HashMap<usize, usize>,
     ) -> MemberFacts {
         let language = self.language;
-        let mut decisions = self.decisions;
-        decisions.sort_unstable();
-        let mut boundaries = self.boundaries;
-        boundaries.sort_unstable_by_key(|(from, to)| (*from, std::cmp::Reverse(*to)));
+        let boundaries = self.boundaries;
         let decision_points: Vec<u32> = symbols
             .iter()
             .map(|symbol| {
@@ -584,35 +636,28 @@ impl Recorder {
                 if !callable {
                     return 0;
                 }
-                let (start, end) = symbol.body.unwrap_or((symbol.start_byte, symbol.end_byte));
-                let in_range = |from: usize, to: usize| {
-                    let below = decisions.partition_point(|at| *at < from);
-                    let above = decisions.partition_point(|at| *at < to);
-                    above - below
+                let Some(body) = symbol.body else {
+                    // Without a body field, the function is the first one in
+                    // the range of the definition.
+                    let first =
+                        boundaries.partition_point(|boundary| boundary.start < symbol.start_byte);
+                    return boundaries
+                        .get(first)
+                        .filter(|boundary| boundary.end <= symbol.end_byte)
+                        .map_or(0, |boundary| boundary.decisions);
                 };
-                // A nested function has its own decision points. The body
-                // that is itself a function is a function value, and the
-                // function that holds it has none.
-                let first = boundaries.partition_point(|(from, _)| *from < start);
-                let mut count = in_range(start, end);
-                let mut next_free = start;
-                for (from, to) in &boundaries[first..] {
-                    if *from >= end {
-                        break;
+                // The nearest function around the body. A body that is itself
+                // a function is a function value with its own decision points.
+                let after = boundaries.partition_point(|boundary| boundary.start <= body.0);
+                let mut current = after.checked_sub(1);
+                while let Some(position) = current {
+                    let boundary = &boundaries[position];
+                    if boundary.contains(body) && (boundary.start, boundary.end) != body {
+                        return boundary.decisions;
                     }
-                    if *from < next_free || *to > end {
-                        continue;
-                    }
-                    if (*from, *to) == (start, end) {
-                        if symbol.body.is_some() {
-                            return 0;
-                        }
-                        continue;
-                    }
-                    count -= in_range(*from, *to);
-                    next_free = *to;
+                    current = boundary.parent;
                 }
-                count as u32
+                0
             })
             .collect();
 

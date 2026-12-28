@@ -785,7 +785,7 @@ fn parse_source(source: &str, language: Language, file_path: &str) -> Option<Par
 /// The maximum nesting depth of the file, with the nesting kinds of the
 /// cognitive complexity. A file that has no grammar has no nesting.
 fn nesting_depth(parsed: Option<&ParseResult>) -> i32 {
-    parsed.map_or(0, |parsed| complexity::max_nesting_of_file(parsed) as i32)
+    parsed.map_or(0, |parsed| complexity::structure_of_file(parsed).max_nesting as i32)
 }
 
 /// Letter grade from A+ to F.
