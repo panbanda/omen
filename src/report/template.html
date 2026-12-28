@@ -31,14 +31,18 @@
             </a>
             <div class="nav-score-row">
                 <span class="muted">Health score</span>
+                {% if HasScore %}
                 <span class="badge {% if Score.score >= 80 %}badge-success{% elif Score.score >= 60 %}badge-warning{% else %}badge-danger{% endif %}">{{ Score.score }}</span>
+                {% else %}
+                <span class="badge">No score</span>
+                {% endif %}
             </div>
         </div>
 
         <div class="nav-section">
             <div class="nav-section-title">Overview</div>
             <a href="#quick-insights" class="nav-link">
-                <span class="nav-dot {% if Score.score < 60 %}danger{% elif Score.score < 80 %}warning{% else %}good{% endif %}"></span>
+                <span class="nav-dot {% if not HasScore %}neutral{% elif Score.score < 60 %}danger{% elif Score.score < 80 %}warning{% else %}good{% endif %}"></span>
                 Quick Insights
             </a>
             <a href="#summary" class="nav-link">
@@ -207,6 +211,7 @@
         <!-- Hero Section -->
         <section class="hero">
             <div class="hero-summary">
+                {% if HasScore %}
                 <span class="hero-grade badge {% if Score.score >= 80 %}badge-success{% elif Score.score >= 60 %}badge-warning{% else %}badge-danger{% endif %}">
                     {% if Score.score >= 90 %}A{% elif Score.score >= 80 %}B{% elif Score.score >= 70 %}C{% elif Score.score >= 60 %}C{% elif Score.score >= 50 %}D{% else %}F{% endif %}
                 </span>
@@ -214,6 +219,11 @@
                     <div class="hero-score">{{ Score.score }}</div>
                     <div class="hero-score-label">Overall health score</div>
                 </div>
+                {% else %}
+                <div>
+                    <div class="hero-score-label">The data has no health score</div>
+                </div>
+                {% endif %}
                 {% if Trend %}
                 <div class="hero-trend-stat">
                     <div class="hero-trend-value {% if Trend.slope < 0.0 %}down{% elif Trend.slope > 0.0 %}up{% endif %}">
@@ -229,10 +239,12 @@
             </div>
 
             <div class="metric-grid hero-metrics">
+                {% if HasScore %}
                 <div class="metric-tile">
                     <div class="metric-value">{{ Score.files_analyzed }}</div>
                     <div class="metric-label">Files Analyzed</div>
                 </div>
+                {% endif %}
                 {% if Hotspots and Hotspots.files %}
                 <div class="metric-tile">
                     <div class="metric-value {% if Hotspots.files | length > 20 %}danger{% elif Hotspots.files | length > 10 %}warning{% else %}good{% endif %}">{{ Hotspots.files | length }}</div>
@@ -315,7 +327,8 @@
                 </div>
                 {% endif %}
 
-                {% if Score.score >= 80 %}
+                {% if not HasScore %}
+                {% elif Score.score >= 80 %}
                 <div class="insight insight-success">
                     <h3>Healthy Codebase</h3>
                     <p class="muted">
@@ -430,6 +443,7 @@
             <div class="section-header">
                 <h2 class="section-title">Hotspots</h2>
                 <p class="section-description">Files with both high complexity and frequent changes - highest risk for bugs</p>
+                {% if Hotspots.churn_window %}<p class="section-description">{{ Hotspots.churn_window | history_window }}</p>{% endif %}
             </div>
 
             {% if HotspotsInsight %}
@@ -1272,7 +1286,7 @@
                             <td><strong>{{ item.period }}</strong></td>
                             <td class="num"><span class="badge {% if item.change < -5 %}badge-danger{% elif item.change < 0 %}badge-warning{% else %}badge-success{% endif %}">{% if item.change > 0 %}+{% endif %}{{ item.change }} pts</span></td>
                             <td>{{ item.primary_driver }}</td>
-                            <td class="event-description muted cell-compact"></td>
+                            <td class="event-description muted cell-compact">{{ EventDescriptions[loop.index0] | markdown }}</td>
                         </tr>
                         {% endfor %}
                     </tbody>
@@ -1289,6 +1303,7 @@
             <div class="section-header">
                 <h2 class="section-title">Change Activity</h2>
                 <p class="section-description">How frequently code is being modified</p>
+                {% if Churn.churn_window %}<p class="section-description">{{ Churn.churn_window | history_window }}</p>{% endif %}
             </div>
 
             {% if ChurnInsight %}
@@ -1387,6 +1402,7 @@
             <div class="section-header">
                 <h2 class="section-title">Temporal Coupling</h2>
                 <p class="section-description">Files that frequently change together - reveals hidden dependencies not in the import graph</p>
+                {% if Temporal.churn_window %}<p class="section-description">{{ Temporal.churn_window | history_window }}</p>{% endif %}
             </div>
 
             {% if TemporalInsight %}
@@ -1610,7 +1626,6 @@
     <script src="https://cdn.jsdelivr.net/npm/date-fns@4/cdn.min.js"></script>
     <script src="https://unpkg.com/@popperjs/core@2"></script>
     <script src="https://unpkg.com/tippy.js@6"></script>
-    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
     <script>
         // Toggle collapsible sections
         function toggleCollapsible(id) {
@@ -1824,18 +1839,20 @@
         // --- 1. Radar Chart ---
         registerChart(function() {
             const el = document.getElementById('radarChart');
-            if (!el) return;
+            // A component without data is not a component with the score 0.
+            const components = [
+                ['Complexity', {{ Score.components.complexity | default(none) | tojson }}],
+                ['Duplication', {{ Score.components.duplication | default(none) | tojson }}],
+                ['Cohesion', {{ Score.components.cohesion | default(none) | tojson }}],
+                ['Coupling', {{ Score.components.coupling | default(none) | tojson }}],
+                ['Debt', {{ Score.components.satd | default(none) | tojson }}],
+                ['Smells', {{ Score.components.smells | default(none) | tojson }}]
+            ].filter(function(component) { return component[1] !== null; });
+            if (!el || components.length === 0) return;
             const chart = initChart(el);
             chart.setOption({
                 radar: {
-                    indicator: [
-                        { name: 'Complexity', max: 100 },
-                        { name: 'Duplication', max: 100 },
-                        { name: 'Cohesion', max: 100 },
-                        { name: 'Coupling', max: 100 },
-                        { name: 'Debt', max: 100 },
-                        { name: 'Smells', max: 100 }
-                    ],
+                    indicator: components.map(function(component) { return { name: component[0], max: 100 }; }),
                     axisName: { color: palette.text, fontSize: 10 },
                     splitLine: { lineStyle: { color: palette.border } },
                     splitArea: { show: false },
@@ -1845,14 +1862,7 @@
                 series: [{
                     type: 'radar',
                     data: [{
-                        value: [
-                            {{ Score.components.complexity | default(0) | tojson }},
-                            {{ Score.components.duplication | default(0) | tojson }},
-                            {{ Score.components.cohesion | default(0) | tojson }},
-                            {{ Score.components.coupling | default(0) | tojson }},
-                            {{ Score.components.satd | default(0) | tojson }},
-                            {{ Score.components.smells | default(0) | tojson }}
-                        ],
+                        value: components.map(function(component) { return component[1]; }),
                         areaStyle: { color: alphaColor(palette.blue, 0.2) },
                         lineStyle: { color: palette.blue, width: 2 },
                         itemStyle: { color: palette.blue },
@@ -1966,7 +1976,7 @@
                 tooltip: {
                     formatter: function(p) {
                         var d = p.data;
-                        return '<strong>' + d.name + '</strong><br/>'
+                        return '<strong>' + escapeHtml(d.name) + '</strong><br/>'
                             + 'Risk: ' + d.value[2] + '<br/>'
                             + 'Commits: ' + d.value[0] + '<br/>'
                             + 'Complexity: ' + d.value[1];
@@ -2099,32 +2109,11 @@
             notableCommitsByPeriod[key] = notableCommitsByPeriod[key].concat(pt.commits);
         });
 
-        // Convert "Oct 2016" → "2016-10" to match annotation date format
-        var monthNames = {Jan:'01',Feb:'02',Mar:'03',Apr:'04',May:'05',Jun:'06',Jul:'07',Aug:'08',Sep:'09',Oct:'10',Nov:'11',Dec:'12'};
-        function periodToDate(period) {
-            var parts = period.split(' ');
-            if (parts.length === 2 && monthNames[parts[0]]) {
-                return parts[1] + '-' + monthNames[parts[0]];
-            }
-            return period;
-        }
-
-        // Populate Notable Events descriptions from component annotations, falling back to commit messages
+        // An event without a description of its component shows the commits of its period
         document.querySelectorAll('#notable-events-table tbody tr[data-period]').forEach(function(row) {
             var period = row.getAttribute('data-period');
-            var periodDate = periodToDate(period);
-            var driver = row.getAttribute('data-driver').toLowerCase();
             var descCell = row.querySelector('.event-description');
-            if (!descCell) return;
-            var annotations = componentAnnotations[driver];
-            if (annotations) {
-                var match = annotations.find(function(a) { return a.date === periodDate; });
-                if (match) {
-                    descCell.innerHTML = marked.parse(match.description);
-                    return;
-                }
-            }
-            // Fallback: show notable commits for this period
+            if (!descCell || descCell.textContent.trim()) return;
             var commits = notableCommitsByPeriod[period];
             if (commits && commits.length > 0) {
                 descCell.classList.add('event-commits');
@@ -2187,7 +2176,7 @@
                         });
                         var ann = scoreAnnotations.find(function(a) { return a.date === datePrefix; });
                         if (ann) {
-                            lines.push('<br/><em>' + ann.label + '</em>: ' + ann.description);
+                            lines.push('<br/><em>' + escapeHtml(ann.label) + '</em>: ' + escapeHtml(ann.description));
                         }
                         return lines.join('<br/>');
                     }
@@ -2302,13 +2291,14 @@
                         var datePrefix = rawDate.substring(0, 7);
                         var lines = [params[0].axisValueLabel];
                         params.forEach(function(p) {
-                            lines.push(p.marker + ' ' + p.seriesName + ': <strong>' + p.value + '</strong>');
+                            var value = p.value === null || p.value === undefined ? 'no data' : p.value;
+                            lines.push(p.marker + ' ' + p.seriesName + ': <strong>' + value + '</strong>');
                         });
                         Object.keys(componentAnnotations).forEach(function(compName) {
                             var events = componentAnnotations[compName];
                             var ev = events.find(function(e) { return e.date === datePrefix; });
                             if (ev) {
-                                lines.push('<br/><em>' + compName.toUpperCase() + '</em>: ' + ev.label + ' - ' + ev.description);
+                                lines.push('<br/><em>' + escapeHtml(compName.toUpperCase()) + '</em>: ' + escapeHtml(ev.label) + ' - ' + escapeHtml(ev.description));
                             }
                         });
                         return lines.join('<br/>');
@@ -2341,28 +2331,28 @@
                 series: [
                     {
                         name: 'Complexity', type: 'line', smooth: 0.3, symbol: 'circle', symbolSize: 4,
-                        data: [{% for p in Trend.points %}{{ p.components.complexity | default(0) | tojson }}{% if not loop.last %}, {% endif %}{% endfor %}],
+                        data: [{% for p in Trend.points %}{{ p.components.complexity | default(none) | tojson }}{% if not loop.last %}, {% endif %}{% endfor %}],
                         lineStyle: { color: palette.green }, itemStyle: { color: palette.green },
                         markLine: { silent: true, symbol: 'none', data: componentMarkLines }
                     },
                     {
                         name: 'Duplication', type: 'line', smooth: 0.3, symbol: 'circle', symbolSize: 4,
-                        data: [{% for p in Trend.points %}{{ p.components.duplication | default(0) | tojson }}{% if not loop.last %}, {% endif %}{% endfor %}],
+                        data: [{% for p in Trend.points %}{{ p.components.duplication | default(none) | tojson }}{% if not loop.last %}, {% endif %}{% endfor %}],
                         lineStyle: { color: palette.blue }, itemStyle: { color: palette.blue }
                     },
                     {
                         name: 'Coupling', type: 'line', smooth: 0.3, symbol: 'circle', symbolSize: 4,
-                        data: [{% for p in Trend.points %}{{ p.components.coupling | default(0) | tojson }}{% if not loop.last %}, {% endif %}{% endfor %}],
+                        data: [{% for p in Trend.points %}{{ p.components.coupling | default(none) | tojson }}{% if not loop.last %}, {% endif %}{% endfor %}],
                         lineStyle: { color: palette.yellow }, itemStyle: { color: palette.yellow }
                     },
                     {
                         name: 'Cohesion', type: 'line', smooth: 0.3, symbol: 'circle', symbolSize: 4,
-                        data: [{% for p in Trend.points %}{{ p.components.cohesion | default(0) | tojson }}{% if not loop.last %}, {% endif %}{% endfor %}],
+                        data: [{% for p in Trend.points %}{{ p.components.cohesion | default(none) | tojson }}{% if not loop.last %}, {% endif %}{% endfor %}],
                         lineStyle: { color: palette.purple }, itemStyle: { color: palette.purple }
                     },
                     {
                         name: 'Smells', type: 'line', smooth: 0.3, symbol: 'circle', symbolSize: 4,
-                        data: [{% for p in Trend.points %}{{ p.components.smells | default(0) | tojson }}{% if not loop.last %}, {% endif %}{% endfor %}],
+                        data: [{% for p in Trend.points %}{{ p.components.smells | default(none) | tojson }}{% if not loop.last %}, {% endif %}{% endfor %}],
                         lineStyle: { color: palette.red }, itemStyle: { color: palette.red }
                     }
                 ]

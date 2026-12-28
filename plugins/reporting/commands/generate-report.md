@@ -118,7 +118,7 @@ Use the Task tool to spawn all 14 agents simultaneously. Each agent reads its da
 
 ## Step 4: Summary (After All Complete)
 
-Wait for all 13 analysts to finish, then:
+Wait for all 14 analysts to finish, then:
 
 **Use the summary-analyst agent** to read all `<dir>/insights/*.json` plus `<dir>/score.json` and write `<dir>/insights/summary.json`:
 ```json

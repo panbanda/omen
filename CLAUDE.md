@@ -170,6 +170,8 @@ Key files:
 - `plugins/reporting/commands/generate-report.md` -- orchestration command (runs analyzers, spawns agents)
 - `plugins/reporting/agents/` -- the analyst agents, one for each section, that produce `{section_insight: string}` JSON
 
+`report validate` and `report render` give an error for a data file or an insight file that the report cannot read. A file with `{"error": ...}` is not an error: the report has no section for it. `report render --insights DIR` reads the insight files from a different directory. `report serve` renders the data directory for each request.
+
 When adding a new report section: add the insight type to `types.rs`, add a field to `RenderData`, add loading logic in `render.rs`, add the template section in `template.html`, and create an analyst agent.
 
 The report stylesheet is compiled offline from `assets/report/input.css` to `src/report/report.css` (see `assets/report/README.md`; run `bun run build` after editing `input.css`), and both `report.css` and `template.html` are embedded with `include_str!`. The report is a single self-contained HTML file, and ordinary `cargo build` and `cargo install` do not require a JavaScript toolchain.

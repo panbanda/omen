@@ -1,15 +1,15 @@
 //! HTML report rendering using minijinja templating.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use minijinja::value::Serde;
 use minijinja::{context, AutoEscape, Environment, Value};
-use pulldown_cmark::{html, Event, Options, Parser};
+use pulldown_cmark::{html, Event, Options, Parser, Tag, TagEnd};
 
 use crate::core::Language;
 use crate::core::Result;
@@ -28,6 +28,9 @@ const CHANGES_GRAPH_MAX_NODES: usize = 200;
 /// Renderer handles HTML report generation.
 pub struct Renderer {
     env: Environment<'static>,
+    /// The directory of the insight files. Without it, the directory
+    /// `insights` of the data directory has them.
+    insights: Option<PathBuf>,
 }
 
 impl Renderer {
@@ -39,6 +42,7 @@ impl Renderer {
         // Add template filters (equivalent to Go's template.FuncMap)
         env.add_filter("rel_path", rel_path);
         env.add_filter("markdown", markdown_filter);
+        env.add_filter("history_window", history_window);
         env.add_filter("score_class", score_class);
         env.add_filter("hotspot_badge", hotspot_badge);
         env.add_filter("priority_badge", priority_badge);
@@ -65,11 +69,28 @@ impl Renderer {
         // Add the template
         env.add_template("report", TEMPLATE_HTML)?;
 
-        Ok(Self { env })
+        Ok(Self {
+            env,
+            insights: None,
+        })
+    }
+
+    /// Read the insight files from this directory.
+    pub fn with_insights(mut self, directory: Option<PathBuf>) -> Result<Self> {
+        if let Some(directory) = &directory {
+            if !directory.is_dir() {
+                return Err(crate::core::Error::config(format!(
+                    "the insights directory {} does not exist",
+                    directory.display()
+                )));
+            }
+        }
+        self.insights = directory;
+        Ok(self)
     }
 
     /// Render generates HTML from the data directory into a byte buffer.
-    fn render_to_bytes(&self, data_dir: &Path) -> Result<Vec<u8>> {
+    pub fn render_to_bytes(&self, data_dir: &Path) -> Result<Vec<u8>> {
         let problems = crate::report::generation::check(
             data_dir,
             &crate::commands::report::EXPECTED_DATA_FILES,
@@ -122,12 +143,14 @@ impl Renderer {
         });
 
         let security_json = data.security.as_ref().map(build_security_json);
+        let event_descriptions = event_descriptions(&data);
 
         let tmpl = self.env.get_template("report")?;
         let rendered = tmpl.render(context! {
             ReportCss => Value::from_safe_string(REPORT_CSS.to_string()),
             Metadata => Serde(data.metadata),
             Score => Serde(data.score),
+            HasScore => data.has_score,
             ScoreClass => data.score_class,
             Complexity => Serde(data.complexity),
             Hotspots => Serde(data.hotspots),
@@ -142,6 +165,7 @@ impl Renderer {
             HotspotsInsight => Serde(data.hotspots_insight),
             SATDInsight => Serde(data.satd_insight),
             TrendsInsight => Serde(data.trends_insight),
+            EventDescriptions => event_descriptions,
             ChurnInsight => Serde(data.churn_insight),
             DuplicationInsight => Serde(data.duplication_insight),
             ComponentsInsight => Serde(data.components_insight),
@@ -205,21 +229,40 @@ impl Renderer {
         output_path.with_extension("html.gz")
     }
 
+    /// The files of the data directory and of the insights that the report
+    /// cannot read, with the reason for each. A missing file is not a problem.
+    pub fn problems(&self, data_dir: &Path) -> Vec<String> {
+        self.load(data_dir).1
+    }
+
     /// Load all JSON data files and transform for rendering.
     fn load_data(&self, data_dir: &Path) -> Result<RenderData> {
+        let (data, problems) = self.load(data_dir);
+        if !problems.is_empty() {
+            return Err(crate::core::Error::config(format!(
+                "the report cannot read some files: {}",
+                problems.join("; ")
+            )));
+        }
+        Ok(data)
+    }
+
+    fn load(&self, data_dir: &Path) -> (RenderData, Vec<String>) {
         let mut data = RenderData::default();
+        let mut files = Files::new(data_dir, "");
 
         // Load metadata
-        if let Ok(metadata) = load_json::<Metadata>(&data_dir.join("metadata.json")) {
+        if let Some(metadata) = files.load::<Metadata>("metadata.json") {
             data.metadata = metadata;
         }
 
         // Load score (handle both flat and nested component formats)
-        if let Ok(raw) = load_json::<ScoreRaw>(&data_dir.join("score.json")) {
+        if let Some(raw) = files.load::<ScoreRaw>("score.json") {
             let mut components = HashMap::new();
             for (name, comp) in raw.components {
                 components.insert(name, comp.score.round() as i32);
             }
+            data.has_score = true;
             data.score = ScoreData {
                 score: raw.overall_score.round() as i32,
                 passed: raw.overall_score >= 60.0,
@@ -230,7 +273,7 @@ impl Renderer {
         data.compute_score_class();
 
         // Load complexity and compute averages
-        if let Ok(raw) = load_json::<ComplexityRaw>(&data_dir.join("complexity.json")) {
+        if let Some(raw) = files.load::<ComplexityRaw>("complexity.json") {
             data.complexity = Some(ComplexityData {
                 avg_cyclomatic: raw.summary.avg_cyclomatic,
                 avg_cognitive: raw.summary.avg_cognitive,
@@ -238,7 +281,7 @@ impl Renderer {
         }
 
         // Load hotspots and compute summary if needed
-        if let Ok(mut hotspots) = load_json::<HotspotsData>(&data_dir.join("hotspot.json")) {
+        if let Some(mut hotspots) = files.load::<HotspotsData>("hotspot.json") {
             // Compute max_score/avg_score if not present (summary is None or has default values)
             let needs_compute = !hotspots.files.is_empty()
                 && (hotspots.summary.is_none()
@@ -269,7 +312,7 @@ impl Renderer {
         }
 
         // Load SATD and sort by severity (Critical > High > Medium > Low)
-        if let Ok(mut satd) = load_json::<SATDData>(&data_dir.join("satd.json")) {
+        if let Some(mut satd) = files.load::<SATDData>("satd.json") {
             satd.items
                 .sort_by_key(|item| std::cmp::Reverse(severity_order(&item.severity)));
             data.satd = Some(satd);
@@ -277,7 +320,7 @@ impl Renderer {
         }
 
         // Load churn and compute summary
-        if let Ok(mut churn) = load_json::<ChurnData>(&data_dir.join("churn.json")) {
+        if let Some(mut churn) = files.load::<ChurnData>("churn.json") {
             churn.summary.unique_files = churn.files.len() as i32;
             let mut total_commits = 0;
             let mut total_added = 0;
@@ -294,7 +337,7 @@ impl Renderer {
         }
 
         // Load ownership and transform for display
-        if let Ok(mut ownership) = load_json::<OwnershipData>(&data_dir.join("ownership.json")) {
+        if let Some(mut ownership) = files.load::<OwnershipData>("ownership.json") {
             ownership.bus_factor = ownership.summary.bus_factor;
             ownership.knowledge_silos = ownership.summary.silo_count;
             ownership.total_files = ownership.summary.total_files;
@@ -311,7 +354,7 @@ impl Renderer {
         }
 
         // Load duplicates and transform for display
-        if let Ok(mut duplicates) = load_json::<DuplicatesData>(&data_dir.join("clones.json")) {
+        if let Some(mut duplicates) = files.load::<DuplicatesData>("clones.json") {
             duplicates.clone_groups = duplicates.summary.total_groups;
             duplicates.duplicate_lines = duplicates.summary.duplicated_lines;
             duplicates.total_lines = duplicates.summary.total_lines;
@@ -321,47 +364,47 @@ impl Renderer {
         }
 
         // Load cohesion
-        if let Ok(cohesion) = load_json::<CohesionData>(&data_dir.join("cohesion.json")) {
+        if let Some(cohesion) = files.load::<CohesionData>("cohesion.json") {
             data.cohesion = Some(cohesion);
         }
 
         // Load flags (priorities computed by the flags analyzer)
-        if let Ok(flags) = load_json::<FlagsData>(&data_dir.join("flags.json")) {
+        if let Some(flags) = files.load::<FlagsData>("flags.json") {
             data.flags = Some(flags);
         }
 
         // Load temporal coupling
-        if let Ok(temporal) = load_json::<TemporalData>(&data_dir.join("temporal.json")) {
+        if let Some(temporal) = files.load::<TemporalData>("temporal.json") {
             data.temporal = Some(temporal);
         }
 
         // Load the attack surface
-        if let Ok(security) = load_json::<SecurityData>(&data_dir.join("security.json")) {
+        if let Some(security) = files.load::<SecurityData>("security.json") {
             data.security = Some(security);
         }
 
         // Load architectural smells
-        if let Ok(smells) = load_json::<SmellsData>(&data_dir.join("smells.json")) {
+        if let Some(smells) = files.load::<SmellsData>("smells.json") {
             data.smells = Some(smells);
         }
 
         // Load stubs (incomplete code)
-        if let Ok(stubs) = load_json::<StubsData>(&data_dir.join("stubs.json")) {
+        if let Some(stubs) = files.load::<StubsData>("stubs.json") {
             data.stubs = Some(stubs);
         }
 
         // Load the changes since `--ref`
-        if let Ok(changes) = load_json::<ChangesData>(&data_dir.join("diff.json")) {
+        if let Some(changes) = files.load::<ChangesData>("diff.json") {
             data.changes = Some(changes);
         }
 
         // Load dependency graph
-        if let Ok(graph) = load_json::<GraphData>(&data_dir.join("graph.json")) {
+        if let Some(graph) = files.load::<GraphData>("graph.json") {
             data.graph = Some(graph);
         }
 
         // Load TDG (technical debt gradient) and sort by score ascending (worst first)
-        if let Ok(mut tdg) = load_json::<TdgData>(&data_dir.join("tdg.json")) {
+        if let Some(mut tdg) = files.load::<TdgData>("tdg.json") {
             tdg.files.sort_by(|a, b| {
                 a.total
                     .partial_cmp(&b.total)
@@ -379,68 +422,152 @@ impl Renderer {
         }
 
         // Load trend
-        if let Ok(trend) = load_json::<TrendData>(&data_dir.join("trend.json")) {
+        if let Some(trend) = files.load::<TrendData>("trend.json") {
             data.component_trends = trend.component_trends.clone();
             data.trend = Some(trend);
         }
 
         // Load insights if available
-        let insights_dir = data_dir.join("insights");
-        if insights_dir.exists() {
-            if let Ok(summary) = load_json::<SummaryInsight>(&insights_dir.join("summary.json")) {
-                data.summary = Some(summary);
-            }
-            if let Ok(insight) = load_json::<HotspotsInsight>(&insights_dir.join("hotspots.json")) {
-                data.hotspots_insight = Some(insight);
-            }
-            if let Ok(insight) = load_json::<SATDInsight>(&insights_dir.join("satd.json")) {
-                data.satd_insight = Some(insight);
-            }
-            if let Ok(insight) = load_json::<TrendsInsight>(&insights_dir.join("trends.json")) {
-                data.trends_insight = Some(insight);
-            }
-            if let Ok(insight) = load_json::<ChurnInsight>(&insights_dir.join("churn.json")) {
-                data.churn_insight = Some(insight);
-            }
-            if let Ok(insight) =
-                load_json::<DuplicationInsight>(&insights_dir.join("duplication.json"))
-            {
-                data.duplication_insight = Some(insight);
-            }
-            if let Ok(insight) =
-                load_json::<ComponentsInsight>(&insights_dir.join("components.json"))
-            {
-                data.components_insight = Some(insight);
-            }
-            if let Ok(insight) = load_json::<FlagsInsight>(&insights_dir.join("flags.json")) {
-                data.flags_insight = Some(insight);
-            }
-            if let Ok(insight) = load_json::<OwnershipInsight>(&insights_dir.join("ownership.json"))
-            {
-                data.ownership_insight = Some(insight);
-            }
-            if let Ok(insight) = load_json::<TemporalInsight>(&insights_dir.join("temporal.json")) {
-                data.temporal_insight = Some(insight);
-            }
-            if let Ok(insight) = load_json::<SmellsInsight>(&insights_dir.join("smells.json")) {
-                data.smells_insight = Some(insight);
-            }
-            if let Ok(insight) = load_json::<SecurityInsight>(&insights_dir.join("security.json")) {
-                data.security_insight = Some(insight);
-            }
-            if let Ok(insight) = load_json::<StubsInsight>(&insights_dir.join("stubs.json")) {
-                data.stubs_insight = Some(insight);
-            }
-            if let Ok(insight) = load_json::<GraphInsight>(&insights_dir.join("graph.json")) {
-                data.graph_insight = Some(insight);
-            }
-            if let Ok(insight) = load_json::<TdgInsight>(&insights_dir.join("tdg.json")) {
-                data.tdg_insight = Some(insight);
-            }
+        let insights_dir = match &self.insights {
+            Some(directory) => directory.clone(),
+            None => data_dir.join("insights"),
+        };
+        let mut insights = Files::new(&insights_dir, "insights/");
+        data.summary = insights.load("summary.json");
+        data.hotspots_insight = insights.load("hotspots.json");
+        data.satd_insight = insights.load("satd.json");
+        data.trends_insight = insights.load("trends.json");
+        data.churn_insight = insights.load("churn.json");
+        data.duplication_insight = insights.load("duplication.json");
+        data.components_insight = insights.load("components.json");
+        data.flags_insight = insights.load("flags.json");
+        data.ownership_insight = insights.load("ownership.json");
+        data.temporal_insight = insights.load("temporal.json");
+        data.smells_insight = insights.load("smells.json");
+        data.security_insight = insights.load("security.json");
+        data.stubs_insight = insights.load("stubs.json");
+        data.graph_insight = insights.load("graph.json");
+        data.tdg_insight = insights.load("tdg.json");
+        insights.warn_about_unknown_files();
+
+        let mut problems = files.problems;
+        problems.append(&mut insights.problems);
+        (data, problems)
+    }
+}
+
+/// Reads the JSON files of one directory and keeps the problems.
+struct Files<'a> {
+    directory: &'a Path,
+    /// The start of a file name in a message.
+    prefix: &'a str,
+    names: Vec<&'static str>,
+    problems: Vec<String>,
+}
+
+impl<'a> Files<'a> {
+    fn new(directory: &'a Path, prefix: &'a str) -> Self {
+        Self {
+            directory,
+            prefix,
+            names: Vec::new(),
+            problems: Vec::new(),
+        }
+    }
+
+    /// The content of a file. A file that does not exist, and a file with the
+    /// error of its analyzer or agent, have no section in the report.
+    fn load<T: serde::de::DeserializeOwned>(&mut self, name: &'static str) -> Option<T> {
+        #[derive(serde::Deserialize)]
+        struct Failure {
+            error: serde_json::Value,
         }
 
-        Ok(data)
+        self.names.push(name);
+        let path = self.directory.join(name);
+        if !path.exists() {
+            return None;
+        }
+        let content = match fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) => {
+                self.problems
+                    .push(format!("{}{name}: {error}", self.prefix));
+                return None;
+            }
+        };
+        if let Ok(Failure { error }) = serde_json::from_str(&content) {
+            eprintln!(
+                "Warning: the report has no section for {}{name}: {}",
+                self.prefix,
+                error
+                    .as_str()
+                    .map_or_else(|| error.to_string(), str::to_string)
+            );
+            return None;
+        }
+        match serde_json::from_str(&content) {
+            Ok(value) => Some(value),
+            Err(error) => {
+                self.problems
+                    .push(format!("{}{name}: {error}", self.prefix));
+                None
+            }
+        }
     }
+
+    /// The report has no section for a file with an unknown name.
+    fn warn_about_unknown_files(&self) {
+        let Ok(entries) = fs::read_dir(self.directory) else {
+            return;
+        };
+        let mut unknown: Vec<String> = entries
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".json") && !self.names.contains(&name.as_str()))
+            .collect();
+        unknown.sort();
+        for name in unknown {
+            eprintln!("Warning: the report does not use {}{name}", self.prefix);
+        }
+    }
+}
+
+/// The description of each notable event, from the annotation of its component
+/// for its month. An event without an annotation has an empty text.
+fn event_descriptions(data: &RenderData) -> Vec<String> {
+    let events = data
+        .trends_insight
+        .iter()
+        .flat_map(|insight| &insight.historical_events);
+    events
+        .map(|event| {
+            let month = month_of_period(&event.period);
+            data.components_insight
+                .iter()
+                .filter_map(|insight| {
+                    insight
+                        .component_annotations
+                        .get(&event.primary_driver.to_lowercase())
+                })
+                .flatten()
+                .find(|annotation| annotation.date == month)
+                .map(|annotation| annotation.description.clone())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// The month `2016-10` of the period `Oct 2016`. An annotation has this form.
+fn month_of_period(period: &str) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let month = period.split_once(' ').and_then(|(name, year)| {
+        let index = MONTHS.iter().position(|month| *month == name)?;
+        Some(format!("{year}-{:02}", index + 1))
+    });
+    month.unwrap_or_else(|| period.to_string())
 }
 
 /// The directory of a file, or `.` for a file in the root.
@@ -593,12 +720,6 @@ fn build_security_json(report: &SecurityData) -> serde_json::Value {
     })
 }
 
-fn load_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
-    let content = fs::read_to_string(path)?;
-    let value = serde_json::from_str(&content)?;
-    Ok(value)
-}
-
 /// Convert severity string to numeric order for sorting.
 /// Higher values = higher severity (for descending sort).
 fn severity_order(severity: &str) -> u8 {
@@ -638,14 +759,46 @@ fn markdown_filter(s: &str) -> Value {
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TABLES);
 
-    let parser = Parser::new_ext(s, options).filter_map(|event| match event {
-        Event::Html(_) | Event::InlineHtml(_) => None,
-        event => Some(event),
+    // Tells for each open link or image if the output has it.
+    let mut open_targets: Vec<bool> = Vec::new();
+    let parser = Parser::new_ext(s, options).filter(|event| match event {
+        Event::Html(_) | Event::InlineHtml(_) => false,
+        Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
+            open_targets.push(is_safe_url(dest_url));
+            open_targets.last() == Some(&true)
+        }
+        Event::End(TagEnd::Link | TagEnd::Image) => open_targets.pop() == Some(true),
+        _ => true,
     });
     let mut html_output = String::new();
     html::push_html(&mut html_output, parser);
 
     Value::from_safe_string(html_output)
+}
+
+/// Tells if a browser cannot run the target of a link as a program. A URL
+/// without a scheme is relative.
+fn is_safe_url(url: &str) -> bool {
+    let start = url.split(['/', '?', '#']).next().unwrap_or_default();
+    match start.split_once(':') {
+        Some((scheme, _)) => ["http", "https", "mailto"]
+            .iter()
+            .any(|safe| scheme.eq_ignore_ascii_case(safe)),
+        None => true,
+    }
+}
+
+/// The history window that the data of a section covers.
+fn history_window(window: Value) -> String {
+    let attribute = |name: &str| window.get_attr(name).ok().filter(|value| !value.is_none());
+    let mut text = match attribute("days").filter(|days| !days.is_undefined()) {
+        Some(days) => format!("History window: {days} days."),
+        None => "History window: all the history.".to_string(),
+    };
+    if let Some(note) = attribute("history_note").filter(|note| !note.is_undefined()) {
+        text.push_str(&format!(" {note}"));
+    }
+    text
 }
 
 /// Get CSS class based on score value.
@@ -860,7 +1013,7 @@ fn flag_files_tooltip(refs: Vec<Value>, roots: Option<Vec<String>>) -> String {
         })
         .unwrap_or_default();
 
-    let mut seen: HashMap<String, Vec<u32>> = HashMap::new();
+    let mut seen: BTreeMap<String, Vec<u32>> = BTreeMap::new();
 
     for ref_val in refs {
         let file = ref_val
@@ -882,7 +1035,8 @@ fn flag_files_tooltip(refs: Vec<Value>, roots: Option<Vec<String>>) -> String {
     }
 
     seen.into_iter()
-        .map(|(file, lines)| {
+        .map(|(file, mut lines)| {
+            lines.sort_unstable();
             let line_strs: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
             format!("{}:{}", file, line_strs.join(","))
         })
@@ -1282,6 +1436,87 @@ mod tests {
         assert!(html.contains("&lt;svg onload=alert(1)>"));
         assert!(html.contains("Normal Author"));
         assert!(html.contains("<strong>bold</strong>"));
+    }
+
+    /// The browser gets HTML that the renderer made, and it does not parse
+    /// Markdown. Thus the HTML of an insight file is never in the page.
+    #[test]
+    fn test_the_description_of_an_event_has_no_html_of_the_insight_file() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let insights_dir = data_dir.path().join("insights");
+        fs::create_dir(&insights_dir).unwrap();
+        write_fixture(
+            &data_dir.path().join("trend.json"),
+            json!({"points": [
+                {"date": "2026-08-01", "score": 75},
+                {"date": "2026-09-01", "score": 60}
+            ]}),
+        );
+        write_fixture(
+            &insights_dir.join("trends.json"),
+            json!({
+                "section_insight": "text",
+                "historical_events": [{"period": "Sep 2026", "change": -15, "primary_driver": "complexity"}]
+            }),
+        );
+        write_fixture(
+            &insights_dir.join("components.json"),
+            json!({"component_annotations": {"complexity": [{
+                "date": "2026-09", "label": "Large", "from": 80, "to": 60,
+                "description": "**bold** <img src=x onerror=alert(1)> [link](javascript:alert(2))"
+            }]}}),
+        );
+        let html = render_directory(data_dir.path());
+        assert!(!html.contains("marked"));
+        let cell = html.split("data-driver=").nth(1).unwrap();
+        let cell = &cell[..cell.find("</table>").unwrap()];
+        assert!(cell.contains("<strong>bold</strong>"), "{cell}");
+        assert!(!cell.contains("onerror"), "{cell}");
+        assert!(!cell.contains("javascript:"), "{cell}");
+    }
+
+    /// The report does not show a missing score as the score 0 with the grade F.
+    #[test]
+    fn test_a_missing_score_or_component_is_not_the_value_zero() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let score = data_dir.path().join("score.json");
+        write_fixture(&score, json!({"error": "There is nothing to score"}));
+        let html = render_directory(data_dir.path());
+        assert!(html.contains("The data has no health score"));
+        assert!(!html.contains("Overall health score"));
+        assert!(!html.contains("Attention Needed"));
+
+        write_fixture(
+            &score,
+            json!({"overall_score": 90.0, "components": {"complexity": {"score": 90.0}}}),
+        );
+        let html = render_directory(data_dir.path());
+        assert!(html.contains("Overall health score"));
+        assert!(html.contains("['Complexity', 90]"));
+        assert!(html.contains("['Cohesion', null]"));
+    }
+
+    #[test]
+    fn test_the_tooltip_of_a_flag_has_the_files_in_order() {
+        let reference = |file: &str, line: u32| context! { file => file, line => line };
+        let tooltip = || {
+            flag_files_tooltip(
+                vec![
+                    reference("/r/src/d.rs", 4),
+                    reference("/r/src/b.rs", 20),
+                    reference("/r/src/a.rs", 7),
+                    reference("/r/src/b.rs", 3),
+                    reference("/r/src/c.rs", 1),
+                ],
+                Some(vec!["/r".to_string()]),
+            )
+        };
+        for _ in 0..8 {
+            assert_eq!(
+                tooltip(),
+                "src/a.rs:7\nsrc/b.rs:3,20\nsrc/c.rs:1\nsrc/d.rs:4"
+            );
+        }
     }
 
     #[test]

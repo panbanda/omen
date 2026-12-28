@@ -48,7 +48,7 @@ omen search query "parse config" -n 5
 omen report generate --data ./data
 ```
 
-Omen 5.0 removes the flag `--days` from `churn`, `hotspot`, `defect`, and `report generate`. Use `--since` with a duration. `--days 30` becomes `--since 30d`. For `report generate`, one window applies to the metadata, the churn, and the trend.
+Omen 5.0 removes the flag `--days` from `churn`, `hotspot`, `defect`, and `report generate`. Use `--since` with a duration. `--days 30` becomes `--since 30d`. For `report generate`, the window applies to the metadata, the churn, the temporal coupling, and the trend.
 
 ### Gates
 

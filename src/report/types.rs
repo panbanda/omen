@@ -81,6 +81,9 @@ pub struct HotspotsData {
     #[serde(default, alias = "hotspots")]
     pub files: Vec<HotspotItem>,
     pub summary: Option<HotspotSummary>,
+    /// The history window of the data.
+    #[serde(default)]
+    pub churn_window: Option<crate::git::ChurnWindow>,
 }
 
 /// HotspotSummary contains aggregate hotspot stats.
@@ -148,6 +151,9 @@ pub struct ChurnData {
     pub files: Vec<ChurnFile>,
     #[serde(default)]
     pub summary: ChurnSummary,
+    /// The history window of the data.
+    #[serde(default)]
+    pub churn_window: Option<crate::git::ChurnWindow>,
 }
 
 /// ChurnSummary contains aggregate churn metrics.
@@ -402,6 +408,9 @@ pub struct TemporalData {
     pub couplings: Vec<TemporalCoupling>,
     #[serde(default)]
     pub summary: TemporalSummary,
+    /// The history window of the data.
+    #[serde(default)]
+    pub churn_window: Option<crate::git::ChurnWindow>,
 }
 
 /// A pair of files that change together.
@@ -965,6 +974,9 @@ pub struct RenderData {
     pub changes: Option<ChangesData>,
     pub metadata: Metadata,
     pub score: ScoreData,
+    /// False when the data directory has no score. The value of `score` then
+    /// has no meaning.
+    pub has_score: bool,
     pub score_class: String,
     pub complexity: Option<ComplexityData>,
     pub hotspots: Option<HotspotsData>,

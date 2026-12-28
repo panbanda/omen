@@ -682,8 +682,8 @@ pub struct ReportValidateArgs {
     #[arg(short, long, default_value = ".omen/data")]
     pub data: PathBuf,
 
-    /// Schema directory (embedded by default)
-    #[arg(long)]
+    // The option had no function. It stays, so that a script gets a clear error.
+    #[arg(long, hide = true)]
     pub schema: Option<PathBuf>,
 }
 
@@ -697,7 +697,7 @@ pub struct ReportRenderArgs {
     #[command(flatten)]
     pub output: OutputArgs,
 
-    /// Insights file (optional)
+    /// Directory with the insight files [default: `insights` in the data directory]
     #[arg(long)]
     pub insights: Option<PathBuf>,
 }

@@ -179,9 +179,9 @@ fn run_with_source(
         defect_analyzer = defect_analyzer.with_precomputed_graph(graph);
     }
     results.push(run_instance_and_collect!(&ctx, defect_analyzer, "defect"));
-    results.push(run_and_collect!(
+    results.push(run_instance_and_collect!(
         &ctx,
-        crate::analyzers::changes::Analyzer,
+        super::analyzers::changes_analyzer(config.changes.since.days()),
         "changes"
     ));
 
@@ -355,6 +355,32 @@ mod tests {
         let mut experimental = Config::default();
         experimental.security.experimental = true;
         assert_eq!(security_of(&experimental), 2);
+    }
+
+    #[test]
+    fn test_all_uses_the_configured_window_of_changes() {
+        let repo = crate::git::test_repo::TestRepo::new();
+        repo.write("shop.py", "def helper():\n    return 1\n");
+        repo.commit("feat: start");
+        let mut config = Config::default();
+        config.changes.since = crate::config::HistoryWindow::parse("7d").expect("a window");
+        let mut out = Vec::new();
+        run(
+            &repo.path().to_path_buf(),
+            &config,
+            &Scope::default(),
+            Format::Json,
+            &mut out,
+        )
+        .expect("all");
+        let value: serde_json::Value = serde_json::from_slice(&out).expect("json");
+        let changes = value["analyzers"]
+            .as_array()
+            .expect("analyzers")
+            .iter()
+            .find(|entry| entry["analyzer"] == "changes")
+            .expect("a changes entry");
+        assert_eq!(changes["result"]["churn_window"]["days"], 7);
     }
 
     /// The analyzer entries of `all` on the sources of `language` at `depth`, in a new
