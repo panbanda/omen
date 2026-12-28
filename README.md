@@ -613,6 +613,8 @@ Omen computes a composite repository health score (0-100) that combines multiple
 | Smells          | 5%     | Architectural smells relative to codebase size     |
 | Cohesion        | 15%    | Class cohesion (LCOM) for OO codebases             |
 
+A component without data has no part in the score. For example, code without classes has no cohesion. `skipped_components` names each such component with the reason, and the other weights keep their ratio. When no component has data, the command gives an error and no score.
+
 **Normalization Philosophy:**
 
 Each component metric is normalized to a 0-100 scale where higher is always better. The normalization functions are designed to be:

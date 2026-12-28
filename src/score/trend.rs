@@ -454,7 +454,8 @@ fn calculate_component_trends(points: &[TrendPoint]) -> HashMap<String, Componen
                 name,
                 ComponentTrendStats {
                     slope,
-                    correlation: r_squared.sqrt(), // Correlation is sqrt of R-squared
+                    // R-squared has no sign. The slope has it.
+                    correlation: r_squared.max(0.0).sqrt() * slope.signum(),
                 },
             );
         }
@@ -569,6 +570,26 @@ mod tests {
         let now = Utc::now();
         let result = parse_since_to_datetime("invalid", now);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_correlation_of_a_component_has_the_sign_of_its_slope() {
+        let points: Vec<TrendPoint> = [90, 80, 70]
+            .iter()
+            .enumerate()
+            .map(|(day, &score)| TrendPoint {
+                date: format!("2026-01-0{}", day + 1),
+                score,
+                components: HashMap::from([
+                    ("falls".to_string(), score),
+                    ("rises".to_string(), 100 - score),
+                ]),
+                notable_commits: Vec::new(),
+            })
+            .collect();
+        let trends = calculate_component_trends(&points);
+        assert!((trends["falls"].correlation + 1.0).abs() < 1e-9);
+        assert!((trends["rises"].correlation - 1.0).abs() < 1e-9);
     }
 
     #[test]
