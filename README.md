@@ -43,6 +43,8 @@ There are two types of complexity:
 > [!TIP]
 > Keep cyclomatic complexity under 10 and cognitive complexity under 15 per function.
 
+Omen does not measure a file of more than 1 MB, because it is usually generated. `summary.files_over_size_limit` gives the number of these files, and `summary.skipped_files` gives their names.
+
 </details>
 
 <details>
@@ -141,6 +143,8 @@ There are three types of clones:
 | Type-1 | Exact copies (maybe different whitespace/comments) | Copy-pasted code                        |
 | Type-2 | Same structure, different names                    | Same function with renamed variables    |
 | Type-3 | Similar code with some modifications               | Functions that do almost the same thing |
+
+Omen compares functions, also those in the braces of a Rust macro call such as `cfg_net! { ... }`. A file without a large function is compared as a whole.
 
 **Why it matters:** When you fix a bug in one copy, you have to remember to fix all the other copies too. [Juergens et al. (2009)](https://ieeexplore.ieee.org/document/5070547) found that cloned code has significantly more bugs because fixes don't get applied consistently. The more clones you have, the more likely you'll miss one during updates.
 
@@ -588,7 +592,7 @@ query = '''
 '''
 ```
 
-The capture `@flag_key` (or `@key`) is the key of the flag. A provider or a language that does not exist, a query that does not compile for each of its languages, and a query without that capture are errors.
+The capture `@flag_key` (or `@key`) is the key of the flag. A provider or a language that does not exist, a query that compiles for none of its languages, and a query without that capture are errors. If the query compiles only for some of the languages in the list, Omen writes a warning for each of the other languages and finds no flags in them.
 
 **Why it matters:** [Meinicke et al. (2020)](https://dl.acm.org/doi/10.1145/3379597.3387463) studied feature flags across open-source projects and found that flag ownership (the developer who introduces a flag also removes it) correlates with shorter flag lifespans, helping keep technical debt in check. [Rahman et al. (2018)](https://link.springer.com/article/10.1007/s10664-018-9639-0) studied Google Chrome's 12,000+ feature toggles and found that while they enable rapid releases and flexible deployment, they also introduce technical debt and additional maintenance burden. Regular flag audits prevent your codebase from becoming a maze of unused toggles.
 
@@ -698,7 +702,7 @@ omen search index --force
 omen search query "database connection pooling"
 omen search query "error handling middleware" --top 20
 omen search query "error handling middleware" --top 20 --offset 20
-omen search query "validation" --min-score 0.5
+omen search query "validation" --min-score 0.1
 omen search query "authentication" --files src/auth/session.rs,src/middleware/auth.rs
 
 # Cross-repo search. Each project needs its own index:

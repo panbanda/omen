@@ -79,9 +79,10 @@ stale_days = 90
 providers = []
 
 # Custom providers for in-house systems. A language that does not exist, a
-# query that does not compile for each of the languages, and a query without
-# the capture @key or @flag_key are errors. An empty list of languages means
-# each language whose grammar accepts the query.
+# query that compiles for none of the languages, and a query without the
+# capture @key or @flag_key are errors. A listed language for which the query
+# does not compile gives a warning. An empty list of languages means each
+# language whose grammar accepts the query.
 # [[feature_flags.custom_providers]]
 # name = "my_feature_system"
 # languages = ["ruby"]

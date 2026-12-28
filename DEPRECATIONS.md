@@ -79,9 +79,27 @@ new behaviour, and the necessary change in a client.
 |---|---|---|---|
 | A pattern of `--glob`, `--exclude`, or the `exclude` key that is not a glob | The pattern had no effect. | An error that names the flag or the key and the pattern, and the exit status 1. | Correct the pattern. |
 | `duplicates.min_similarity` out of 0.0 to 1.0, and `score.min` out of 0 to 100 | Each value was accepted. | A configuration error. | Correct the value. |
+| `feature_flags.providers` with a name that is not a provider, such as `generic` | The provider found nothing, and no command gave a message. The example configuration of 5.1.0 named `generic`, which never found a flag. | A configuration error in each command that reads the configuration, also in `mcp`. | Remove the name `generic`. |
+| `feature_flags.custom_providers` with a language that does not exist, a query without `@key` or `@flag_key`, or a query that compiles for none of its languages | The provider found nothing, and no command gave a message. | A configuration error. | Correct the provider. |
+| `feature_flags.custom_providers` with a query that compiles only for some of its languages, such as `(constant)` with `languages = ["ruby", "python"]` | The provider ignored the other languages. | The same result, and a warning on stderr for each language that the provider ignores. | Remove these languages from the list. |
 | `score --fail-under`, `complexity --max-cyclomatic`, and `complexity --max-cognitive` without a gate | No effect and no message. | No effect, and a warning on stderr. | Add `--gate warn` or `--gate error`. |
 | `--changed-since` with `-p` on a directory of a repository, or with a file name that is not ASCII | The changed files were not found, thus the report was empty and its gate passed. | The command analyzes the changed files. | None. |
 | `--ref`, `diff`, and the gate of `security` with `-p` on a directory of a repository | A git error. | `--ref` and the gate of `security` read that directory. `diff` reads the full repository. | None. |
+
+### The results of the analyzers
+
+Most of these analyzers now read the syntax tree in place of the lines of the
+file, so their counts change, and the health score changes with them.
+
+| Area | 5.1.0 | Now | Change in a client |
+|---|---|---|---|
+| `satd` | A marker counted in a line that started with a comment delimiter, also when the line was in a string. | A marker counts in each comment: after code, in the body of a block comment, and in a docstring. The text of a string and a macro definition do not count. `text` is the comment without the code before it. The directive `:nodoc:` of RDoc is not a marker. | None. |
+| `clones` | The lines of the file gave the functions, and some forms and file extensions had none. | The syntax tree gives the functions of each language, also in the braces of a Rust macro call. | None. |
+| `stubs` | Only the usual forms of a function. | Also arrow functions, function expressions, closures, constructors, generators, and class methods. An empty TypeScript function that returns `Promise<void>` is not a stub. | None. |
+| `deadcode` | A name such as `once` was an event handler in each language. An override, a destructor, and a method that only the runtime calls could be dead. | Overrides and the methods that the runtime calls are alive. A handler name is alive only where a framework calls it. | None. |
+| `cohesion` | Classes with the same name were one class in `dit` and `noc`. | The definition identifies a class, and `dit` and `noc` follow the resolved base types. A static field connects the methods that read it, which changes `lcom`. | None. |
+| `flags`: `first_seen`, `last_seen`, `stale` | The dates of the text of the key, in any file. | The dates of the commits of `HEAD` that added or removed a reference. | None. |
+| `complexity` with a file of more than 1 MB | The file was absent, without a message. | `summary.files_over_size_limit` has the number of these files, and `summary.skipped_files` has their names. Each command that uses the complexity writes a warning on stderr. | None, unless the client rejects unknown keys. |
 
 ### SARIF has only findings
 
@@ -97,6 +115,8 @@ new behaviour, and the necessary change in a client.
 | Area | 5.1.0 | Now | Change in a client |
 |---|---|---|---|
 | `search query --include-project` with a path that is not a directory, or a project without an index | The search ignored the project, or made an empty index in it. | An error that names the path. | Run `omen -p <project> search index` first. |
+| An index that 5.1.0 made | Omen used it again. | The complexity and the symbols of an unchanged file are different now, so the next `search index` builds the full index again. Before that, `search query` finds nothing in the project and gives the `no search index` warning. For a project of `--include-project` it is an error. The MCP tool `search` updates the index itself. | Run `omen search index` one time in each project. |
+| Scores of `search` in a project with more than 10,000 different terms | The search kept only the 10,000 most frequent terms, so a rare name gave no result. | The search keeps each term. A rare name gives a result, the scores are lower, and some ranks change. | Use `--min-score 0`, which is the default, or select a new limit. The same applies to `min_score` of the MCP tool. |
 | `search query --files` with `--include-project` | No effect. | The filter applies to each project. A `[label] ` before the path selects one project. | None. |
 | MCP `search` with `include_projects` | A project without an index gave no results. | The tool updates the index of each project before the search. | None. |
 | Result of `search` | `query`, `total_symbols`, and `results`. | Also `root`, the absolute path of the project. | None, unless the client rejects unknown keys. |
@@ -117,6 +137,10 @@ new behaviour, and the necessary change in a client.
 | `semantic::multi_repo::multi_repo_search`, `semantic::search::deduplicate_chunks` | Public functions. | Removed. | Use `multi_repo::Projects` and `search::ranked_definitions`. |
 | `McpServer::run_stdio` | It borrowed the server. | It takes the server. | None. |
 | `SearchOutput::new` | `query`, `total_symbols`, and `results`. | Also the root of the project. | Send the root. |
+| `git::FileChurnEntry` | The fields `commit_count` and `authors`. | The field `commits`, and the methods `commit_count()` and `authors()`. | Call the methods. |
+| The date fields: `generated_at` in `report::types`, `changes`, and `churn`, `timestamp` of `changes`, and `first_commit` and `last_commit` of `churn` | `chrono::DateTime<Utc>`. | `jiff::Timestamp`. The JSON has the same format. | Use the crate `jiff`. |
+| `analyzers::flags::check_providers` | Not available. | It gives a `Result` with the warnings for the custom providers. | None. |
+| `complexity::Analyzer` with a file over the size limit | `Error::Parse`. | `Error::FileTooLarge`. | Read the new variant. |
 
 ## Removed in 5.0
 
