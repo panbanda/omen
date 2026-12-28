@@ -800,6 +800,10 @@ fn file_entries(
         .collect();
     let owners = repo.file_churn(&paths).unwrap_or_default();
     let renamed: BTreeSet<&str> = renames.values().map(String::as_str).collect();
+    let mut symbols_of: BTreeMap<&str, usize> = BTreeMap::new();
+    for symbol in symbols {
+        *symbols_of.entry(symbol.file.as_str()).or_default() += 1;
+    }
 
     let mut files: Vec<FileChange> = file_changes
         .iter()
@@ -818,7 +822,7 @@ fn file_entries(
                 .map(|entry| entry.authors().into_iter().map(String::from).collect())
                 .unwrap_or_default();
             FileChange {
-                symbols_changed: symbols.iter().filter(|symbol| symbol.file == file).count(),
+                symbols_changed: symbols_of.get(file.as_str()).copied().unwrap_or(0),
                 max_cyclomatic: head_complexity.max_cyclomatic(&file),
                 hotspot: hotspots.get(&file).cloned(),
                 owners: authors,
