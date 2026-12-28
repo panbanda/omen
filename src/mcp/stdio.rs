@@ -113,10 +113,7 @@ where
         match event {
             Ok(Event::Line(line)) => match parse_line(&line) {
                 Some(Work::Request(request)) if request.id.is_none() => {
-                    // JSON-RPC notifications have no `id` field; no response expected.
-                    if request.method == "notifications/cancelled" {
-                        cancel(&request, &mut call, &mut waiting);
-                    }
+                    notify(&request, &mut call, &mut waiting);
                 }
                 // A `ping` asks if the server lives, thus it does not wait for a call.
                 Some(Work::Request(request)) if request.method == "ping" => {
@@ -146,10 +143,15 @@ where
     }
 }
 
-/// Stops the request that a `notifications/cancelled` names. The client does
-/// not get an answer for it. The thread of a call that runs ends at its next
+/// Handles a message without an `id`. It gets no answer.
+///
+/// A `notifications/cancelled` stops the request that it names. The client does
+/// not get an answer for that request. The thread of a call that runs ends at its next
 /// read of a file, or at the end of the call.
-fn cancel(notification: &JsonRpcRequest, call: &mut Option<Call>, waiting: &mut VecDeque<Work>) {
+fn notify(notification: &JsonRpcRequest, call: &mut Option<Call>, waiting: &mut VecDeque<Work>) {
+    if notification.method != "notifications/cancelled" {
+        return;
+    }
     let Some(id) = notification
         .params
         .as_ref()
@@ -365,16 +367,16 @@ mod tests {
         });
         let mut waiting: VecDeque<Work> = [request(json!(2)), request(json!(3))].into();
 
-        cancel(&cancel_of(json!(2)), &mut call, &mut waiting);
+        notify(&cancel_of(json!(2)), &mut call, &mut waiting);
         assert!(call.is_some());
         assert_eq!(waiting.len(), 1);
 
-        cancel(&cancel_of(json!("a")), &mut call, &mut waiting);
+        notify(&cancel_of(json!("a")), &mut call, &mut waiting);
         assert!(call.is_none());
         assert!(flag.load(Ordering::Relaxed));
         assert_eq!(waiting.len(), 1);
 
-        cancel(&cancel_of(json!("unknown")), &mut call, &mut waiting);
+        notify(&cancel_of(json!("unknown")), &mut call, &mut waiting);
         assert_eq!(waiting.len(), 1);
     }
 
