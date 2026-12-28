@@ -49,7 +49,10 @@ run.
 | unsafe_html_output | 79 | `template.HTML(text)` |
 
 A sink has a basis: `imported_symbol` (an import binds the callee), `builtin` (the
-language gives the name), or `name_only` (only the name is evidence). A sink in test
+language gives the name), or `name_only` (only the name is evidence). A wildcard import of an
+external package, as `from os import *`, can bind the callee. When the package is a package of
+the sink, the basis is `imported_symbol`. Otherwise the sink keeps the basis that it has without
+the import. A sink in test
 code has the flag `in_test`. The rule for test code is in `docs/TEST_CODE.md`: it
 uses the syntax and the path of the file. A sink in a Go file with the standard header of generated
 code has the flag `in_generated`. The header is a line that matches

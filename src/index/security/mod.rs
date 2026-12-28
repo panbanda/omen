@@ -556,6 +556,103 @@ mod tests {
     }
 
     #[test]
+    fn a_wildcard_import_does_not_hide_a_sink_that_the_language_gives() {
+        let class = "class A {\n  void run(String c) throws Exception {\n    Runtime.getRuntime().exec(c);\n    new ProcessBuilder(c).start();\n    new java.lang.ProcessBuilder(c).start();\n  }\n}\n";
+        for import in [
+            "",
+            "import java.io.IOException;",
+            "import java.util.*;",
+            "import java.util.*; import static java.lang.Math.*;",
+        ] {
+            let source = format!("{import}\n{class}");
+            assert_eq!(
+                found(Language::Java, &[("A.java", &source)]),
+                [
+                    one("A.java", 4, "command_execution", "builtin"),
+                    one("A.java", 5, "command_execution", "builtin"),
+                    one("A.java", 6, "command_execution", "name_only"),
+                ],
+                "{import}"
+            );
+        }
+        for import in ["", "from tkinter import *", "from .widgets import *"] {
+            let source = format!("{import}\n\ndef run(c):\n    eval(c)\n    exec(c)\n");
+            let sinks = sinks(Language::Python, &[("a.py", &source)]);
+            let rows: Vec<(u32, &str, &str)> = sinks
+                .iter()
+                .map(|sink| {
+                    (
+                        sink.range.start_line,
+                        sink.target.as_str(),
+                        sink.basis.name(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                rows,
+                [(4, "eval", "builtin"), (5, "exec", "builtin")],
+                "{import}"
+            );
+        }
+        // A full path does not use the import, and the names of the C library are in each file.
+        let csharp = "using System.IO;\n\nclass A {\n  void Run(string c) {\n    System.Diagnostics.Process.Start(c);\n  }\n}\n";
+        assert_eq!(
+            found(Language::CSharp, &[("A.cs", csharp)]),
+            [one("A.cs", 5, "command_execution", "name_only")]
+        );
+        let cpp = "#include <cstdlib>\nusing namespace boost;\n\nvoid run(const char *c) {\n  system(c);\n  std::system(c);\n}\n";
+        assert_eq!(
+            found(Language::Cpp, &[("a.cpp", cpp)]),
+            [
+                one("a.cpp", 5, "command_execution", "builtin"),
+                one("a.cpp", 6, "command_execution", "imported_symbol"),
+            ]
+        );
+        let rust =
+            "use rayon::prelude::*;\n\nfn run(c: &str) {\n    std::process::Command::new(c);\n}\n";
+        assert_eq!(
+            found(Language::Rust, &[("a.rs", rust)]),
+            [one("a.rs", 4, "command_execution", "imported_symbol")]
+        );
+    }
+
+    #[test]
+    fn a_wildcard_import_that_gives_the_name_is_the_stronger_evidence() {
+        let python = "from subprocess import *\nfrom os import *\n\ndef run(c):\n    system(c)\n    run(c, shell=True)\n    check_output(c, shell=True)\n";
+        assert_eq!(
+            found(Language::Python, &[("a.py", python)]),
+            [
+                one("a.py", 5, "command_execution", "imported_symbol"),
+                one("a.py", 7, "command_execution", "imported_symbol"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_name_that_a_repository_wildcard_gives_is_not_a_sink_of_the_language() {
+        assert_eq!(
+            found(
+                Language::Python,
+                &[
+                    ("tools.py", "def eval(text):\n    return text\n"),
+                    ("a.py", "from tools import *\n\ndef run(c):\n    eval(c)\n"),
+                ],
+            ),
+            []
+        );
+        assert_eq!(
+            found(
+                Language::Java,
+                &[
+                    ("p/ProcessBuilder.java", "package p;\n\nclass ProcessBuilder {\n  ProcessBuilder(String c) {}\n}\n"),
+                    ("p/A.java", "package p;\n\nimport java.util.*;\n\nclass A {\n  void run(String c) {\n    new ProcessBuilder(c);\n  }\n}\n"),
+                ],
+            ),
+            []
+        );
+    }
+
+    #[test]
     fn a_ruby_eval_of_a_block_is_not_code_evaluation() {
         let source = "def run(block, text)\n  instance_eval(&block)\n  instance_eval { 1 }\n  instance_eval(text)\n  eval(text)\nend\n";
         assert_eq!(

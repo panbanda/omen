@@ -293,13 +293,19 @@ enum Owner {
     Repository,
     /// The head is a variable that has no known type.
     Unknown,
-    /// The paths that the written path can mean. `imported` tells that an import gave them.
-    /// `package` is the external package of that import, when the import names one.
+    /// The paths that the written path can mean, the one with the strongest evidence first.
+    /// `package` is the external package of the import, when one import names the head.
     Paths {
-        paths: Vec<Vec<String>>,
-        imported: bool,
+        paths: Vec<OwnerPath>,
         package: Option<String>,
     },
+}
+
+/// One path that a written path can mean.
+struct OwnerPath {
+    segments: Vec<String>,
+    /// An import gave the path.
+    imported: bool,
 }
 
 struct FileContext<'a> {
@@ -523,8 +529,10 @@ impl FileContext<'_> {
             let mut path = Self::binding_prefix(binding, &head);
             path.extend(rest.iter().cloned());
             return Owner::Paths {
-                paths: vec![path],
-                imported: true,
+                paths: vec![OwnerPath {
+                    segments: path,
+                    imported: true,
+                }],
                 package: (binding.target_file == ImportTarget::External)
                     .then(|| package_name(&binding.module_path)),
             };
@@ -545,24 +553,32 @@ impl FileContext<'_> {
         if repository_wildcard || self.defined_near(&head) {
             return Owner::Repository;
         }
-        let mut external: Vec<Vec<String>> = wildcards
+        let mut external: Vec<OwnerPath> = wildcards
             .iter()
             .filter(|binding| !Self::is_repository_target(&binding.target_file))
             .map(|binding| {
                 let mut path = split_path(&binding.module_path);
                 path.extend(written.iter().cloned());
-                path
+                OwnerPath {
+                    segments: path,
+                    imported: true,
+                }
             })
             .collect();
         if !external.is_empty() {
-            // A glob import gives the head of a path only if its module exports a module
-            // with the name of a root, such as `std`. Thus the matcher also keeps the written path.
-            if written.len() > 1 && self.is_root(&head) && !self.global_name(&head) {
-                external.push(written.clone());
+            // A wildcard import can give the head, or not. Thus the matcher also keeps the written
+            // path: a name that the language gives without an import, such as `eval`, or a path
+            // from its root, such as `java.lang.ProcessBuilder`. A glob import gives the head of a
+            // path only if its module exports a module with the name of a root, such as `std`.
+            let from_root = self.is_root(&head);
+            if !(from_root && self.global_name(&head)) {
+                external.push(OwnerPath {
+                    imported: from_root && written.len() > 1,
+                    segments: written,
+                });
             }
             return Owner::Paths {
                 paths: external,
-                imported: true,
                 package: None,
             };
         }
@@ -570,8 +586,10 @@ impl FileContext<'_> {
             return Owner::Repository;
         }
         Owner::Paths {
-            paths: vec![written],
-            imported: false,
+            paths: vec![OwnerPath {
+                segments: written,
+                imported: false,
+            }],
             package: None,
         }
     }
@@ -637,16 +655,26 @@ impl FileContext<'_> {
         path.join(".")
     }
 
-    /// Tells how a path matches a row, if it does.
-    fn path_match(
+    /// The first path that matches a row, and how it matches.
+    fn first_match<'p>(
         &self,
         module: &str,
         callee: &str,
-        path: &[String],
-        imported: bool,
-    ) -> Option<SinkBasis> {
+        paths: &'p [OwnerPath],
+    ) -> Option<(SinkBasis, &'p OwnerPath)> {
+        paths
+            .iter()
+            .find_map(|path| Some((self.path_match(module, callee, path)?, path)))
+    }
+
+    /// Tells how a path matches a row, if it does.
+    fn path_match(&self, module: &str, callee: &str, path: &OwnerPath) -> Option<SinkBasis> {
+        let OwnerPath {
+            segments: path,
+            imported,
+        } = path;
         let implicit = self.implicit_modules();
-        let mut forms: Vec<(Vec<String>, bool)> = vec![(path.to_vec(), false)];
+        let mut forms: Vec<(Vec<String>, bool)> = vec![(path.clone(), false)];
         for module in &implicit {
             let mut prefixed = module.clone();
             prefixed.extend(path.iter().cloned());
@@ -668,7 +696,7 @@ impl FileContext<'_> {
             if !callee_found || !modules.iter().any(|module| module == owner) {
                 continue;
             }
-            return Some(if imported {
+            return Some(if *imported {
                 SinkBasis::ImportedSymbol
             } else if *through_implicit || form.len() == 1 {
                 SinkBasis::Builtin
@@ -781,22 +809,14 @@ impl FileContext<'_> {
                         && !self.resolver_selected_repository(reference))
                     .then(|| (SinkBasis::NameOnly, format!("*.{}", reference.name))),
                     (_, Owner::Repository) => None,
-                    (
-                        Target::Path { module, callee },
-                        Owner::Paths {
-                            paths, imported, ..
-                        },
-                    ) => paths
-                        .iter()
-                        .find_map(|path| {
-                            self.path_match(module, callee, path, *imported)
-                                .map(|basis| (basis, self.target_of(path)))
-                        })
-                        .filter(|_| {
-                            *imported
+                    (Target::Path { module, callee }, Owner::Paths { paths, .. }) => self
+                        .first_match(module, callee, paths)
+                        .filter(|(_, path)| {
+                            path.imported
                                 || (written_length > 1 && !self.syntax.global_namespace)
                                 || !self.resolver_selected_repository(reference)
-                        }),
+                        })
+                        .map(|(basis, path)| (basis, self.target_of(&path.segments))),
                     _ => None,
                 };
                 let Some((basis, target)) = matched else {
@@ -886,12 +906,9 @@ impl FileContext<'_> {
             .collect();
         let function = chain_segments(&function_text)?;
         let is_promisify = match self.resolve(&function, chain, start) {
-            Owner::Paths {
-                paths, imported, ..
-            } => paths.iter().any(|path| {
-                self.path_match("util|node:util", "promisify", path, imported)
-                    .is_some()
-            }),
+            Owner::Paths { paths, .. } => self
+                .first_match("util|node:util", "promisify", &paths)
+                .is_some(),
             Owner::Repository | Owner::Unknown => false,
         };
         let arguments = syntax::arguments(node, self.file.language);
@@ -946,6 +963,7 @@ impl FileContext<'_> {
         }
         match self.resolve(&written, chain, at) {
             Owner::Paths { paths, .. } => paths.iter().any(|path| {
+                let path = &path.segments;
                 path.len() >= 2
                     && path[0] == "yaml"
                     && path
@@ -1151,11 +1169,7 @@ impl FileContext<'_> {
                 }
                 let chain = self.owner_chain(self.enclosing_position(node.start_byte()));
                 return match self.resolve(&written, &chain, node.start_byte()) {
-                    Owner::Paths {
-                        paths, imported, ..
-                    } => paths
-                        .iter()
-                        .any(|path| self.path_match(module, owner, path, imported).is_some()),
+                    Owner::Paths { paths, .. } => self.first_match(module, owner, &paths).is_some(),
                     Owner::Repository | Owner::Unknown => false,
                 };
             }
@@ -1371,10 +1385,7 @@ impl FileContext<'_> {
             return;
         }
         let chain = self.owner_chain(self.enclosing_position(node.start_byte()));
-        let Owner::Paths {
-            paths, imported, ..
-        } = self.resolve(&written, &chain, node.start_byte())
-        else {
+        let Owner::Paths { paths, .. } = self.resolve(&written, &chain, node.start_byte()) else {
             return;
         };
         for spec in &self.specs {
@@ -1392,10 +1403,7 @@ impl FileContext<'_> {
             {
                 continue;
             }
-            let basis = paths
-                .iter()
-                .find_map(|path| self.path_match(module, name, path, imported));
-            if let Some(basis) = basis {
+            if let Some((basis, _)) = self.first_match(module, name, &paths) {
                 sinks.push(self.sink(
                     spec.category,
                     Span::of(&node),
@@ -1421,10 +1429,7 @@ impl FileContext<'_> {
         }
         let chain = self.owner_chain(self.enclosing_position(node.start_byte()));
         let owner = self.resolve(&written, &chain, node.start_byte());
-        let Owner::Paths {
-            paths, imported, ..
-        } = owner
-        else {
+        let Owner::Paths { paths, .. } = owner else {
             return false;
         };
         for spec in &self.specs {
@@ -1436,10 +1441,7 @@ impl FileContext<'_> {
             {
                 continue;
             }
-            let basis = paths
-                .iter()
-                .find_map(|path| self.path_match(module, name, path, imported));
-            if let Some(basis) = basis {
+            if let Some((basis, _)) = self.first_match(module, name, &paths) {
                 sinks.push(self.sink(
                     spec.category,
                     Span::of(&node),

@@ -373,3 +373,18 @@ fn test_the_key_of_an_inline_handler_stays_in_the_security_analysis() {
         assert!(!output.contains("<inline@"), "{arguments:?}: {output}");
     }
 }
+
+/// A wildcard import must not hide a built-in sink from the gate.
+#[test]
+fn test_the_gate_counts_a_builtin_sink_in_a_file_with_a_wildcard_import() {
+    let base = "from tkinter import *\n\ndef run(text):\n    return text\n";
+    let head = "from tkinter import *\n\ndef run(text):\n    return eval(text)\n";
+    let directory = two_commits_of(base, head);
+    let output = omen(
+        directory.path(),
+        &["security", "-t", "main", "--gate", "error"],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("1 new sink"), "{stderr}");
+}
