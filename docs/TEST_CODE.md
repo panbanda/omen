@@ -87,6 +87,28 @@ read calls them:
   `#[expect(dead_code)]`, or the lint group `unused`. The attribute can be on
   the function, on its module, on its `impl` block, or an inner attribute of
   the file. The compiler does not report such a function, and omen agrees.
+- A method that the source marks as an override: `@Override` in Java,
+  `override` in C#, C++, and TypeScript, and an explicit interface
+  implementation in C#.
+- A method that can override a member of a type outside the repository, such as
+  `Runnable`, `IDisposable`, or `HTMLElement`. In Java and C#, the method is
+  `public` or `protected`. In C++, it is `virtual`. In the JavaScript family,
+  it is not private. The type can also be a base of a base.
+- A C++ destructor, operator, and conversion operator, and a C# finalizer.
+- A method that the runtime calls by a fixed name: `begin` and `end` in C++;
+  `GetEnumerator`, `GetAsyncEnumerator`, `GetAwaiter`, and `Deconstruct` in C#;
+  the methods of `Object` and the private serialization methods, such as
+  `readObject`, in Java;
+  `toString`, `toLocaleString`, `toJSON`, `valueOf`, `then`, a method with a
+  name such as `[Symbol.iterator]`, and the callbacks of a custom element in
+  the JavaScript family; a name that starts with `__` in PHP; and the hooks
+  such as `method_missing`, `respond_to_missing?`, and `inherited` in Ruby.
+- An event handler that a template or a designer file can name. In the
+  JavaScript family, this is a function with a name such as `onSave`,
+  `saveHandler`, or `handler`. In Java, it is a method such as `onSave`. In C#,
+  it is a method such as `OnSave`, `SaveHandler`, or `Handle`. In C++, it is a
+  method such as `OnPaint` or `on_save_clicked`. In the other languages, the
+  source that installs a handler names it, and that is a use.
 
 Each of these definitions is a root of the reachability. Thus a function that
 only a `#[ctor]` function calls is used.
@@ -104,6 +126,9 @@ Other rules for Rust:
   because the tokens do not show a receiver.
 - The string of `#[serde(default = "path")]` and of
   `#[schemars(schema_with = "path")]` names a function.
+
+An identifier in the body of a C or C++ macro is a use of each function with
+that name. A name in a string or a comment of the body is not a use.
 
 A Ruby symbol such as `:authenticate` names the method `authenticate`. Thus
 `before_action :authenticate` and `send(:authenticate)` use the method.

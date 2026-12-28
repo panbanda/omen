@@ -98,12 +98,7 @@ omen stubs --gate warn
 <details>
 <summary><strong>Dead Code Detection</strong> - Code that exists but never runs</summary>
 
-Dead code includes:
-
-- Functions that are never called
-- Variables that are assigned but never used
-- Classes that are never instantiated
-- Code after a `return` statement that can never execute
+Omen finds the functions and the methods that no entry point reaches. It does not examine variables, classes, or the statements in a function.
 
 **Why it matters:** Dead code isn't just clutter. It confuses new developers who think it must be important. It increases build times and binary sizes. Worst of all, it can hide bugs - if someone "fixes" dead code thinking it runs, they've wasted time. [Romano et al. (2020)](https://ieeexplore.ieee.org/document/8370748) found that dead code is a strong predictor of other code quality problems.
 
@@ -883,7 +878,7 @@ Omen includes a Model Context Protocol (MCP) server that exposes all analyzers a
 - `complexity` - Cyclomatic and cognitive complexity
 - `satd` - Self-admitted technical debt detection
 - `stubs` - Incomplete/placeholder implementation detection (read-only; does not gate)
-- `deadcode` - Unused functions and variables
+- `deadcode` - Unused functions and methods
 - `churn` - Git file change frequency
 - `clones` - Code clones detection
 - `defect` - File-level defect probability (PMAT)
