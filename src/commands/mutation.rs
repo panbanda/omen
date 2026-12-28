@@ -19,12 +19,13 @@ pub fn run(
     path: &PathBuf,
     config: &Config,
     args: &MutationArgs,
+    // The value of the global option `--jobs`.
+    jobs: Option<usize>,
     format: Format,
     mut out: &mut dyn Write,
 ) -> crate::core::Result<()> {
     use crate::analyzers::mutation;
-    use crate::analyzers::mutation::ml_predictor::{SurvivabilityPredictor, TrainingData};
-    use crate::analyzers::mutation::MutantStatus;
+    use crate::analyzers::mutation::ml_predictor::SurvivabilityPredictor;
 
     // Route glob/exclude/changed-since through the same shared helper every
     // other analyzer uses, instead of hand-rolling glob/exclude here. This
@@ -88,7 +89,13 @@ pub fn run(
         .operators(operators)
         .mode(mode)
         .test_command(args.test_command.clone())
+        .build_command(args.build_command.clone())
         .timeout(args.timeout)
+        .jobs(jobs.unwrap_or(1))
+        .coverage_path(args.coverage.clone())
+        .incremental(args.incremental)
+        .base_ref(args.base_ref.clone())
+        .skip_equivalent(args.skip_equivalent)
         .dry_run(args.dry_run)
         .allow_dirty(args.allow_dirty);
 
@@ -151,6 +158,9 @@ pub fn run(
                     "- **Skipped**: {} (ML predicted)",
                     result.summary.skipped
                 );
+            }
+            for (name, count) in filtered_mutants(&result.summary) {
+                say!(out, "- **{name}**: {count}");
             }
             say!(
                 out,
@@ -244,6 +254,9 @@ pub fn run(
                     result.summary.error
                 );
             }
+            for (name, count) in filtered_mutants(&result.summary) {
+                say!(out, "{name}: {count}");
+            }
             say!(
                 out,
                 "Mutation Score: {:.1}%",
@@ -263,9 +276,26 @@ pub fn run(
         }
     }
 
+    // Write the history before the gate: a run with a low score has the
+    // surviving mutants that the model learns from. An error of the history
+    // must not hide the result of the gate.
+    let recorded = if args.record && !args.dry_run {
+        record_history(path, &result)
+    } else {
+        Ok(())
+    };
+    if let Err(error) = &recorded {
+        eprintln!("Warning: The results are not in the history: {error}");
+    }
+
     // The gate fails if the mutation score is below `--min-score`.
     let gate = resolve_gate_mode(args.gate.mode, config.mutation.gate);
-    if gate != GateMode::Off && result.summary.mutation_score < args.min_score {
+    let has_no_change = args.incremental
+        && !args.dry_run
+        && result.summary.total_mutants + result.summary.uncovered == 0;
+    if gate != GateMode::Off && has_no_change {
+        eprintln!("The gate does not apply: the changed files have no mutant.");
+    } else if gate != GateMode::Off && result.summary.mutation_score < args.min_score {
         let message = format!(
             "Mutation score {:.1}% is below minimum threshold {:.1}%",
             result.summary.mutation_score * 100.0,
@@ -278,64 +308,72 @@ pub fn run(
         )?;
     }
 
-    // Save results to history if --record flag is set
-    if args.record && !args.dry_run {
-        use std::io::Write;
+    recorded
+}
 
-        let history_path = path.join(".omen/mutation-history.jsonl");
+/// The mutants that an option removed from the run, for each option.
+fn filtered_mutants(
+    summary: &crate::analyzers::mutation::Summary,
+) -> impl Iterator<Item = (&'static str, usize)> {
+    [
+        ("Skipped as equivalent (estimate)", summary.equivalent),
+        ("Skipped in files without a change", summary.unchanged),
+        ("Skipped on lines without coverage", summary.uncovered),
+    ]
+    .into_iter()
+    .filter(|(_, count)| *count > 0)
+}
 
-        // Ensure .omen directory exists
-        if let Some(parent) = history_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
+/// Add each killed and each surviving mutant to the history, as one line of
+/// JSON.
+fn record_history(
+    path: &std::path::Path,
+    result: &crate::analyzers::mutation::Analysis,
+) -> crate::core::Result<()> {
+    use crate::analyzers::mutation::ml_predictor::TrainingData;
+    use crate::analyzers::mutation::MutantStatus;
 
-        // Append results to history file (JSONL format - one JSON object per line)
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&history_path);
-
-        match file {
-            Ok(mut f) => {
-                let mut count = 0;
-                for file_result in &result.files {
-                    let source =
-                        std::fs::read_to_string(path.join(&file_result.file)).unwrap_or_default();
-
-                    for mutation_result in &file_result.mutants {
-                        let was_killed = match mutation_result.status {
-                            MutantStatus::Killed => true,
-                            MutantStatus::Survived => false,
-                            _ => continue,
-                        };
-
-                        let lines: Vec<&str> = source.lines().collect();
-                        let line_idx = mutation_result.mutant.line.saturating_sub(1) as usize;
-                        let start = line_idx.saturating_sub(5);
-                        let end = (line_idx + 6).min(lines.len());
-                        let source_context = lines[start..end].join("\n");
-
-                        let record = TrainingData {
-                            mutant: mutation_result.mutant.clone(),
-                            source_context,
-                            was_killed,
-                            execution_time_ms: mutation_result.duration_ms,
-                        };
-
-                        if let Ok(json) = serde_json::to_string(&record) {
-                            let _ = writeln!(f, "{}", json);
-                            count += 1;
-                        }
-                    }
-                }
-                eprintln!("Saved {} results to {}", count, history_path.display());
-            }
-            Err(e) => {
-                eprintln!("Warning: Failed to open history file: {}", e);
-            }
+    let mut lines = Vec::new();
+    let mut count = 0;
+    for file_result in &result.files {
+        let source = std::fs::read_to_string(path.join(&file_result.file)).unwrap_or_default();
+        let source: Vec<&str> = source.lines().collect();
+        for mutation_result in &file_result.mutants {
+            let was_killed = match mutation_result.status {
+                MutantStatus::Killed => true,
+                MutantStatus::Survived => false,
+                _ => continue,
+            };
+            let line = (mutation_result.mutant.line.saturating_sub(1) as usize).min(source.len());
+            let context = &source[line.saturating_sub(5)..(line + 6).min(source.len())];
+            let record = TrainingData {
+                mutant: mutation_result.mutant.clone(),
+                source_context: context.join("\n"),
+                was_killed,
+                execution_time_ms: mutation_result.duration_ms,
+            };
+            serde_json::to_writer(&mut lines, &record)?;
+            lines.push(b'\n');
+            count += 1;
         }
     }
 
+    let history_path = path.join(".omen/mutation-history.jsonl");
+    let write = || {
+        std::fs::create_dir_all(path.join(".omen"))?;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&history_path)?
+            .write_all(&lines)
+    };
+    write().map_err(|error: std::io::Error| {
+        crate::core::Error::analysis(format!(
+            "Failed to write {}: {error}",
+            history_path.display()
+        ))
+    })?;
+    eprintln!("Saved {count} results to {}", history_path.display());
     Ok(())
 }
 

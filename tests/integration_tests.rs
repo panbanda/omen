@@ -733,8 +733,10 @@ fn assert_signal_restores_active_source_file(
             .unwrap()
             .success());
     }
+    // The run without a mutant passes. The marker tells that a mutant is in
+    // the file that the test command reads.
     let test_command = format!(
-        "{test_command_prefix}touch '{}' && sleep 2",
+        "if ! grep -q '{{ 1 }}' lib.rs; then {test_command_prefix}touch '{}' && sleep 2; fi",
         marker.display()
     );
     #[allow(deprecated)]
@@ -762,7 +764,9 @@ fn assert_signal_restores_active_source_file(
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert!(marker.exists(), "mutation test command did not start");
-    assert_ne!(std::fs::read_to_string(&source).unwrap(), original);
+    // The mutant is in a copy of the checkout.
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), original);
+    assert!(!mutation_trees(scratch.path()).is_empty());
 
     let target = if to_group {
         -(child.id() as i32)
@@ -774,6 +778,18 @@ fn assert_signal_restores_active_source_file(
 
     assert_eq!(status.code(), Some(expected_code));
     assert_eq!(std::fs::read_to_string(source).unwrap(), original);
+    assert_eq!(mutation_trees(scratch.path()), Vec::<String>::new());
+}
+
+/// The copies of a checkout that mutation runs left in a temporary directory.
+#[cfg(unix)]
+#[cfg(feature = "mutation")]
+fn mutation_trees(directory: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|name| name.starts_with("omen-mutation-tree-"))
+        .collect()
 }
 
 #[cfg(unix)]
@@ -2801,7 +2817,7 @@ fn test_mutation_runs_and_records_in_the_repository_from_another_directory() {
         .current_dir(elsewhere.path())
         .args(["-p", repository.path().to_str().unwrap(), "-f", "json"])
         .args(["mutation", "--record", "--test-command"])
-        .arg(format!("touch {marker}"))
+        .arg(format!("test -f src/lib.rs && touch {marker}"))
         .output()
         .expect("command runs");
     assert!(
@@ -2815,7 +2831,8 @@ fn test_mutation_runs_and_records_in_the_repository_from_another_directory() {
         parsed["summary"]["survived"].as_u64().unwrap() > 0,
         "{parsed:#?}"
     );
-    assert!(repository.path().join(marker).exists());
+    // The test command runs in a copy of the repository.
+    assert!(!repository.path().join(marker).exists());
     assert!(!elsewhere.path().join(marker).exists());
     let history =
         std::fs::read_to_string(repository.path().join(".omen/mutation-history.jsonl")).unwrap();

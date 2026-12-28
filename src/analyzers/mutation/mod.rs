@@ -10,14 +10,16 @@
 //! to source code and checking if the test suite catches them. A mutation that
 //! is detected by tests is "killed"; one that isn't is "survived".
 //!
-//! **Mutation Score** = Killed / (Killed + Survived)
+//! **Mutation Score** = Killed / (Killed + Survived). A timeout, a build error,
+//! and a mutant that did not run have no effect on the score.
 //!
 //! A higher mutation score indicates more effective tests.
 //!
 //! # Safety
 //!
-//! This module uses RAII guards to ensure source files are always restored
-//! to their original state, even if a panic occurs during testing.
+//! A run does not write to the checkout. Each worker has a copy of the checkout
+//! and changes one file of its copy at a time. An RAII guard restores the file
+//! before the next mutant.
 
 pub mod ci;
 pub mod coverage;
@@ -30,10 +32,11 @@ mod operator;
 pub mod operators;
 mod safety;
 pub mod worker;
+mod workspace;
 
 pub use executor::{
-    detect_test_command, AsyncMutantExecutor, ExecutionResult, ExecutorConfig, MutantExecutor,
-    ProgressCallback,
+    detect_build_command, detect_test_command, AsyncMutantExecutor, ExecutionResult,
+    ExecutorConfig, MutantExecutor, ProgressCallback,
 };
 pub use generator::{filter_by_lines, filter_by_operators, MutantGenerator};
 pub use mutant::{Mutant, MutantStatus, MutationResult};
@@ -52,8 +55,7 @@ pub use worker::{
 };
 
 use std::collections::HashMap;
-use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -62,7 +64,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::core::{AnalysisContext, Analyzer as AnalyzerTrait, Error, Result};
+use crate::core::{AnalysisContext, Analyzer as AnalyzerTrait, Error, FileSet, Result, SourceFile};
 
 /// Mutation testing mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -82,18 +84,24 @@ pub struct Analyzer {
     operators: Vec<String>,
     /// Test command to run.
     test_command: Option<String>,
+    /// Command that compiles the code before the tests of each mutant.
+    build_command: Option<String>,
     /// Timeout in seconds.
     timeout_secs: u64,
     /// Whether to only generate mutants (no execution).
     dry_run: bool,
     /// Minimum mutation score threshold for check mode.
     min_score: Option<f64>,
-    /// Number of parallel workers (0 = auto-detect).
+    /// Number of parallel workers (0 = auto-detect). Each worker has its own
+    /// copy of the checkout.
     jobs: usize,
     /// Path to coverage JSON for filtering.
     coverage_path: Option<PathBuf>,
     /// Incremental mode (only changed files).
     incremental: bool,
+    /// The reference that the incremental mode compares with. Without it, the
+    /// reference is the default branch.
+    base_ref: Option<String>,
     /// Skip likely-equivalent mutants.
     skip_equivalent: bool,
     /// Mutation mode.
@@ -120,12 +128,14 @@ impl Analyzer {
         Self {
             operators: Vec::new(),
             test_command: None,
+            build_command: None,
             timeout_secs: 30,
             dry_run: false,
             min_score: None,
-            jobs: 0,
+            jobs: 1,
             coverage_path: None,
             incremental: false,
+            base_ref: None,
             skip_equivalent: false,
             mode: MutationMode::All,
             output_survivors: None,
@@ -144,6 +154,13 @@ impl Analyzer {
     /// Set the test command.
     pub fn test_command(mut self, cmd: Option<String>) -> Self {
         self.test_command = cmd;
+        self
+    }
+
+    /// Set the build command. If it fails for a mutant, the mutant is a build
+    /// error and has no effect on the score.
+    pub fn build_command(mut self, cmd: Option<String>) -> Self {
+        self.build_command = cmd;
         self
     }
 
@@ -186,6 +203,12 @@ impl Analyzer {
     /// Enable incremental mode (only test changed files).
     pub fn incremental(mut self, incremental: bool) -> Self {
         self.incremental = incremental;
+        self
+    }
+
+    /// Set the reference that the incremental mode compares with.
+    pub fn base_ref(mut self, base_ref: Option<String>) -> Self {
+        self.base_ref = base_ref;
         self
     }
 
@@ -251,61 +274,325 @@ impl Analyzer {
         }
     }
 
-    /// Generate mutants for all files without executing tests.
-    pub fn generate_only(&self, ctx: &AnalysisContext<'_>) -> Result<Analysis> {
-        let start = Instant::now();
+    /// The commands of the run: the build command, if there is one, and the
+    /// test command.
+    fn commands(&self, project_root: &Path) -> Result<(Option<String>, String)> {
+        let detected_build = detect_build_command(project_root);
+        let build_command = match (&self.build_command, &self.test_command) {
+            (Some(command), _) => Some(command.clone()),
+            (None, None) => detected_build,
+            (None, Some(_)) => {
+                if let Some(command) = detected_build {
+                    eprintln!(
+                        "Warning: Without --build-command, a mutant that does not compile counts as killed. For this project, the command can be '{command}'."
+                    );
+                }
+                None
+            }
+        };
+        let test_command = self
+            .test_command
+            .clone()
+            .or_else(|| detect_test_command(project_root))
+            .ok_or_else(|| {
+                Error::analysis("Could not detect test command. Please provide --test-command")
+            })?;
+        Ok((build_command, test_command))
+    }
 
+    /// Generate the mutants of all files and apply the filters. A dry run and
+    /// a run with tests use the same mutants.
+    fn plan(&self, ctx: &AnalysisContext<'_>) -> Result<Plan> {
         let generator = self.generator()?;
-        let total_files = ctx.files.len();
-        let counter = Arc::new(AtomicUsize::new(0));
+        let root = ctx.files.root();
+        let coverage = match &self.coverage_path {
+            Some(path) => {
+                Some(coverage::parse_auto(path)?.for_repository(root, &go_modules(ctx.files))?)
+            }
+            None => None,
+        };
 
-        // Generate mutants for all files in parallel
-        let all_mutants: Vec<Mutant> = ctx
+        let total_files = ctx.files.len();
+        let counter = AtomicUsize::new(0);
+        let index = test_code_index(ctx)?;
+        let index: HashMap<&str, _> = index
+            .files
+            .iter()
+            .map(|file| (file.file.as_str(), file))
+            .collect();
+
+        let generated: Vec<(PathBuf, SourceFile, Vec<Mutant>)> = ctx
             .files
             .files()
             .par_iter()
             .filter_map(|path| {
-                let result = generator
-                    .generate_for_repository_file(ctx.files.root(), path)
+                let file = SourceFile::load(root.join(path)).ok()?;
+                let mut mutants = generator
+                    .generate_for_content(&file.content, file.language, path)
                     .ok()?;
+                // A changed value in a test fails the test, thus such a mutant
+                // tells nothing about the quality of the tests.
+                if let Some(symbols) = index.get(path.to_string_lossy().as_ref()) {
+                    mutants.retain(|mutant| !symbols.is_test_at(mutant.byte_range.0));
+                }
                 let current = counter.fetch_add(1, Ordering::Relaxed) + 1;
                 ctx.report_progress(current, total_files);
-                Some(result)
+                Some((path.clone(), file, mutants))
             })
-            .flatten()
             .collect();
 
-        let duration = start.elapsed();
-
-        // Build file-level results (all pending)
-        let mut file_results: HashMap<PathBuf, FileResult> = HashMap::new();
-        for mutant in &all_mutants {
-            let entry = file_results
-                .entry(mutant.file_path.clone())
-                .or_insert_with(|| FileResult {
-                    file: mutant.file_path.to_string_lossy().to_string(),
-                    mutants: Vec::new(),
-                    killed: 0,
-                    survived: 0,
-                    timeout: 0,
-                    error: 0,
-                    skipped: 0,
-                    score: 0.0,
-                });
-
-            entry.mutants.push(MutationResult::new(
-                mutant.clone(),
-                MutantStatus::Pending,
-                0,
-            ));
+        let mut plan = Plan::default();
+        let mut files = HashMap::new();
+        let mut mutants = Vec::new();
+        for (path, file, file_mutants) in generated {
+            files.insert(path, file);
+            mutants.extend(file_mutants);
         }
 
-        let mut files: Vec<FileResult> = file_results.into_values().collect();
-        files.sort_by(|left, right| left.file.cmp(&right.file));
-        let summary = build_summary(&files, duration.as_millis() as u64);
+        if self.incremental {
+            let base_ref = match &self.base_ref {
+                Some(base_ref) => base_ref.clone(),
+                None => super::changes::detect_default_branch(root)?,
+            };
+            let total = mutants.len();
+            mutants = ci::IncrementalMutation::new(&base_ref).filter_to_changes(mutants, root)?;
+            plan.unchanged = total - mutants.len();
+        }
+        if let Some(coverage) = coverage {
+            let (covered, uncovered) = coverage.filter_covered(mutants);
+            mutants = covered;
+            plan.uncovered = uncovered.len();
+        }
 
-        Ok(Analysis { files, summary })
+        let mut by_file: HashMap<PathBuf, Vec<Mutant>> = HashMap::new();
+        for mutant in mutants {
+            by_file
+                .entry(mutant.file_path.clone())
+                .or_default()
+                .push(mutant);
+        }
+        plan.files = by_file
+            .into_iter()
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .filter_map(|(path, mutants)| {
+                let file = files.get(&path)?;
+                Some(self.plan_file(path, file, mutants))
+            })
+            .collect();
+        plan.files
+            .sort_by(|left, right| left.result.file.cmp(&right.result.file));
+        Ok(plan)
     }
+
+    /// Give the mutants that the run must not test their final status.
+    fn plan_file(&self, path: PathBuf, file: &SourceFile, mutants: Vec<Mutant>) -> FilePlan {
+        let mut result = FileResult {
+            file: path.to_string_lossy().to_string(),
+            ..FileResult::default()
+        };
+
+        let equivalent: std::collections::HashSet<String> = if self.skip_equivalent {
+            crate::parser::Parser::new()
+                .parse(&file.content, file.language, &path)
+                .map(|parsed| {
+                    equivalent::EquivalenceScorer::new()
+                        .filter_with_scores(mutants.clone(), &parsed, EQUIVALENCE_THRESHOLD)
+                        .filtered
+                        .into_iter()
+                        .map(|scored| scored.mutant.id)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
+
+        let text = String::from_utf8_lossy(&file.content);
+        let lines: Vec<&str> = text.lines().collect();
+        let mut to_execute = Vec::new();
+        for mutant in mutants {
+            if equivalent.contains(&mutant.id) {
+                result.equivalent += 1;
+                result
+                    .mutants
+                    .push(MutationResult::new(mutant, MutantStatus::Equivalent, 0));
+            } else if self.is_predicted_kill(&mutant, &lines) {
+                result.skipped += 1;
+                result
+                    .mutants
+                    .push(MutationResult::new(mutant, MutantStatus::Skipped, 0));
+            } else {
+                to_execute.push(mutant);
+            }
+        }
+        FilePlan {
+            path,
+            source: file.content.to_vec(),
+            result,
+            to_execute,
+        }
+    }
+
+    /// The trained model predicts, with the necessary probability, that the
+    /// tests kill the mutant.
+    fn is_predicted_kill(&self, mutant: &Mutant, lines: &[&str]) -> bool {
+        let (Some(threshold), Some(predictor)) = (self.skip_predicted_threshold, &self.predictor)
+        else {
+            return false;
+        };
+        // The context is five lines before and after the mutation.
+        let line = (mutant.line.saturating_sub(1) as usize).min(lines.len());
+        let context = lines[line.saturating_sub(5)..(line + 6).min(lines.len())].join("\n");
+        predictor.predict(mutant, &context).kill_probability >= threshold
+    }
+
+    /// Generate mutants for all files without executing tests.
+    pub fn generate_only(&self, ctx: &AnalysisContext<'_>) -> Result<Analysis> {
+        let start = Instant::now();
+        let mut plan = self.plan(ctx)?;
+        for file in &mut plan.files {
+            let pending = std::mem::take(&mut file.to_execute);
+            file.result.mutants.extend(
+                pending
+                    .into_iter()
+                    .map(|mutant| MutationResult::new(mutant, MutantStatus::Pending, 0)),
+            );
+        }
+        Ok(plan.into_analysis(start))
+    }
+
+    /// Test each mutant of the plan. Each worker has a copy of the checkout,
+    /// and the tests must pass in each copy before the first mutant.
+    fn execute(
+        &self,
+        plan: &Plan,
+        project_root: &Path,
+        config: ExecutorConfig,
+    ) -> Result<Vec<MutationResult>> {
+        let mutants: Vec<Mutant> = plan
+            .files
+            .iter()
+            .flat_map(|file| file.to_execute.iter().cloned())
+            .collect();
+        if mutants.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sources = plan
+            .files
+            .iter()
+            .map(|file| (file.path.clone(), file.source.clone()))
+            .collect();
+
+        let jobs = self.effective_jobs().min(mutants.len());
+        let workspaces = (0..jobs)
+            .map(|_| workspace::Workspace::copy_of(project_root))
+            .collect::<Result<Vec<_>>>()?;
+        let trees = workspaces
+            .iter()
+            .map(|workspace| workspace.root().to_path_buf())
+            .collect();
+        let executor = AsyncMutantExecutor::new(config.jobs(jobs).working_dirs(trees));
+
+        // The caller can be in an async runtime, for example in the server.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let runtime = tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(jobs)
+                        .enable_all()
+                        .build()
+                        .map_err(|error| {
+                            Error::analysis(format!("Failed to create mutation runtime: {error}"))
+                        })?;
+                    runtime.block_on(async {
+                        let executor = executor.check_clean_code().await?;
+                        executor.execute_mutants(&mutants, &sources).await
+                    })
+                })
+                .join()
+        })
+        .map_err(|_| Error::analysis("Mutation executor thread panicked"))?
+    }
+}
+
+/// The equivalence score at which `--skip-equivalent` removes a mutant. Only a
+/// mutant in a log call or in code that does not run has this score.
+const EQUIVALENCE_THRESHOLD: f64 = 0.95;
+
+/// The mutants of a run after the filters.
+#[derive(Default)]
+struct Plan {
+    files: Vec<FilePlan>,
+    /// The number of mutants in files that did not change.
+    unchanged: usize,
+    /// The number of mutants on lines that no test runs.
+    uncovered: usize,
+}
+
+struct FilePlan {
+    path: PathBuf,
+    source: Vec<u8>,
+    /// The mutants that have a final status.
+    result: FileResult,
+    to_execute: Vec<Mutant>,
+}
+
+impl Plan {
+    fn into_analysis(self, start: Instant) -> Analysis {
+        let files: Vec<FileResult> = self
+            .files
+            .into_iter()
+            .map(|file| file.result)
+            .filter(|file| !file.mutants.is_empty())
+            .collect();
+        let mut summary = build_summary(&files, start.elapsed().as_millis() as u64);
+        summary.unchanged = self.unchanged;
+        summary.uncovered = self.uncovered;
+        Analysis { files, summary }
+    }
+}
+
+/// The index that tells which code is test code. A `#[cfg(test)]` declaration
+/// can be in a different file than its module, thus the index has each file of
+/// the repository, not only the target files.
+fn test_code_index(ctx: &AnalysisContext<'_>) -> Result<Arc<crate::index::build::CodeIndex>> {
+    let root = ctx.files.root().to_path_buf();
+    let mut files = FileSet::from_path(&root, ctx.config)?.files().to_vec();
+    files.extend(ctx.files.files().iter().cloned());
+    files.sort();
+    files.dedup();
+    let files = FileSet::from_files(root, files);
+    let context = AnalysisContext::new(&files, ctx.config, None);
+    context.code_index()
+}
+
+/// The name and the directory of each Go module that has a file of the set.
+fn go_modules(files: &FileSet) -> Vec<(String, PathBuf)> {
+    let directories: std::collections::BTreeSet<&Path> = files
+        .files()
+        .iter()
+        .filter(|file| file.extension().is_some_and(|extension| extension == "go"))
+        .flat_map(|file| file.ancestors().skip(1))
+        .collect();
+    directories
+        .into_iter()
+        .filter_map(|directory| {
+            let manifest = files.root().join(directory).join("go.mod");
+            let text = std::fs::read_to_string(manifest).ok()?;
+            let name = text.lines().find_map(|line| {
+                let name = line.trim().strip_prefix("module ")?;
+                Some(
+                    name.split("//")
+                        .next()?
+                        .trim()
+                        .trim_matches('"')
+                        .to_string(),
+                )
+            })?;
+            Some((name, directory.to_path_buf()))
+        })
+        .collect()
 }
 
 impl AnalyzerTrait for Analyzer {
@@ -350,135 +637,40 @@ impl AnalyzerTrait for Analyzer {
         let run = safety::begin_run()?;
 
         let start = Instant::now();
-
-        // Detect or use provided test command
         let project_root = ctx.files.root();
-        let test_cmd = self
-            .test_command
-            .clone()
-            .or_else(|| detect_test_command(project_root))
-            .ok_or_else(|| {
-                Error::analysis("Could not detect test command. Please provide --test-command")
-            })?;
-
-        let generator = self.generator()?;
-
-        let executor_config = ExecutorConfig::with_command(&test_cmd)
+        let (build_command, test_command) = self.commands(project_root)?;
+        let config = ExecutorConfig::with_command(&test_command)
+            .build_command(build_command)
             .timeout(self.timeout_secs)
-            .working_dir(project_root)
-            .jobs(self.effective_jobs())
             .run_id(run.id());
-        let executor = AsyncMutantExecutor::new(executor_config);
 
-        let total_files = ctx.files.len();
-        let counter = Arc::new(AtomicUsize::new(0));
-
-        let mut file_results: HashMap<PathBuf, FileResult> = HashMap::new();
-        let mut sources = HashMap::new();
-        let mut mutants_to_execute = Vec::new();
-
-        for path in ctx.files.files() {
-            let mutants = match generator.generate_for_repository_file(project_root, path) {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-
-            if mutants.is_empty() {
-                continue;
-            }
-
-            // Read the original source
-            let source = match fs::read(project_root.join(path)) {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-
-            let mut file_result = FileResult {
-                file: path.to_string_lossy().to_string(),
-                mutants: Vec::new(),
-                killed: 0,
-                survived: 0,
-                timeout: 0,
-                error: 0,
-                skipped: 0,
-                score: 0.0,
-            };
-
-            // Get source as string for predictor context
-            let source_str = String::from_utf8_lossy(&source);
-            let lines: Vec<&str> = source_str.lines().collect();
-
-            for mutant in mutants {
-                // Check if we should skip this mutant based on ML prediction
-                if let (Some(threshold), Some(predictor)) =
-                    (self.skip_predicted_threshold, &self.predictor)
-                {
-                    // Extract context around the mutation (5 lines before and after)
-                    let line_idx = mutant.line.saturating_sub(1) as usize;
-                    let start = line_idx.saturating_sub(5);
-                    let end = (line_idx + 6).min(lines.len());
-                    let context = lines[start..end].join("\n");
-
-                    let prediction = predictor.predict(&mutant, &context);
-                    if prediction.kill_probability >= threshold {
-                        // Skip this mutant - predicted to be killed with high confidence
-                        file_result.skipped += 1;
-                        file_result.mutants.push(MutationResult::new(
-                            mutant,
-                            MutantStatus::Skipped,
-                            0,
-                        ));
-                        continue;
-                    }
-                }
-
-                mutants_to_execute.push(mutant);
-            }
-
-            sources.insert(path.clone(), source);
-            file_results.insert(path.clone(), file_result);
-
-            let current = counter.fetch_add(1, Ordering::Relaxed) + 1;
-            ctx.report_progress(current, total_files);
-        }
-
-        let jobs = self.effective_jobs();
-        let executed_results = std::thread::scope(|scope| {
-            scope
-                .spawn(move || {
-                    let runtime = tokio::runtime::Builder::new_multi_thread()
-                        .worker_threads(jobs)
-                        .enable_all()
-                        .build()
-                        .map_err(|error| {
-                            Error::analysis(format!("Failed to create mutation runtime: {error}"))
-                        })?;
-                    runtime.block_on(executor.execute_mutants(&mutants_to_execute, &sources))
-                })
-                .join()
-        });
+        let mut plan = self.plan(ctx)?;
+        let executed_results = self.execute(&plan, project_root, config);
         // After an interrupt the executor starts no test command, and the
         // mutants that it did not run look like build errors. This call does
         // not return in that case, thus no report comes from such results.
         run.conclude()?;
-        let executed_results = executed_results
-            .map_err(|_| Error::analysis("Mutation executor thread panicked"))??;
 
-        for result in executed_results {
-            if let Some(file_result) = file_results.get_mut(&result.mutant.file_path) {
-                match result.status {
-                    MutantStatus::Killed => file_result.killed += 1,
-                    MutantStatus::Survived => file_result.survived += 1,
-                    MutantStatus::Timeout => file_result.timeout += 1,
-                    MutantStatus::BuildError | MutantStatus::Equivalent => file_result.error += 1,
-                    MutantStatus::Pending | MutantStatus::Skipped => {}
-                }
-                file_result.mutants.push(result);
-            }
+        let mut positions: HashMap<PathBuf, usize> = HashMap::new();
+        for (position, file) in plan.files.iter().enumerate() {
+            positions.insert(file.path.clone(), position);
         }
-
-        let mut file_results: Vec<FileResult> = file_results.into_values().collect();
-        for file_result in &mut file_results {
+        for result in executed_results? {
+            let Some(&position) = positions.get(&result.mutant.file_path) else {
+                continue;
+            };
+            let file_result = &mut plan.files[position].result;
+            match result.status {
+                MutantStatus::Killed => file_result.killed += 1,
+                MutantStatus::Survived => file_result.survived += 1,
+                MutantStatus::Timeout => file_result.timeout += 1,
+                MutantStatus::BuildError => file_result.error += 1,
+                MutantStatus::Equivalent | MutantStatus::Pending | MutantStatus::Skipped => {}
+            }
+            file_result.mutants.push(result);
+        }
+        for file in &mut plan.files {
+            let file_result = &mut file.result;
             file_result.mutants.sort_by(|left, right| {
                 left.mutant
                     .line
@@ -492,10 +684,14 @@ impl AnalyzerTrait for Analyzer {
                 file_result.score = file_result.killed as f64 / total_scored as f64;
             }
         }
-        file_results.sort_by(|left, right| left.file.cmp(&right.file));
-
-        let duration = start.elapsed();
-        let summary = build_summary(&file_results, duration.as_millis() as u64);
+        let analysis = plan.into_analysis(start);
+        let summary = &analysis.summary;
+        if summary.killed == 0 && summary.survived > 0 {
+            eprintln!(
+                "Warning: The tests killed no mutant. The mutants are in a copy of the checkout below {}. The tests must not read the code from an absolute path.",
+                std::env::temp_dir().display()
+            );
+        }
 
         // Check threshold if in check mode
         if let Some(min_score) = self.min_score {
@@ -511,10 +707,7 @@ impl AnalyzerTrait for Analyzer {
             }
         }
 
-        Ok(Analysis {
-            files: file_results,
-            summary,
-        })
+        Ok(analysis)
     }
 
     fn configure(&mut self, _config: &Config) -> Result<()> {
@@ -533,7 +726,7 @@ pub struct Analysis {
 }
 
 /// Per-file mutation testing result.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FileResult {
     /// File path.
     pub file: String,
@@ -550,12 +743,15 @@ pub struct FileResult {
     /// Number of skipped mutants (ML predicted to be killed).
     #[serde(default)]
     pub skipped: usize,
+    /// Number of mutants that `--skip-equivalent` did not test.
+    #[serde(default)]
+    pub equivalent: usize,
     /// Mutation score for this file.
     pub score: f64,
 }
 
 /// Summary statistics for mutation testing.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Summary {
     /// Total files analyzed.
     pub total_files: usize,
@@ -572,6 +768,16 @@ pub struct Summary {
     /// Total skipped mutants (ML predicted to be killed).
     #[serde(default)]
     pub skipped: usize,
+    /// Total mutants that `--skip-equivalent` did not test. The value is an
+    /// estimate: a test can kill such a mutant.
+    #[serde(default)]
+    pub equivalent: usize,
+    /// The mutants that `--incremental` removed. `total_mutants` does not have them.
+    #[serde(default)]
+    pub unchanged: usize,
+    /// The mutants that `--coverage` removed. `total_mutants` does not have them.
+    #[serde(default)]
+    pub uncovered: usize,
     /// Overall mutation score (killed / (killed + survived)).
     pub mutation_score: f64,
     /// Duration in milliseconds.
@@ -595,21 +801,15 @@ pub struct OperatorStats {
 fn build_summary(files: &[FileResult], duration_ms: u64) -> Summary {
     let mut summary = Summary {
         total_files: files.len(),
-        total_mutants: 0,
-        killed: 0,
-        survived: 0,
-        timeout: 0,
-        error: 0,
-        skipped: 0,
-        mutation_score: 0.0,
         duration_ms,
-        by_operator: HashMap::new(),
+        ..Summary::default()
     };
 
     for file in files {
         summary.total_mutants += file.mutants.len();
         summary.killed += file.killed;
         summary.skipped += file.skipped;
+        summary.equivalent += file.equivalent;
         summary.survived += file.survived;
         summary.timeout += file.timeout;
         summary.error += file.error;
@@ -691,6 +891,7 @@ mod tests {
             timeout: 0,
             error: 0,
             skipped: 0,
+            equivalent: 0,
             score: 0.5,
         }];
 
@@ -726,6 +927,7 @@ mod tests {
             timeout: 0,
             error: 0,
             skipped: 0,
+            equivalent: 0,
             score: 1.0,
         }];
 
@@ -754,6 +956,7 @@ mod tests {
             timeout: 0,
             error: 0,
             skipped: 0,
+            equivalent: 0,
             score: 0.5,
         }];
 

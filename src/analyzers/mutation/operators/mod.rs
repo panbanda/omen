@@ -549,4 +549,165 @@ mod tests {
         let mutants = walk_and_collect_mutants(&result, |_node| Vec::new());
         assert!(mutants.is_empty());
     }
+
+    /// One mutant of an operator: its name, the original text, and the
+    /// replacement.
+    type Sample = (&'static str, &'static str, &'static str);
+
+    /// The operators of `COMMON` have the same mutants in each language.
+    const COMMON: [Sample; 7] = [
+        ("CRR", "7", "8"),
+        ("ROR", "<", "<="),
+        ("AOR", "-", "+"),
+        ("COR", "&&", "||"),
+        ("BVO", "10", "11"),
+        ("BOR", "&", "|"),
+        ("ASR", "+=", "-="),
+    ];
+
+    /// The body of a function in the languages with the syntax of C.
+    fn c_like_body(declaration: &str) -> String {
+        format!("{declaration} t = a - 7; t += b; if (!on && a < 10) {{ t = b & 3; }} return true;")
+    }
+
+    /// The operators that have a mutant are the operators that the language
+    /// supports, and each operator has its sample.
+    #[test]
+    fn test_each_operator_has_a_mutant_in_each_language() {
+        let body = c_like_body("int");
+        let script = format!("function f(a, b, on) {{ {} }}\n", c_like_body("let"));
+        let script_samples: &[Sample] = &[
+            ("UOR", "!on", "on"),
+            ("SDL", "t += b;", ";"),
+            ("RVR", "return true;", "return false;"),
+            ("TER", "===", "=="),
+            ("TOR", "?.", "."),
+        ];
+        let c_samples: &[Sample] = &[
+            ("UOR", "!on", "on"),
+            ("SDL", "t += b;", ";"),
+            ("RVR", "return true;", "return false;"),
+        ];
+        let cases: Vec<(Language, String, &[Sample])> = vec![
+            (
+                Language::Go,
+                "package a\nfunc f(a, b int, on bool) error {\n\tt := a - 7\n\tt += b\n\tif !on && a < 10 {\n\t\tt = b & 3\n\t}\n\tif err != nil {\n\t\treturn err\n\t}\n\treturn nil\n}\n".to_string(),
+                &[
+                    ("UOR", "!on", "on"),
+                    ("SDL", "t += b", "{}"),
+                    ("RVR", "return err", "return nil"),
+                    ("GER", "!=", "=="),
+                    ("GNR", "!=", "=="),
+                ],
+            ),
+            (
+                Language::Rust,
+                "fn f(a: i32, b: i32, on: bool) -> Option<i32> {\n    let mut t = a - 7;\n    t += b;\n    if !on && a < 10 {\n        t = b & 3;\n    }\n    g(&t);\n    if h()? {\n        return None;\n    }\n    Some(t)\n}\nfn h() -> Result<i32, i32> { Ok(1) }\n".to_string(),
+                &[
+                    ("UOR", "!on", "on"),
+                    ("SDL", "t += b;", "{}"),
+                    ("RVR", "return None", "return Some(Default::default())"),
+                    ("RustOption", "Some(t)", "None"),
+                    ("RustResult", "Ok(1)", "Err(Default::default())"),
+                    ("RustBorrow", "&t", "&mut t"),
+                ],
+            ),
+            (
+                Language::Python,
+                "def f(a, b, on):\n    t = a - 7\n    t += b\n    if not on and a < 10:\n        t = b & 3\n    if a is None:\n        return True\n    return [x for x in b if x]\n".to_string(),
+                &[
+                    ("COR", "and", "or"),
+                    ("UOR", "not on", "on"),
+                    ("SDL", "t += b", "pass"),
+                    ("RVR", "return True", "return False"),
+                    ("PIR", "is", "=="),
+                    ("PCR", "[x for x in b if x]", "[x for x in b]"),
+                ],
+            ),
+            (Language::JavaScript, format!("{script}g(a === b, a?.b);\n"), script_samples),
+            (Language::Jsx, format!("{script}g(a === b, a?.b);\n"), script_samples),
+            (Language::TypeScript, format!("{script}g(a === b, a?.b);\n"), script_samples),
+            (Language::Tsx, format!("{script}g(a === b, a?.b);\n"), script_samples),
+            (
+                Language::Java,
+                format!("class A {{ boolean f(int a, int b, boolean on) {{ {body} }} }}\n"),
+                c_samples,
+            ),
+            (
+                Language::CSharp,
+                format!("class A {{ bool F(int a, int b, bool on) {{ {body} }} }}\n"),
+                c_samples,
+            ),
+            (Language::C, format!("bool f(int a, int b, bool on) {{ {body} }}\n"), c_samples),
+            (Language::Cpp, format!("bool f(int a, int b, bool on) {{ {body} }}\n"), c_samples),
+            (
+                Language::Ruby,
+                "def f(a, b, on)\n  t = a - 7\n  t += b\n  if !on && a < 10\n    t = b & 3\n  end\n  g(:name, b&.c)\n  return true\nend\n".to_string(),
+                &[
+                    ("UOR", "!on", "on"),
+                    ("SDL", "t += b", "nil"),
+                    ("RVR", "return true", "return false"),
+                    ("RNR", "&.", "."),
+                    ("RSM", ":name", "\"name\""),
+                ],
+            ),
+            (
+                Language::Php,
+                "<?php function f($a, $b, $on) { $t = $a - 7; $t += $b; if (!$on && $a < 10) { $t = $b & 3; } return true; }\n".to_string(),
+                &[
+                    ("UOR", "!$on", "$on"),
+                    ("SDL", "$t += $b;", ";"),
+                    ("RVR", "return true;", "return false;"),
+                ],
+            ),
+            (
+                Language::Bash,
+                "f() {\n  t=$(( a - 7 ))\n  (( t += b ))\n  if [[ $1 == a && $2 -lt 10 ]]; then\n    t=$(( b & 3 ))\n  fi\n  if (( t < 5 )); then\n    ! g\n  fi\n  return 1\n}\n".to_string(),
+                &[
+                    ("ROR", "-lt", "-ge"),
+                    ("UOR", "! g", "g"),
+                    ("SDL", "! g", ":"),
+                    ("RVR", "return 1", "return 0"),
+                ],
+            ),
+        ];
+
+        for (language, source, samples) in &cases {
+            let result = parse_code(source.as_bytes(), *language);
+            assert!(!result.root_node().has_error(), "{language:?}: {source}");
+            let mut with_mutants = Vec::new();
+            for operator in full_registry().into_operators() {
+                let name = operator.name();
+                let is_supported = operator.supports_language(*language);
+                let generator = crate::analyzers::mutation::MutantGenerator::new(vec![operator]);
+                let mutants = generator.generate_from_parse_result(&result);
+                assert_eq!(!mutants.is_empty(), is_supported, "{language:?} {name}");
+                if !is_supported {
+                    continue;
+                }
+                with_mutants.push(name);
+                let own: Vec<&Sample> = samples.iter().filter(|sample| sample.0 == name).collect();
+                let common = COMMON
+                    .iter()
+                    .filter(|sample| sample.0 == name && own.is_empty());
+                let expected: Vec<&Sample> = own.iter().copied().chain(common).collect();
+                assert!(!expected.is_empty(), "{language:?} {name} has no sample");
+                for (_, original, replacement) in expected {
+                    let found = mutants.iter().any(|mutant| {
+                        mutant.original == *original && mutant.replacement == *replacement
+                    });
+                    let all: Vec<_> = mutants
+                        .iter()
+                        .map(|mutant| (&mutant.original, &mutant.replacement))
+                        .collect();
+                    assert!(
+                        found,
+                        "{language:?} {name}: {original} to {replacement}: {all:?}"
+                    );
+                }
+            }
+            assert!(with_mutants.len() >= 10, "{language:?}: {with_mutants:?}");
+        }
+        assert_eq!(full_registry().operators().len(), 21);
+    }
 }

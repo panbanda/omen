@@ -29,7 +29,8 @@ impl MutationOperator for TypeScriptOptionalOperator {
     fn generate_mutants(&self, result: &ParseResult, mutant_id_prefix: &str) -> Vec<Mutant> {
         let mut counter = 0;
         walk_and_collect_mutants(result, |node| match node.kind() {
-            "?." => self
+            // The JavaScript grammar has no token below `optional_chain`.
+            "?." | "optional_chain" if node.child_count() == 0 => self
                 .try_mutate_optional_chain(&node, result, mutant_id_prefix, &mut counter)
                 .map(|m| vec![m])
                 .unwrap_or_default(),
@@ -63,9 +64,11 @@ impl TypeScriptOptionalOperator {
         counter: &mut u32,
     ) -> Option<Mutant> {
         // An index and a call have no `.` without the chain.
-        let parent = node.parent()?;
-        let is_member =
-            parent.kind() == "optional_chain" && parent.parent()?.kind() == "member_expression";
+        let mut parent = node.parent()?;
+        if parent.kind() == "optional_chain" {
+            parent = parent.parent()?;
+        }
+        let is_member = parent.kind() == "member_expression";
         let replacement = if is_member { "." } else { "" };
 
         *counter += 1;
@@ -287,6 +290,30 @@ mod tests {
 
         let chain_mutants: Vec<_> = mutants.iter().filter(|m| m.original == "?.").collect();
         assert!(!chain_mutants.is_empty(), "Should mutate optional call");
+    }
+
+    #[test]
+    fn test_an_optional_index_and_call_lose_the_chain_in_each_grammar() {
+        for language in [
+            Language::JavaScript,
+            Language::Jsx,
+            Language::TypeScript,
+            Language::Tsx,
+        ] {
+            let result = crate::parser::Parser::new()
+                .parse(
+                    b"f?.(1); a?.[0]; a?.b;",
+                    language,
+                    std::path::Path::new("a"),
+                )
+                .unwrap();
+            let replacements: Vec<String> = TypeScriptOptionalOperator
+                .generate_mutants(&result, "test")
+                .into_iter()
+                .map(|mutant| mutant.replacement)
+                .collect();
+            assert_eq!(replacements, ["", "", "."], "{language:?}");
+        }
     }
 
     #[test]

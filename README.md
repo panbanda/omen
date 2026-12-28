@@ -747,19 +747,29 @@ Mutation testing measures how well your test suite catches bugs by introducing s
 |----------|-----------|------------------|
 | Core | CRR, ROR, AOR, COR, UOR | Literals, relational ops, arithmetic, conditionals, unary |
 | Advanced | SDL, RVR, BVO, BOR, ASR | Statement deletion, return values, boundaries, bitwise, assignment |
-| Rust | BorrowOperator, OptionOperator, ResultOperator | Borrow semantics, Option/Result handling |
-| Go | GoErrorOperator, GoNilOperator | Error handling, nil checks |
-| TypeScript | TSEqualityOperator, TSOptionalOperator | `===`/`==`, optional chaining |
-| Python | PythonIdentityOperator, PythonComprehensionOperator | `is`/`==`, list comprehensions |
-| Ruby | RubyNilOperator, RubySymbolOperator | nil handling, symbol/string conversion |
+| Rust | RustOption, RustResult, RustBorrow | Option and Result handling, borrow semantics |
+| Go | GER, GNR | Error handling, nil checks |
+| TypeScript, JavaScript | TER, TOR | `===`/`==`, optional chaining |
+| Python | PIR, PCR | `is`/`==`, comprehensions |
+| Ruby | RNR, RSM | nil handling, symbol/string conversion |
 
-**Features:**
+`--mode` selects the operators: `all` (the default) has CRR, ROR, and AOR, `fast` has ROR and AOR, and `thorough` has each operator. `--operators` gives the names and replaces the mode. An unknown name is an error.
 
-- **Parallel execution** - Async worker pool with work-stealing for efficient mutation testing
-- **Equivalent mutant detection** - ML-based scoring to identify semantically equivalent mutations
-- **Coverage integration** - Parse LLVM-cov, Istanbul, coverage.py, and Go coverage to skip untested code
-- **Incremental mode** - Only test mutations in changed files
-- **CI/CD integration** - Quality gates and GitHub integration
+**How a run works:**
+
+1. Omen copies the checkout into the temporary directory, one copy for each worker. It does not write to your checkout. The copy has the files that git ignores, for example `node_modules`, but not the cache directories with a `CACHEDIR.TAG` file, for example `target`. Thus the first build in each copy is a full build.
+2. Omen runs the build command and the test command in each copy, without a mutant. If one fails, the run stops with an error.
+3. Each worker puts one mutant at a time in its copy, runs the two commands, and restores the file.
+
+A mutant is `killed` if the test command fails and `survived` if it passes. A mutant that the build command does not accept is a build error (`error`). Code in tests, for example a `#[cfg(test)]` module, does not get mutants.
+
+- **Build command** - If you give no `--test-command`, omen detects the test command, and also the build command for Cargo, Go, Maven, Gradle, and .NET. If you give `--test-command`, also give `--build-command` for a compiled language. Without it, a mutant that does not compile counts as killed.
+- **Parallel execution** - `--jobs N` starts N workers. The default is 1.
+- **Coverage** - `--coverage FILE` keeps only the mutants on lines that ran. The formats are LLVM-cov JSON, Istanbul JSON, coverage.py JSON, and a Go cover profile. The report has the number of the other mutants in `uncovered`.
+- **Incremental mode** - `--incremental` keeps only the mutants in files that changed since the merge base of `HEAD` and the default branch. `--base-ref REF` replaces the default branch. The report has the number of the other mutants in `unchanged`. If git finds no merge base, for example in a shallow clone, the run stops with an error.
+- **Equivalent mutants** - `--skip-equivalent` does not test the mutants in log calls, in print calls, and in code that does not run. This is an estimate: a test can kill such a mutant. Thus the option is off by default. The report has the number in `equivalent`.
+
+The tests must read the code relative to their working directory. If they read it from an absolute path, for example from an editable Python installation, they do not see the mutants, and omen gives a warning when no mutant is killed.
 
 **Usage:**
 
@@ -772,14 +782,20 @@ omen mutation --mode thorough
 
 # Fast mode (excludes operators that produce more equivalent mutants)
 omen mutation --mode fast
+# Use only the named operators
+omen mutation --operators COR,SDL
+
+# Give the test command and the build command
+omen mutation --test-command "cargo test --lib" --build-command "cargo test --lib --no-run"
+
 
 # Run with coverage data to skip untested code
 omen mutation --coverage coverage.json
 
 # Incremental mode for CI - only test changed files
-omen mutation --incremental
+omen mutation --incremental --base-ref origin/main
 
-# Control parallelism
+# Test 8 mutants in parallel, each in its own copy of the checkout
 omen mutation --jobs 8
 
 # Write the full JSON report to a file
@@ -792,7 +808,7 @@ omen mutation --glob "src/analyzers/*.rs"
 omen mutation --allow-dirty
 ```
 
-By default mutation testing refuses to run with uncommitted changes so it cannot overwrite work while applying mutants. Use `--allow-dirty` only when you have reviewed and protected the current changes.
+By default mutation testing refuses to run with uncommitted changes, because the results are then not for a commit. Use `--allow-dirty` to test the files as they are.
 
 **ML-Based Prediction:**
 
@@ -817,7 +833,7 @@ omen mutation --model path/to/model.json
 
 **Training Workflow:**
 
-1. **Collect data**: Run `omen mutation --record` on your codebase. Each mutant's outcome (killed/survived) is appended to `.omen/mutation-history.jsonl` along with:
+1. **Collect data**: Run `omen mutation --record` on your codebase. Each mutant's outcome (killed/survived) is appended to `.omen/mutation-history.jsonl`, also when the gate fails, along with:
    - Mutant details (operator, location, original/mutated code)
    - Source context (5 lines before/after the mutation)
    - Execution time
@@ -845,10 +861,10 @@ omen mutation --incremental --skip-predicted 0.95
 
 **Mutation Score:**
 
-The mutation score measures test suite effectiveness:
+The mutation score measures test suite effectiveness. A timeout, a build error, and a mutant that did not run have no effect on it:
 
 ```
-mutation_score = killed_mutants / (total_mutants - equivalent_mutants)
+mutation_score = killed_mutants / (killed_mutants + survived_mutants)
 ```
 
 | Score | Quality | Meaning |

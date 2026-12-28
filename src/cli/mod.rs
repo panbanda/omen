@@ -768,11 +768,18 @@ pub struct MutationArgs {
     #[command(flatten)]
     pub common: AnalyzerArgs,
 
-    /// Test command to run (auto-detected if omitted)
+    /// Test command to run (auto-detected if omitted). The global option
+    /// --jobs gives the number of parallel workers. The default is 1
     #[arg(long)]
     pub test_command: Option<String>,
 
-    /// Timeout per mutant in seconds
+    /// Command that compiles the code before the tests of each mutant. If it
+    /// fails, the mutant is a build error and has no effect on the score. If
+    /// you give no test command, omen detects both commands
+    #[arg(long)]
+    pub build_command: Option<String>,
+
+    /// Timeout of the test command in seconds
     #[arg(long, default_value = "30")]
     pub timeout: u64,
 
@@ -794,15 +801,22 @@ pub struct MutationArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Path to coverage JSON file
-    #[arg(long)]
+    /// Coverage report. Only a mutant on a line that ran is tested. The formats
+    /// are llvm-cov JSON, Istanbul JSON, coverage.py JSON, and a Go cover profile
+    #[arg(long, value_name = "FILE")]
     pub coverage: Option<PathBuf>,
 
-    /// Only test mutants in changed files (incremental mode)
+    /// Only test mutants in files that changed since the merge base of HEAD
+    /// and the default branch
     #[arg(long)]
     pub incremental: bool,
 
-    /// Skip likely-equivalent mutants
+    /// Reference to compare with in place of the default branch
+    #[arg(long, value_name = "REF", requires = "incremental")]
+    pub base_ref: Option<String>,
+
+    /// Do not test the mutants in log calls and in code that does not run.
+    /// This is an estimate: a test can kill such a mutant
     #[arg(long)]
     pub skip_equivalent: bool,
 
