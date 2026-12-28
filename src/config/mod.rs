@@ -187,10 +187,13 @@ impl Config {
                     .to_string(),
             ));
         }
-        crate::analyzers::flags::check_providers(
+        for warning in crate::analyzers::flags::check_providers(
             &self.feature_flags.providers,
             &self.feature_flags.custom_providers,
-        )
+        )? {
+            eprintln!("Warning: {warning}");
+        }
+        Ok(())
     }
 }
 
@@ -883,6 +886,19 @@ mod tests {
                 Ok(())
             });
         }
+    }
+
+    /// The example of omen 5.1.0 had a query for Ruby with this list.
+    #[test]
+    fn test_flag_provider_with_one_language_that_accepts_its_query_is_correct() {
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "omen.toml",
+                "[[feature_flags.custom_providers]]\nname = \"own\"\nlanguages = [\"ruby\", \"python\"]\nquery = '(call receiver: (constant) (argument_list (simple_symbol) @key))'\n",
+            )?;
+            assert!(Config::from_file("omen.toml").is_ok());
+            Ok(())
+        });
     }
 
     /// The custom provider in the comments of the example is correct.

@@ -369,11 +369,36 @@ const LANGUAGES: [Language; 14] = [
     Language::Bash,
 ];
 
+/// The reason that a query is not usable.
+enum QueryProblem {
+    /// The grammar of the language does not accept the query.
+    Language(String),
+    /// No language can use the query.
+    Query(String),
+}
+
+impl QueryProblem {
+    fn text(self) -> String {
+        match self {
+            Self::Language(text) | Self::Query(text) => text,
+        }
+    }
+}
+
 impl ProviderQuery {
-    fn new(provider: &str, language: Language, query: &str) -> std::result::Result<Self, String> {
-        let grammar = get_tree_sitter_language(language).map_err(|error| error.to_string())?;
-        let query = Query::new(&grammar, query)
-            .map_err(|error| format!("the query does not compile for {language}: {error}"))?;
+    fn new(
+        provider: &str,
+        language: Language,
+        query: &str,
+    ) -> std::result::Result<Self, QueryProblem> {
+        let refused = |error: String| {
+            QueryProblem::Language(format!(
+                "the query does not compile for {language}: {error}"
+            ))
+        };
+        let grammar =
+            get_tree_sitter_language(language).map_err(|error| refused(error.to_string()))?;
+        let query = Query::new(&grammar, query).map_err(|error| refused(error.to_string()))?;
         let keys: Vec<u32> = query
             .capture_names()
             .iter()
@@ -382,7 +407,9 @@ impl ProviderQuery {
             .map(|(_, index)| index)
             .collect();
         if keys.is_empty() {
-            return Err("the query has no capture @key or @flag_key".to_string());
+            return Err(QueryProblem::Query(
+                "the query has no capture @key or @flag_key".to_string(),
+            ));
         }
         Ok(Self {
             provider: provider.to_string(),
@@ -426,15 +453,21 @@ pub(crate) fn builtin_provider_names() -> BTreeSet<&'static str> {
 
 /// Checks the providers of the configuration. A provider that can find
 /// nothing gives an error: a name that is not built in, a language that omen
-/// does not know, a query that does not compile, and a query without a key.
-pub fn check_providers(providers: &[String], custom_providers: &[CustomProvider]) -> Result<()> {
-    provider_queries(providers, custom_providers).map(|_| ())
+/// does not know, a query that compiles for none of its languages, and a query
+/// without a key. The result has a warning for each language of a custom
+/// provider for which the query does not compile.
+pub fn check_providers(
+    providers: &[String],
+    custom_providers: &[CustomProvider],
+) -> Result<Vec<String>> {
+    provider_queries(providers, custom_providers).map(|(_, warnings)| warnings)
 }
 
+/// The queries of the providers, and the warnings. See `check_providers`.
 fn provider_queries(
     providers: &[String],
     custom_providers: &[CustomProvider],
-) -> Result<ProviderQueries> {
+) -> Result<(ProviderQueries, Vec<String>)> {
     let names = builtin_provider_names();
     let is_custom = |name: &str| custom_providers.iter().any(|custom| custom.name == name);
     for provider in providers {
@@ -447,56 +480,64 @@ fn provider_queries(
         }
     }
     let mut queries = ProviderQueries::new();
+    let mut warnings = Vec::new();
     for builtin in get_builtin_providers() {
         if !providers.iter().any(|provider| provider == builtin.name) {
             continue;
         }
         for &language in builtin.languages {
-            let query = ProviderQuery::new(builtin.name, language, builtin.query)
-                .map_err(|error| Error::config(format!("provider {:?}: {error}", builtin.name)))?;
+            let query =
+                ProviderQuery::new(builtin.name, language, builtin.query).map_err(|problem| {
+                    Error::config(format!("provider {:?}: {}", builtin.name, problem.text()))
+                })?;
             queries.entry(language).or_default().push(query);
         }
     }
     for custom in custom_providers {
-        let invalid = |problem: String| {
-            Error::config(format!(
+        let about = |problem: &str| {
+            format!(
                 "feature_flags.custom_providers {:?}: {problem}",
                 custom.name
-            ))
+            )
         };
         let mut languages: Vec<Language> = Vec::new();
         for name in &custom.languages {
-            let language = parse_language_name(name)
-                .ok_or_else(|| invalid(format!("the language {name:?} does not exist")))?;
+            let language = parse_language_name(name).ok_or_else(|| {
+                Error::config(about(&format!("the language {name:?} does not exist")))
+            })?;
             if !languages.contains(&language) {
                 languages.push(language);
             }
         }
-        if languages.is_empty() {
-            // The node kinds of a query exist only in some grammars. Without
-            // a list, the provider is for each language that has them.
-            let mut compiled = 0;
-            let mut problem = None;
-            for language in LANGUAGES {
-                match ProviderQuery::new(&custom.name, language, &custom.query) {
-                    Ok(query) => {
-                        compiled += 1;
-                        queries.entry(language).or_default().push(query);
-                    }
-                    Err(error) => problem = problem.or(Some(error)),
+        // Without a list, the provider is for each language that has the
+        // node kinds of the query.
+        let listed = !languages.is_empty();
+        if !listed {
+            languages.extend(LANGUAGES);
+        }
+        let mut refused = Vec::new();
+        let mut compiled = false;
+        for language in languages {
+            match ProviderQuery::new(&custom.name, language, &custom.query) {
+                Ok(query) => {
+                    compiled = true;
+                    queries.entry(language).or_default().push(query);
                 }
-            }
-            if let Some(problem) = problem.filter(|_| compiled == 0) {
-                return Err(invalid(problem));
+                Err(QueryProblem::Language(problem)) => refused.push(problem),
+                Err(QueryProblem::Query(problem)) => return Err(Error::config(about(&problem))),
             }
         }
-        for language in languages {
-            let query =
-                ProviderQuery::new(&custom.name, language, &custom.query).map_err(invalid)?;
-            queries.entry(language).or_default().push(query);
+        match refused.first() {
+            Some(problem) if !compiled => return Err(Error::config(about(problem))),
+            _ if listed => warnings.extend(refused.iter().map(|problem| {
+                about(&format!(
+                    "{problem}. The provider finds no flags in this language."
+                ))
+            })),
+            _ => {}
         }
     }
-    Ok(queries)
+    Ok((queries, warnings))
 }
 
 impl Analyzer {
@@ -511,7 +552,7 @@ impl Analyzer {
         providers: &[String],
         custom_providers: &[CustomProvider],
     ) -> Result<Analysis> {
-        let queries = provider_queries(providers, custom_providers)?;
+        let (queries, _) = provider_queries(providers, custom_providers)?;
 
         // Get files from context
         let files: Vec<_> = ctx.files.iter().collect();
@@ -641,6 +682,10 @@ impl Analyzer {
             .flat_map(|f| f.references.iter().map(|r| r.file.clone()))
             .collect();
 
+        crate::analyzers::complexity::warn_over_size_limit(
+            ctx.root,
+            unique_flag_files.iter().map(Path::new),
+        );
         let file_complexity: HashMap<String, u32> = unique_flag_files
             .iter()
             .filter_map(|rel_path| {
@@ -729,9 +774,12 @@ fn calculate_summary(flags: &[FeatureFlag]) -> AnalysisSummary {
 /// argument to 128 KiB.
 const MAX_PATTERN_BYTES: usize = 64 * 1024;
 
-/// One file of one commit whose changed lines have the text of a key.
+/// One file that one commit changed.
 struct FileChange {
     time: i64,
+    /// The path before and after the commit, as git writes it.
+    old_path: String,
+    new_path: String,
     /// The blob and the language of the file before and after the commit.
     before: Option<(gix::ObjectId, Language)>,
     after: Option<(gix::ObjectId, Language)>,
@@ -740,9 +788,11 @@ struct FileChange {
 /// The time of the first commit and of the last commit of `HEAD` that changed
 /// the number of references of each flag.
 ///
-/// The text of a key can be a usual word, so a changed line that has it is
-/// only a candidate. The queries of the providers read the file before and
-/// after the commit, and they tell if a reference changed.
+/// A reference can change on a line without the text of its key, as when a
+/// call on two lines gets a different method. Thus each commit that changed a
+/// file that had the text, also with an earlier name of the file, is a
+/// candidate. The queries of the providers read the file before and after the
+/// commit, and they tell if a reference changed.
 fn flag_timestamps(
     root: &Path,
     keys: &BTreeSet<&str>,
@@ -752,10 +802,26 @@ fn flag_timestamps(
         return HashMap::new();
     };
     let repository = repository.into_sync();
-    let changes: Vec<FileChange> = key_patterns(keys)
+    let with_text: HashSet<String> = key_patterns(keys)
         .iter()
-        .flat_map(|pattern| changes_with_text(root, pattern, queries))
+        .flat_map(|pattern| file_changes(root, Some(pattern), queries))
+        .flat_map(|change| [change.old_path, change.new_path])
         .collect();
+    if with_text.is_empty() {
+        return HashMap::new();
+    }
+    let mut changes = file_changes(root, None, queries);
+    let paths = with_other_names(with_text, &changes);
+    changes.retain(|change| paths.contains(&change.old_path) || paths.contains(&change.new_path));
+    // A blob without the text of a key has no reference, so omen does not
+    // parse it. Without a pattern, omen parses each blob.
+    let first_lines = keys.iter().filter_map(|key| key.lines().next());
+    let text_of_a_key = regex::bytes::RegexBuilder::new(
+        &first_lines.map(regex::escape).collect::<Vec<_>>().join("|"),
+    )
+    .size_limit(usize::MAX)
+    .build()
+    .ok();
 
     let blobs: HashSet<(gix::ObjectId, Language)> = changes
         .iter()
@@ -767,6 +833,12 @@ fn flag_timestamps(
         .filter_map(|(id, language)| {
             let repository = repository.to_thread_local();
             let source = repository.find_object(id).ok()?.detach().data;
+            if text_of_a_key
+                .as_ref()
+                .is_some_and(|text| !text.is_match(&source))
+            {
+                return Some(((id, language), BTreeMap::new()));
+            }
             let parsed = Parser::new().parse(&source, language, Path::new("")).ok()?;
             let mut count: BTreeMap<String, usize> = BTreeMap::new();
             for query in queries.get(&language)? {
@@ -827,10 +899,31 @@ fn key_patterns(keys: &BTreeSet<&str>) -> Vec<String> {
     patterns
 }
 
-/// The changes of `HEAD` in the languages of the queries that add or remove a
-/// line with the pattern. A file that moved keeps its earlier content as the
-/// content before the commit.
-fn changes_with_text(root: &Path, pattern: &str, queries: &ProviderQueries) -> Vec<FileChange> {
+/// The paths, and each other name of these files in the renames of `HEAD`.
+fn with_other_names(mut paths: HashSet<String>, changes: &[FileChange]) -> HashSet<String> {
+    let mut names: HashMap<&str, Vec<&str>> = HashMap::new();
+    for change in changes {
+        if change.old_path != change.new_path {
+            let (old, new) = (change.old_path.as_str(), change.new_path.as_str());
+            names.entry(old).or_default().push(new);
+            names.entry(new).or_default().push(old);
+        }
+    }
+    let mut pending: Vec<String> = paths.iter().cloned().collect();
+    while let Some(path) = pending.pop() {
+        for name in names.remove(path.as_str()).unwrap_or_default() {
+            if paths.insert(name.to_string()) {
+                pending.push(name.to_string());
+            }
+        }
+    }
+    paths
+}
+
+/// The changes of `HEAD` in the languages of the queries. With a pattern, only
+/// the changes that add or remove a line with the pattern. A file that moved
+/// keeps its earlier content as the content before the commit.
+fn file_changes(root: &Path, pattern: Option<&str>, queries: &ProviderQueries) -> Vec<FileChange> {
     const COMMIT: char = '\u{1}';
     let mut command = std::process::Command::new("git");
     command
@@ -838,7 +931,7 @@ fn changes_with_text(root: &Path, pattern: &str, queries: &ProviderQueries) -> V
         .args(["-c", "log.showSignature=false", "-c", "log.follow=false"])
         .args(["log", "HEAD", "--format=%x01%at", "--raw", "--no-abbrev"])
         .args(["-M", "--text", "--no-ext-diff", "--no-textconv"])
-        .arg(format!("-G{pattern}"))
+        .args(pattern.map(|pattern| format!("-G{pattern}")))
         .arg("--");
     let languages: BTreeSet<&str> = queries
         .keys()
@@ -884,6 +977,8 @@ fn changes_with_text(root: &Path, pattern: &str, queries: &ProviderQueries) -> V
             time,
             before: blob(before, old_path),
             after: blob(after, new_path),
+            old_path: old_path.to_string(),
+            new_path: new_path.to_string(),
         });
     }
     changes
@@ -1487,7 +1582,7 @@ end
             ),
             (
                 &[],
-                Some(custom(&["ruby", "go"], RUBY_CALL)),
+                Some(custom(&["go", "python"], RUBY_CALL)),
                 "does not compile for Go",
             ),
             (
@@ -1500,6 +1595,12 @@ end
                 Some(custom(&["ruby"], "(call) @flagkey")),
                 "no capture @key",
             ),
+            (
+                &[],
+                Some(custom(&["go", "ruby"], "(call) @flagkey")),
+                "no capture @key",
+            ),
+            (&[], Some(custom(&[], "(call) @flagkey")), "no capture @key"),
         ];
         for (providers, custom, expected) in cases {
             let error = keys_with(directory.path(), providers, custom.as_slice())
@@ -1514,6 +1615,32 @@ end
             keys_with(directory.path(), &["own"], &[own]).unwrap(),
             ["one"]
         );
+    }
+
+    /// The example of omen 5.1.0 had this list of languages, and the grammar of
+    /// Python has no `constant`.
+    #[test]
+    fn test_a_listed_language_that_does_not_accept_the_query_gives_a_warning() {
+        let directory = tempfile::TempDir::new().unwrap();
+        std::fs::write(directory.path().join("a.rb"), "Feature.on?(:one)\n").unwrap();
+        std::fs::write(directory.path().join("a.py"), "x = 1\n").unwrap();
+        for (languages, refused) in [
+            (&["ruby", "python"][..], &["Python"][..]),
+            (&["go", "ruby", "python"][..], &["Go", "Python"][..]),
+            (&["ruby"][..], &[][..]),
+            // Without a list, a language is not a request of the user.
+            (&[][..], &[][..]),
+        ] {
+            let own = [custom(languages, RUBY_CALL)];
+            assert_eq!(keys_with(directory.path(), &[], &own).unwrap(), ["one"]);
+            let warnings = check_providers(&[], &own).unwrap();
+            assert_eq!(warnings.len(), refused.len(), "{warnings:?}");
+            for (warning, language) in warnings.iter().zip(refused) {
+                for part in ["\"own\"", &format!("does not compile for {language}: ")] {
+                    assert!(warning.contains(part), "{warning}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1613,6 +1740,84 @@ end
                 ("beta", "2021-01-01", "2023-01-01"),
             ]
         );
+    }
+
+    /// The date of a commit, and the files that it changes with their content.
+    /// A file without content is removed.
+    type Step<'a> = (&'a str, &'a [(&'a str, Option<&'a str>)]);
+
+    /// Makes one commit for each step. Gives `first_seen` and
+    /// `last_seen` of the only flag.
+    fn dates_after(steps: &[Step<'_>]) -> (Option<String>, Option<String>) {
+        let directory = tempfile::TempDir::new().unwrap();
+        let path = directory.path();
+        git(path, &["init", "-q", "-b", "main"], "2019-01-01T00:00:00Z");
+        for (date, files) in steps {
+            for (name, content) in *files {
+                match content {
+                    Some(content) => std::fs::write(path.join(name), content).unwrap(),
+                    None => std::fs::remove_file(path.join(name)).unwrap(),
+                }
+            }
+            let date = format!("{date}T00:00:00Z");
+            git(path, &["add", "-A"], &date);
+            git(path, &["commit", "-q", "-m", "change"], &date);
+        }
+        let (file_set, config) = create_test_context(path);
+        let ctx = AnalysisContext::new(&file_set, &config, Some(path));
+        let analysis = Analyzer::new()
+            .analyze_with_config(&ctx, 14, &["flipper".to_string()], &[])
+            .unwrap();
+        assert_eq!(analysis.flags.len(), 1);
+        let day = |date: &Option<String>| date.as_ref().map(|date| date[..10].to_string());
+        let flag = &analysis.flags[0];
+        assert_eq!(flag.stale, flag.first_seen.is_some());
+        (day(&flag.first_seen), day(&flag.last_seen))
+    }
+
+    /// A commit can add or remove a reference on a line without the key.
+    #[test]
+    fn test_the_dates_do_not_need_a_change_of_the_line_of_the_key() {
+        let old = "class A\n  Old.on?(\n    :beta)\nend\n";
+        let new = "class A\n  Flipper.enabled?(\n    :beta)\nend\n";
+        let more = format!("{new}Flipper.enabled?(:beta)\n");
+        let less = format!("{old}Flipper.enabled?(:beta)\n");
+        let day = |day: &str| Some(day.to_string());
+
+        let only_the_method = [
+            ("2020-01-01", &[("a.rb", Some(old))][..]),
+            ("2021-01-01", &[("a.rb", Some(new))][..]),
+        ];
+        assert_eq!(
+            dates_after(&only_the_method),
+            (day("2021-01-01"), day("2021-01-01"))
+        );
+        // A later reference on one line does not move the first date.
+        let later = [
+            only_the_method[0],
+            only_the_method[1],
+            ("2022-01-01", &[("a.rb", Some(more.as_str()))][..]),
+        ];
+        assert_eq!(dates_after(&later), (day("2021-01-01"), day("2022-01-01")));
+        // The last commit removes one reference and keeps the line of the key.
+        let removed = [
+            only_the_method[0],
+            ("2021-01-01", &[("a.rb", Some(more.as_str()))][..]),
+            ("2023-01-01", &[("a.rb", Some(less.as_str()))][..]),
+        ];
+        assert_eq!(
+            dates_after(&removed),
+            (day("2021-01-01"), day("2023-01-01"))
+        );
+        // A file that moved two times has the text only from its first name.
+        let moved = [
+            only_the_method[0],
+            ("2020-02-01", &[("a.rb", None), ("b.rb", Some(old))][..]),
+            ("2020-03-01", &[("b.rb", None), ("c.rb", Some(old))][..]),
+            ("2021-05-01", &[("c.rb", Some(new))][..]),
+            ("2021-06-01", &[("other.rb", Some("puts 1\n"))][..]),
+        ];
+        assert_eq!(dates_after(&moved), (day("2021-05-01"), day("2021-05-01")));
     }
 
     #[test]
