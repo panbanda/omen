@@ -62,6 +62,12 @@ impl<'a> SyncManager<'a> {
     /// Sync the index with the current file set.
     /// Returns the number of files that were re-indexed.
     pub fn sync(&self, file_set: &FileSet, root_path: &Path) -> Result<SyncStats> {
+        let stats = self.update(file_set, root_path)?;
+        self.cache.record_index_run()?;
+        Ok(stats)
+    }
+
+    fn update(&self, file_set: &FileSet, root_path: &Path) -> Result<SyncStats> {
         let mut stats = SyncStats::default();
         let show_progress = is_tty();
 
@@ -483,6 +489,39 @@ mod tests {
         );
         assert_eq!(stats2.checked, 1);
         assert_eq!(stats2.removed, 0);
+    }
+
+    /// Omen 5.1.0 wrote the index version 1. The chunks of a file that did not
+    /// change are different now, so its index is not valid.
+    #[test]
+    fn test_sync_builds_the_index_of_omen_5_1_again() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("search.db");
+        std::fs::create_dir(temp.path().join("src")).unwrap();
+        std::fs::write(
+            temp.path().join("src/a.rb"),
+            "def pick(a, b, c, d)\n  if (a && b) || c\n    d ? 1 : 2\n  end\nend\n",
+        )
+        .unwrap();
+        let file_set = FileSet::from_path(temp.path(), &crate::config::Config::default()).unwrap();
+        let sync = |cache: &EmbeddingCache| {
+            let stats = SyncManager::new(cache)
+                .sync(&file_set, temp.path())
+                .unwrap();
+            let symbols = cache.get_all_symbols().unwrap();
+            (stats.indexed, symbols[0].cognitive_complexity)
+        };
+        assert_eq!(sync(&EmbeddingCache::open(&path).unwrap()), (1, Some(5)));
+
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "UPDATE symbols SET cognitive_complexity = 1; \
+                 UPDATE meta SET value = '1' WHERE key = 'index_version';",
+            )
+            .unwrap();
+        assert_eq!(sync(&EmbeddingCache::open(&path).unwrap()), (1, Some(5)));
+        assert_eq!(sync(&EmbeddingCache::open(&path).unwrap()), (0, Some(5)));
     }
 
     #[test]
