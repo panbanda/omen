@@ -1057,6 +1057,9 @@ impl FileContext<'_> {
             }
             return false;
         }
+        if self.syntax.shell_kinds.contains(&kind) {
+            self.shell_string(node, sinks);
+        }
         if self.syntax.unsafe_kinds.contains(&kind)
             && self.has_target(|target| matches!(target, Target::UnsafeBlock))
         {
@@ -1094,6 +1097,23 @@ impl FileContext<'_> {
 
     fn has_target(&self, test: impl Fn(&Target) -> bool) -> bool {
         self.specs.iter().any(|spec| test(&spec.target))
+    }
+
+    /// Reports a string that a shell runs. A string can hold a secret, so the text of the sink is
+    /// only the name of the operation.
+    fn shell_string(&self, node: Node<'_>, sinks: &mut Vec<Sink>) {
+        for spec in &self.specs {
+            if let Target::ShellString { name } = spec.target {
+                sinks.push(self.sink(
+                    spec.category,
+                    Span::of(&node),
+                    self.enclosing_key(node.start_byte()),
+                    name,
+                    SinkBasis::Builtin,
+                    self.is_constant(&spec.predicate, &[node]),
+                ));
+            }
+        }
     }
 
     fn keyed_field(&self, node: Node<'_>, ancestors: &[Node<'_>], sinks: &mut Vec<Sink>) {

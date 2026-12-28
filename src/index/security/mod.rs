@@ -556,6 +556,117 @@ mod tests {
     }
 
     #[test]
+    fn a_group_of_short_curl_options_can_hold_the_insecure_option() {
+        let source = concat!(
+            "curl -sk http://a\n",
+            "curl -ksSL http://b\n",
+            "curl \"-fsSLk\" http://c\n",
+            "curl -ko out http://d\n",
+            // The rest of a group after an option with a value is the value, and the word after
+            // a group that ends with such an option is its value.
+            "curl -ok http://e\n",
+            "curl -sSo -k http://f\n",
+            "curl -Hk:1 http://g\n",
+            "curl -sSL http://h\n",
+            "curl --silent-k http://i\n",
+            "curl -K http://j\n",
+            "curl -s -k http://k\n",
+            "wget -k http://l\n",
+        );
+        assert_eq!(
+            constants(Language::Bash, &[("a.sh", source)])
+                .iter()
+                .map(|sink| (sink.0, sink.1))
+                .collect::<Vec<_>>(),
+            [1, 2, 3, 4, 11].map(|line| (line, "tls_verification_disabled"))
+        );
+    }
+
+    #[test]
+    fn a_ruby_command_in_backticks_is_a_command_sink() {
+        let source = "def run(name)\n  `ls #{name}`\n  %x(ls #{name})\n  `ls -l`\n  %x{ls #{\"-l\"}}\n  \"`ls`\"\n  # `ls`\n  system(\"ls\")\nend\n";
+        assert_eq!(
+            constants(Language::Ruby, &[("a.rb", source)]),
+            [
+                (2, "command_execution", false),
+                (3, "command_execution", false),
+                (4, "command_execution", true),
+                (5, "command_execution", true),
+                (8, "command_execution", true),
+            ]
+        );
+        let sinks = sinks(Language::Ruby, &[("a.rb", source)]);
+        assert_eq!(sinks[0].basis, SinkBasis::Builtin);
+        assert_eq!(sinks[0].callee_text, "%x");
+        assert!(sinks[0].enclosing.is_some());
+    }
+
+    #[test]
+    fn a_php_command_in_backticks_is_a_command_sink() {
+        let source = "<?php\nfunction run($name) {\n    $a = `ls $name`;\n    $b = `ls {$name[0]}`;\n    $c = `ls -l`;\n    $d = '`ls`';\n    // `ls`\n    return shell_exec('ls');\n}\n";
+        assert_eq!(
+            constants(Language::Php, &[("a.php", source)]),
+            [
+                (3, "command_execution", false),
+                (4, "command_execution", false),
+                (5, "command_execution", true),
+                (8, "command_execution", true),
+            ]
+        );
+        let sinks = sinks(Language::Php, &[("a.php", source)]);
+        assert_eq!(sinks[0].basis, SinkBasis::Builtin);
+        assert_eq!(sinks[0].callee_text, "shell_exec");
+    }
+
+    #[test]
+    fn a_sink_in_a_command_in_backticks_is_a_sink_of_its_own() {
+        let source = "def run(text)\n  `ls #{eval(text)}`\nend\n";
+        assert_eq!(
+            found(Language::Ruby, &[("a.rb", source)]),
+            [
+                one("a.rb", 2, "command_execution", "builtin"),
+                one("a.rb", 2, "code_evaluation", "builtin"),
+            ]
+        );
+    }
+
+    #[test]
+    fn each_true_value_of_the_shell_option_makes_a_command_sink_python() {
+        let source = "import subprocess\n\ndef run(c, flag):\n    subprocess.run(c, shell=1)\n    subprocess.Popen(c, shell=(True))\n    subprocess.call(c, shell=\"yes\")\n    subprocess.run(c, shell=0)\n    subprocess.run(c, shell=0x0)\n    subprocess.run(c, shell=False)\n    subprocess.run(c, shell=\"\")\n    subprocess.run(c, shell=None)\n    subprocess.run(c, env={\"shell\": 1})\n    subprocess.run([c], check=1)\n    subprocess.run(\"ls\", shell=1)\n";
+        assert_eq!(
+            constants(Language::Python, &[("a.py", source)]),
+            [
+                (4, "command_execution", false),
+                (5, "command_execution", false),
+                (6, "command_execution", false),
+                (14, "command_execution", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_shell_option_with_the_name_of_a_shell_makes_a_command_sink_ecma() {
+        let source = "import { spawn, spawnSync, execFile } from \"node:child_process\";\n\nexport function run(command, options) {\n  spawn(command, { shell: \"/bin/bash\" });\n  spawnSync(command, [], { cwd: \"/\", shell: `powershell` });\n  execFile(command, [], { shell: 'cmd.exe' }, () => {});\n  spawn(command, { shell: \"\" });\n  spawn(command, { shell: false });\n  spawn(command, { shell: 1 });\n  spawn(command, { env: { shell: \"/bin/bash\" } });\n  spawn(\"ls\", { shell: \"/bin/bash\" });\n}\n";
+        for (language, file) in [
+            (Language::JavaScript, "a.js"),
+            (Language::TypeScript, "a.ts"),
+            (Language::Tsx, "a.tsx"),
+            (Language::Jsx, "a.jsx"),
+        ] {
+            assert_eq!(
+                constants(language, &[(file, source)]),
+                [
+                    (4, "command_execution", false),
+                    (5, "command_execution", false),
+                    (6, "command_execution", false),
+                    (11, "command_execution", true),
+                ],
+                "{file}"
+            );
+        }
+    }
+
+    #[test]
     fn a_wildcard_import_does_not_hide_a_sink_that_the_language_gives() {
         let class = "class A {\n  void run(String c) throws Exception {\n    Runtime.getRuntime().exec(c);\n    new ProcessBuilder(c).start();\n    new java.lang.ProcessBuilder(c).start();\n  }\n}\n";
         for import in [

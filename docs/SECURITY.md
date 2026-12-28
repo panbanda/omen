@@ -130,16 +130,29 @@ In Node and Python, a call that starts a program is a command sink only when a s
 the command. These are the forms:
 
 - Node `exec` and `execSync`.
-- Node `spawn`, `spawnSync`, `execFile`, and `execFileSync` with `shell: true`.
+- Node `spawn`, `spawnSync`, `execFile`, and `execFileSync` with `shell: true`, or with the
+  name of a shell, as `shell: "/bin/bash"`. Node does not accept a number for this option.
 - The same Node functions with a shell and the option `-c`, as in
   `spawn("sh", ["-c", command])`. The shells are `sh`, `bash`, `zsh`, `dash`, and `ksh`,
   with or without a directory.
-- Python `subprocess` with `shell=True`, or with a list such as `["sh", "-c", command]`.
+- Python `subprocess` with a literal for `shell` that counts as true, as `shell=True` or
+  `shell=1`, or with a list such as `["sh", "-c", command]`.
 
-A call that starts a program without a shell, as `execFile(program, args)`, is not a sink.
+A call that starts a program without a shell, as `execFile(program, args)`, is not a sink. A
+value of `shell` that is not a literal, as `shell=use_shell`, is not a proof of a shell, and gives
+no sink.
 Node `fork` is not a sink: it runs a module of Node, not a command of a shell. A name that a
 `const` declaration binds to `promisify(exec)` of `util` is the function `exec`. Thus a call of
 the name is a sink when a call of `exec` is.
+
+In Ruby and PHP, a string between backticks is a command that a shell runs, and also `%x(...)` in
+Ruby. Such a string is a sink with the callee `%x` in Ruby and `shell_exec` in PHP. It has
+`constant_argument: true` when it has no interpolation or only literals in it. A Ruby heredoc
+with an identifier between backticks, as `` <<`SH` ``, is a gap: it gives no sink.
+
+For the `curl` command in Bash, the option `--insecure` and the option `k` turn the check off,
+also when `k` is in a group of short options, as in `curl -sSk`. A short option with a value takes
+the rest of its group or the next argument. Thus `-ok` writes to the file `k` and is not a sink.
 
 In Node, `new Script(code)` and `compileFunction(code)` of the module `vm` are sinks of the
 category `code_evaluation`. The construction compiles the code, thus the methods that run

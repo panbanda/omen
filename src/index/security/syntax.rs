@@ -410,9 +410,11 @@ fn literal_parts(node: Node<'_>) -> Option<Vec<Node<'_>>> {
                 .collect(),
         );
     }
-    if kind.contains("string") {
-        if node.kind() == "encapsed_string"
-            && has_descendant(node, &|child| child.kind() == "variable_name")
+    if kind.contains("string") || matches!(kind, "subshell" | "shell_command_expression") {
+        if matches!(kind, "encapsed_string" | "shell_command_expression")
+            && has_descendant(node, &|child| {
+                matches!(child.kind(), "variable_name" | "dynamic_variable_name")
+            })
         {
             return None;
         }
@@ -471,6 +473,69 @@ fn keyword_value<'tree>(
         }
         pair.child_by_field_name("value")
     })
+}
+
+/// The value is a literal that counts as true. A number has a truth value in Python only: the
+/// option `shell` of Node takes a boolean or a string.
+fn is_true_literal(value: Node<'_>, source: &[u8]) -> bool {
+    let value = unwrap_parentheses(value);
+    let written = text(value, source);
+    match value.kind() {
+        "true" => true,
+        "integer" => {
+            // The prefix of a base, such as `0b`, has a letter that is a digit of base 16.
+            let base = written
+                .get(..2)
+                .filter(|start| matches!(*start, "0x" | "0X" | "0o" | "0O" | "0b" | "0B"));
+            written[base.map_or(0, str::len)..]
+                .chars()
+                .any(|digit| digit.is_ascii_hexdigit() && digit != '0')
+        }
+        "string" | "template_string" => is_literal(value) && !unquote(written).is_empty(),
+        _ => false,
+    }
+}
+
+/// Tells if the arguments have a command option. See [`Predicate::CommandOption`].
+fn has_command_option(
+    arguments: &[Node<'_>],
+    long: &str,
+    short: char,
+    with_value: &str,
+    source: &[u8],
+) -> bool {
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        let written = unquote(text(*argument, source));
+        if written == long {
+            return true;
+        }
+        if written == "--" {
+            return false;
+        }
+        let Some(group) = written
+            .strip_prefix('-')
+            .filter(|rest| !rest.starts_with('-'))
+        else {
+            continue;
+        };
+        for (at, option) in group.char_indices() {
+            if option == short {
+                return true;
+            }
+            if with_value.contains(option) {
+                if at + option.len_utf8() == group.len() {
+                    arguments.next();
+                }
+                break;
+            }
+            // The rest of the word is not known before the script runs, as in `-s${flags}`.
+            if !option.is_ascii_alphanumeric() && !matches!(option, '#' | ':') {
+                break;
+            }
+        }
+    }
+    false
 }
 
 /// The value turns the check off: it is one of the values, or it is not a literal.
@@ -606,9 +671,13 @@ pub fn holds(
         Predicate::AnyArgIn(values) => arguments
             .iter()
             .any(|node| values.contains(&argument_text(node).as_str())),
-        Predicate::AnyArgExact(values) => arguments
-            .iter()
-            .any(|node| values.contains(&unquote(text(*node, source)))),
+        Predicate::CommandOption {
+            long,
+            short,
+            with_value,
+        } => has_command_option(arguments, long, *short, with_value, source),
+        Predicate::KeywordTrue { name } => keyword_value(arguments, name, source)
+            .is_some_and(|value| is_true_literal(value, source)),
         Predicate::Without(inner) => !holds(inner, arguments, source, syntax),
         Predicate::HasArgument { index } => arguments.get(*index).is_some(),
         Predicate::BlockPass => arguments.iter().any(|node| node.kind() == "block_argument"),
