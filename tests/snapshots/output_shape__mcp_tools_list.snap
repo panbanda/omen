@@ -465,7 +465,7 @@ expression: "responses[0]"
         "name": "tdg"
       },
       {
-        "description": "Gives the dependency graph of the modules, with a Mermaid diagram. The limit applies to the members of the cycles.",
+        "description": "Gives the dependency graph of the modules: the nodes, the edges, and the cycles. The limit applies to the members of the cycles.",
         "inputSchema": {
           "additionalProperties": false,
           "properties": {

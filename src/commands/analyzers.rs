@@ -10,12 +10,12 @@ use std::sync::Arc;
 
 use indicatif::{ProgressBar, ProgressStyle};
 
-use super::scope::{build_context, build_context_from, scoped_file_set, scoped_inputs, Scope};
+use super::scope::{inputs, Scope};
 use crate::analyzers;
 use crate::cli::ChurnWindow;
 use crate::config::Config;
 use crate::core::progress::is_tty;
-use crate::core::{Analyzer, Error, Result};
+use crate::core::{Analyzer, Error, NotAnalyzed, Result};
 use crate::output::{format_with_limits, Format};
 
 pub fn satd_analyzer(config: &Config) -> analyzers::satd::Analyzer {
@@ -135,14 +135,27 @@ pub fn run_analyzer_instance<A: Analyzer>(
     analyzer: A,
     out: &mut dyn Write,
 ) -> Result<A::Output> {
+    run_and_tell(path, config, format, scope, analyzer, out).map(|(result, _)| result)
+}
+
+/// Like `run_analyzer_instance`, and gives also the files that the analyzer
+/// did not read.
+pub(super) fn run_and_tell<A: Analyzer>(
+    path: &PathBuf,
+    config: &Config,
+    format: Format,
+    scope: Option<&Scope>,
+    analyzer: A,
+    out: &mut dyn Write,
+) -> Result<(A::Output, NotAnalyzed)> {
     let top = scope
         .and_then(|scope| scope.top)
         .or_else(|| (analyzer.name() == "hotspot").then_some(DEFAULT_TOP));
     let offset = scope.and_then(|scope| scope.offset);
-    let (result, value) = analyze(path, config, scope, analyzer)?;
+    let (result, value, not_analyzed) = analyze(path, config, scope, analyzer)?;
     let mut out = out;
     format_with_limits(value, format, top, offset, &mut out)?;
-    Ok(result)
+    Ok((result, not_analyzed))
 }
 
 /// Runs an analyzer and gives its result, also as the JSON of the report with
@@ -152,11 +165,8 @@ pub(super) fn analyze<A: Analyzer>(
     config: &Config,
     scope: Option<&Scope>,
     analyzer: A,
-) -> Result<(A::Output, serde_json::Value)> {
-    let (file_set, source) = match scope {
-        Some(scope) => scoped_inputs(path, config, scope)?,
-        None => (crate::core::FileSet::from_path(path, config)?, None),
-    };
+) -> Result<(A::Output, serde_json::Value, NotAnalyzed)> {
+    let inputs = inputs(path, config, scope.unwrap_or(&Scope::default()))?;
 
     let spinner = if is_tty() {
         let spinner = ProgressBar::new_spinner();
@@ -172,33 +182,34 @@ pub(super) fn analyze<A: Analyzer>(
     };
 
     if let Some(ref spinner) = spinner {
-        spinner.set_message(format!("Analyzing {} files...", file_set.len()));
+        spinner.set_message(format!("Analyzing {} files...", inputs.files.len()));
     }
 
-    let mut ctx = build_context_from(path, &file_set, config, source);
+    let mut ctx = inputs.context(path, config);
 
     let progress_counter = Arc::new(AtomicUsize::new(0));
-    let total_files = file_set.len();
     let spinner_clone = spinner.clone();
     let counter_clone = progress_counter.clone();
-    ctx = ctx.with_progress(move |current, _total| {
+    ctx = ctx.with_progress(move |current, total| {
         counter_clone.store(current, Ordering::Relaxed);
         if let Some(ref spinner) = spinner_clone {
-            spinner.set_message(format!("Analyzing... {}/{} files", current, total_files));
+            spinner.set_message(format!("Analyzing... {}/{} files", current, total));
         }
     });
 
     let analyzer_name = analyzer.name();
-    let result = analyzer.analyze(&ctx)?;
+    let result = ctx.run(&analyzer)?;
 
     if let Some(spinner) = spinner {
         spinner.finish_and_clear();
     }
 
     let mut value = serde_json::to_value(&result)?;
+    let not_analyzed = ctx.not_analyzed();
+    super::not_analyzed::report(&not_analyzed, &mut value);
     let exclude_tests = scope.is_some_and(|scope| scope.exclude_tests);
     super::test_rows::mark(&mut value, analyzer_name, &ctx, exclude_tests);
-    Ok((result, value))
+    Ok((result, value, not_analyzed))
 }
 
 /// The commands that run an analyzer without options.
@@ -423,10 +434,12 @@ pub fn run_churn(
         configured_churn_days(config)
     };
     let scope = &request.scope;
-    let file_set = scoped_file_set(path, config, scope)?;
-    let ctx = build_context(path, &file_set, config);
-    let result = churn_analyzer(days).analyze(&ctx)?;
+    // The history of the working tree is also the history for a reference.
+    let inputs = inputs(path, config, &scope.clone().with_ref(None))?;
+    let ctx = inputs.context(path, config);
+    let result = ctx.run(&churn_analyzer(days))?;
     let mut value = serde_json::to_value(&result)?;
+    super::not_analyzed::report(&ctx.not_analyzed(), &mut value);
     super::test_rows::mark(&mut value, "churn", &ctx, scope.exclude_tests);
     let mut out = out;
     format_with_limits(
@@ -447,17 +460,13 @@ pub fn run_changes(
 ) -> Result<()> {
     let days = changes_window(request.window.since.as_deref(), config)?;
     let scope = &request.scope;
-    let file_set = scoped_file_set(path, config, scope)?;
-    let ctx = build_context(path, &file_set, config);
-    let result = changes_analyzer(days).analyze(&ctx)?;
+    let inputs = inputs(path, config, &scope.clone().with_ref(None))?;
+    let ctx = inputs.context(path, config);
+    let result = ctx.run(&changes_analyzer(days))?;
+    let mut value = serde_json::to_value(&result)?;
+    super::not_analyzed::report(&ctx.not_analyzed(), &mut value);
     let mut out = out;
-    format_with_limits(
-        serde_json::to_value(&result)?,
-        format,
-        scope.top,
-        scope.offset,
-        &mut out,
-    )
+    format_with_limits(value, format, scope.top, scope.offset, &mut out)
 }
 
 #[cfg(test)]

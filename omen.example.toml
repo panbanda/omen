@@ -5,6 +5,8 @@
 
 # Glob patterns of files to skip. Omen adds them to the built-in ignores.
 # Example: exclude = ["vendor/**", "**/*.pb.go"]
+# No command reads these files, thus a call from them does not count. To hide
+# only the rows of a file, use the flag `--exclude`.
 exclude = []
 
 # If true, omen also analyzes the generated and minified files that it skips

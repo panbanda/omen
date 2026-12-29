@@ -3,10 +3,10 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use super::lookup::{write_failure, CommandLine};
-use super::scope::{index_scope, Scope};
+use super::lookup::{selected_name, write_failure, CommandLine};
+use super::scope::{inputs, Scope};
 use crate::config::Config;
-use crate::core::{AnalysisContext, Result};
+use crate::core::{NotAnalyzed, Result};
 use crate::index::model::ResolutionBasis;
 use crate::index::view::CallView;
 use crate::output::{truncate_field, Format};
@@ -34,11 +34,9 @@ pub fn run(
     format: Format,
     out: &mut dyn Write,
 ) -> Result<()> {
-    let (file_set, source) = index_scope(path, config, &request.scope, request.git_ref.as_deref())?;
-    let mut ctx = AnalysisContext::new(&file_set, config, Some(path));
-    if let Some(source) = source {
-        ctx = ctx.with_content_source(source);
-    }
+    let scope = request.scope.clone().with_ref(request.git_ref.as_deref());
+    let inputs = inputs(path, config, &scope)?;
+    let ctx = inputs.context(path, config);
     let view = CallView::from_index(&*ctx.code_index()?);
 
     let options = SymbolOptions {
@@ -47,7 +45,9 @@ pub fn run(
         min_basis: request.min_basis,
     };
     let read = |file: &Path| ctx.read_file(file);
-    let selected = report_with_reader(&view, &request.name, &options, request.start_line, &read);
+    let name = selected_name(&view, &request.name, request.start_line, &inputs);
+    let selected =
+        name.and_then(|name| report_with_reader(&view, &name, &options, request.start_line, &read));
     let mut report = match selected {
         Err(crate::core::Error::SymbolLookup(failure)) => {
             write_failure(&failure, "name", request.command_line.as_ref(), format, out)?;
@@ -61,6 +61,9 @@ pub fn run(
         &report.qualified_name,
     )?);
     let mut value = serde_json::to_value(&report)?;
+    // The filters select the definition. Its callers come from all the files.
+    let not_analyzed = NotAnalyzed::of_index(&inputs.files, &view.syntax_errors);
+    super::not_analyzed::report(&not_analyzed, &mut value);
     // `--top` and `--offset` page only the callers, as the MCP tool does.
     let scope = &request.scope;
     if !matches!(format, Format::Sarif) && (scope.top.is_some() || scope.offset.is_some()) {

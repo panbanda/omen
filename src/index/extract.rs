@@ -2032,6 +2032,8 @@ pub struct FileSymbols {
     pub attribute_writes: BTreeSet<String>,
     /// The BLAKE3 hash of the bytes that gave these facts.
     pub content_hash: [u8; 32],
+    /// The tree of the file has a syntax error.
+    pub syntax_error: bool,
     /// The byte ranges that the syntax makes test code, in order. No range is
     /// in a different range. See `crate::index::test_code`.
     pub test_ranges: Vec<std::ops::Range<usize>>,
@@ -3016,6 +3018,7 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
             || *blake3::hash(&parsed.source).as_bytes(),
             |component| component.content_hash,
         ),
+        syntax_error: parsed.root_node().has_error(),
         test_ranges: mark_table.ranges,
         test_lines: mark_table.lines,
         test_file,

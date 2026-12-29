@@ -55,10 +55,8 @@ impl IncrementalMutation {
             })?;
 
         let changed = crate::git::changed_files(repo_path, &merge_base, None)?;
-        let untracked = untracked_files(repo_path)?;
         Ok(changed
             .into_iter()
-            .chain(untracked)
             .map(|file| repo_path.join(file))
             .collect())
     }
@@ -173,23 +171,6 @@ impl IncrementalMutation {
             }
         }
     }
-}
-
-/// The files in `directory` that git does not track and does not ignore. The
-/// paths are from the directory.
-fn untracked_files(directory: &Path) -> Result<Vec<PathBuf>> {
-    let output = Command::new("git")
-        .args(["ls-files", "--others", "--exclude-standard", "-z"])
-        .current_dir(directory)
-        .output()
-        .map_err(|error| Error::git(format!("Failed to run git ls-files: {error}")))?;
-    if !output.status.success() {
-        return Err(Error::git(format!(
-            "git ls-files failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    Ok(crate::git::paths_from_git(&output.stdout))
 }
 
 /// Parse git diff output to extract changed line ranges.

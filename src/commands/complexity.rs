@@ -5,8 +5,9 @@ use std::path::PathBuf;
 
 use serde_json::{json, Value};
 
-use super::analyzers::{analyze, run_analyzer};
+use super::analyzers::{analyze, run_and_tell};
 use super::gate::{gate_dispatch, resolve_gate_mode, warn_limits_without_gate};
+use super::not_analyzed::nothing_measured;
 use super::scope::Scope;
 use crate::analyzers::complexity::Analyzer;
 use crate::cli::GateMode;
@@ -30,14 +31,22 @@ pub fn run(
     format: Format,
     out: &mut dyn Write,
 ) -> Result<()> {
-    let result = if matches!(format, Format::Sarif) {
-        let (result, report) = analyze(path, config, Some(&request.scope), Analyzer::default())?;
+    let (result, not_analyzed) = if matches!(format, Format::Sarif) {
+        let (result, report, not_analyzed) =
+            analyze(path, config, Some(&request.scope), Analyzer::default())?;
         let (max_cyclomatic, max_cognitive) = limits(config, request);
         let mut out = out;
         format.format_value(&findings(&report, max_cyclomatic, max_cognitive), &mut out)?;
-        result
+        (result, not_analyzed)
     } else {
-        run_analyzer::<Analyzer>(path, config, format, Some(&request.scope), out)?
+        run_and_tell(
+            path,
+            config,
+            format,
+            Some(&request.scope),
+            Analyzer::default(),
+            out,
+        )?
     };
     let gate = resolve_gate_mode(request.gate, config.complexity.gate);
     // The SARIF report uses the limits also without a gate.
@@ -50,6 +59,10 @@ pub fn run(
                 ("--max-cognitive", request.max_cognitive.is_some()),
             ],
         );
+    }
+    let files_read = result.summary.total_files;
+    if let Some(verdict) = nothing_measured(gate, files_read, &not_analyzed) {
+        return verdict;
     }
     apply_gate(&result, config, request, gate)
 }

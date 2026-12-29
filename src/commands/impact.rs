@@ -3,11 +3,11 @@
 use std::io::Write;
 use std::path::PathBuf;
 
-use super::lookup::{write_failure, CommandLine};
-use super::scope::{index_scope, Scope};
+use super::lookup::{selected_name, write_failure, CommandLine};
+use super::scope::{inputs, Scope};
 use crate::analyzers::impact::{analyze_view, Direction};
 use crate::config::Config;
-use crate::core::{AnalysisContext, Result};
+use crate::core::{NotAnalyzed, Result};
 use crate::index::model::ResolutionBasis;
 use crate::index::view::CallView;
 use crate::output::{format_with_limits, Format};
@@ -34,20 +34,21 @@ pub fn run(
     format: Format,
     out: &mut dyn Write,
 ) -> Result<()> {
-    let (file_set, source) = index_scope(path, config, &request.scope, request.git_ref.as_deref())?;
-    let mut ctx = AnalysisContext::new(&file_set, config, Some(path));
-    if let Some(source) = source {
-        ctx = ctx.with_content_source(source);
-    }
+    let scope = request.scope.clone().with_ref(request.git_ref.as_deref());
+    let inputs = inputs(path, config, &scope)?;
+    let ctx = inputs.context(path, config);
     let view = CallView::from_index(&*ctx.code_index()?);
-    let selected = analyze_view(
-        &view,
-        &request.symbol,
-        request.start_line,
-        request.depth,
-        request.direction,
-        request.min_basis,
-    );
+    let name = selected_name(&view, &request.symbol, request.start_line, &inputs);
+    let selected = name.and_then(|name| {
+        analyze_view(
+            &view,
+            &name,
+            request.start_line,
+            request.depth,
+            request.direction,
+            request.min_basis,
+        )
+    });
     let mut report = match selected {
         Err(crate::core::Error::SymbolLookup(failure)) => {
             write_failure(
@@ -61,14 +62,19 @@ pub fn run(
         }
         other => other?,
     };
+    report.symbol.clone_from(&request.symbol);
     report.security = Some(crate::analyzers::security::symbol_security_of_context(
         &ctx,
         &view,
         &report.resolved[0],
     )?);
+    // The filters select the definition. Its callers come from all the files.
+    let not_analyzed = NotAnalyzed::of_index(&inputs.files, &view.syntax_errors);
+    let mut value = serde_json::to_value(&report)?;
+    super::not_analyzed::report(&not_analyzed, &mut value);
     let mut out = out;
     format_with_limits(
-        serde_json::to_value(&report)?,
+        value,
         format,
         request.scope.top,
         request.scope.offset,
@@ -195,7 +201,9 @@ mod tests {
 
 #[cfg(test)]
 mod scope_equivalence {
+    use super::super::scope::index_scope;
     use super::*;
+    use crate::core::AnalysisContext;
     use rayon::prelude::*;
     use std::collections::BTreeSet;
 

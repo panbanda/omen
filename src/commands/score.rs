@@ -5,9 +5,10 @@ use std::path::PathBuf;
 
 use super::analyzers::{run_analyzer_instance, score_analyzer};
 use super::gate::{gate_dispatch, resolve_gate_mode, warn_limits_without_gate};
+use super::not_analyzed::nothing_measured;
 use crate::cli::{GateMode, TrendPeriod};
 use crate::config::Config;
-use crate::core::Result;
+use crate::core::{FileSet, NotAnalyzed, Result};
 use crate::output::Format;
 
 pub struct ScoreRequest {
@@ -35,7 +36,19 @@ pub fn run(
         config.score.gate,
         &[("--fail-under", request.fail_under.is_some())],
     );
-    let result = run_analyzer_instance(path, config, format, None, score_analyzer(config), out)?;
+    let result =
+        match run_analyzer_instance(path, config, format, None, score_analyzer(config), out) {
+            // Without a file that omen can read, the analyzer gives no score.
+            Err(error) if gate == GateMode::Error => {
+                let files = FileSet::from_path(path, config)?;
+                let not_analyzed = NotAnalyzed::of_index(&files, []);
+                return match nothing_measured(gate, files.len(), &not_analyzed) {
+                    Some(Err(violation)) => Err(violation),
+                    _ => Err(error),
+                };
+            }
+            result => result?,
+        };
     apply_gate(&result, config, request, gate)
 }
 

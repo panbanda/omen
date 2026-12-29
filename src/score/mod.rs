@@ -14,7 +14,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::{AnalysisContext, Analyzer as AnalyzerTrait, Error, Result};
+use crate::core::{AnalysisContext, Analyzer as AnalyzerTrait, Error, Result, RowFilter};
 
 use evidence::Evidence;
 
@@ -91,13 +91,22 @@ impl AnalyzerTrait for Analyzer {
         "Calculate composite health score from multiple analyzers"
     }
 
+    /// The score has no rows. `analyze` applies the filters to each analyzer.
+    fn row_filter(&self) -> Option<RowFilter<Self::Output>> {
+        Some(|_, _| {})
+    }
+
     fn analyze(&self, ctx: &AnalysisContext<'_>) -> Result<Self::Output> {
         let mut acc = ScoreAccumulator::default();
+        let file_count = match ctx.selection() {
+            Some(selection) => ctx.files.select(selection).len(),
+            None => ctx.files.len(),
+        };
 
         macro_rules! run_analyzer {
             ($name:expr, $weight:expr, $analyzer:expr, $score_fn:expr, $details:expr) => {
                 if $weight > 0.0 {
-                    match $analyzer.analyze(ctx) {
+                    match ctx.run(&$analyzer) {
                         Ok(result) => match result.missing() {
                             Some(reason) => acc.skip($name, reason.to_string()),
                             None => {
@@ -122,14 +131,14 @@ impl AnalyzerTrait for Analyzer {
 
         // SATD needs file_count from ctx, so handle inline. Stubs fold into
         // the same "satd" debt component -- see `debt::debt_component`.
-        if self.weights.satd > 0.0 && ctx.files.files().is_empty() {
+        if self.weights.satd > 0.0 && file_count == 0 {
             acc.skip("satd", evidence::NO_FILES.to_string());
         } else if self.weights.satd > 0.0 {
-            let (satd, satd_error) = match crate::analyzers::satd::Analyzer::new().analyze(ctx) {
+            let (satd, satd_error) = match ctx.run(&crate::analyzers::satd::Analyzer::new()) {
                 Ok(result) => (Some(result), None),
                 Err(error) => (None, Some(error.to_string())),
             };
-            let stubs = match crate::analyzers::stubs::Analyzer::new().analyze(ctx) {
+            let stubs = match ctx.run(&crate::analyzers::stubs::Analyzer::new()) {
                 Ok(result) => Some(result),
                 Err(error) => {
                     tracing::warn!(
@@ -143,7 +152,7 @@ impl AnalyzerTrait for Analyzer {
                 satd.as_ref(),
                 satd_error.as_deref(),
                 stubs.as_ref(),
-                ctx.files.files().len(),
+                file_count,
             ) {
                 Some((score, details)) => acc.add("satd", self.weights.satd, score, details),
                 None => acc.skip("satd", satd_error.unwrap_or_default()),
@@ -251,7 +260,7 @@ impl AnalyzerTrait for Analyzer {
             )
         );
 
-        acc.into_analysis(ctx.files.files().len())
+        acc.into_analysis(file_count)
     }
 }
 
@@ -1468,6 +1477,7 @@ mod tests {
             total_files_scanned: 10,
             min_lines: 6,
             threshold: 0.8,
+            lines_of_file: Default::default(),
         };
         assert_eq!(calculate_duplicates_score(&result), 100.0);
     }
@@ -1495,6 +1505,7 @@ mod tests {
             total_files_scanned: 10,
             min_lines: 6,
             threshold: 0.8,
+            lines_of_file: Default::default(),
         };
         let score = calculate_duplicates_score(&result);
         assert!((90.0..=100.0).contains(&score));
@@ -1523,6 +1534,7 @@ mod tests {
             total_files_scanned: 10,
             min_lines: 6,
             threshold: 0.8,
+            lines_of_file: Default::default(),
         };
         let score = calculate_duplicates_score(&result);
         assert!(score < 50.0);

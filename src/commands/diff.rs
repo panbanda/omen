@@ -77,6 +77,9 @@ pub struct DiffReport {
     pub files: Vec<FileChange>,
     pub new_findings: Vec<NewFinding>,
     pub notes: Vec<String>,
+    /// The changed files that omen did not read, or that have a syntax error.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_analyzed: Option<crate::core::NotAnalyzed>,
     pub security: SecurityChanges,
 }
 
@@ -97,6 +100,9 @@ pub fn run(
         Format::Markdown => write_comment(path, config, request, out),
         Format::Json | Format::JsonCompact => {
             let report = analyze(path, target, config, request.max_callers)?;
+            if let Some(not_analyzed) = &report.not_analyzed {
+                super::not_analyzed::tell(not_analyzed);
+            }
             let mut value = serde_json::to_value(&report)?;
             // `--top` and `--offset` page only the symbols, as the MCP tool does.
             if request.top.is_some() || request.offset.is_some() {
@@ -157,6 +163,7 @@ pub fn analyze(
         files: changes.files,
         new_findings: changes.new_findings,
         notes: changes.notes,
+        not_analyzed: changes.not_analyzed,
         security,
     })
 }

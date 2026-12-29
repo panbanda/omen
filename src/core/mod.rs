@@ -7,17 +7,21 @@ pub mod decimal;
 mod error;
 pub(crate) mod file_set;
 mod language;
+mod not_analyzed;
 pub mod progress;
+mod selection;
 mod source_file;
 mod utils;
 
-pub use analyzer::{AnalysisContext, AnalysisResult, Analyzer, Summary};
+pub use analyzer::{AnalysisContext, AnalysisResult, Analyzer, RowFilter, Summary};
 pub use atomic_file::write_atomically;
 pub use content_source::{ContentSource, FilesystemSource, TreeSource};
 pub use error::{Error, Result};
 pub use file_set::FileSet;
 pub use language::{is_dot_h, HeaderLanguage, Language};
+pub use not_analyzed::{LanguageFiles, NamedFiles, NotAnalyzed, NOT_ANALYZED};
 pub use progress::{create_progress, create_spinner, is_tty, ProgressBuilder, ProgressTracker};
+pub use selection::Selection;
 pub use source_file::SourceFile;
 pub use utils::{full_days, hex, is_test_file, percentile, rfc3339};
 

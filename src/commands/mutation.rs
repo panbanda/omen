@@ -8,11 +8,13 @@ use std::sync::Arc;
 use indicatif::{ProgressBar, ProgressStyle};
 
 use super::gate::{gate_dispatch, resolve_gate_mode};
+use super::not_analyzed::nothing_measured;
 use super::scope::{build_context, filtered_file_set, write_report_file};
+use crate::analyzers::mutation::ci::IncrementalMutation;
 use crate::cli::{GateMode, MutationArgs, MutationTrainArgs};
 use crate::config::Config;
 use crate::core::progress::is_tty;
-use crate::core::Analyzer;
+use crate::core::{Analyzer, FileSet, NotAnalyzed};
 use crate::output::{format_with_limits, Format};
 
 pub fn run(
@@ -126,15 +128,13 @@ pub fn run(
         s.finish_and_clear();
     }
 
-    write_report_file(
-        args.output.output.as_deref(),
-        &serde_json::to_value(&result)?,
-    )?;
+    let mut value = serde_json::to_value(&result)?;
+    super::not_analyzed::report(&ctx.not_analyzed(), &mut value);
+    write_report_file(args.output.output.as_deref(), &value)?;
 
     // Output results
     match format {
         Format::Json | Format::JsonCompact | Format::Mermaid => {
-            let value = serde_json::to_value(&result)?;
             format_with_limits(
                 value,
                 format,
@@ -265,7 +265,6 @@ pub fn run(
             say!(out, "Duration: {}ms", result.summary.duration_ms);
         }
         Format::Sarif => {
-            let value = serde_json::to_value(&result)?;
             format_with_limits(
                 value,
                 format,
@@ -298,7 +297,9 @@ pub fn run(
     } else {
         summary.reason_without_result()
     };
-    if let Some(reason) = reason.filter(|_| gate != GateMode::Off) {
+    if let Some(verdict) = unread_files(path, args, &file_set, gate)? {
+        verdict?;
+    } else if let Some(reason) = reason.filter(|_| gate != GateMode::Off) {
         eprintln!("The gate does not apply: {reason}.");
     } else if gate != GateMode::Off && result.summary.mutation_score < args.min_score {
         let message = format!(
@@ -314,6 +315,37 @@ pub fn run(
     }
 
     recorded
+}
+
+/// The verdict of the gate when the scope has source code and omen can read
+/// none of it. With `--incremental`, the scope is the changed files.
+fn unread_files(
+    path: &std::path::Path,
+    args: &MutationArgs,
+    files: &FileSet,
+    gate: GateMode,
+) -> crate::core::Result<Option<crate::core::Result<()>>> {
+    if gate == GateMode::Off || !files.is_empty() && !args.incremental {
+        return Ok(None);
+    }
+    let mut scope = files.clone();
+    if args.incremental {
+        let base = match &args.base_ref {
+            Some(base) => base.clone(),
+            None => crate::analyzers::changes::detect_default_branch(path)?,
+        };
+        let changed: Vec<PathBuf> = IncrementalMutation::new(&base)
+            .get_changed_files(path)?
+            .iter()
+            .map(|file| file.strip_prefix(path).unwrap_or(file).to_path_buf())
+            .collect();
+        scope = files.filter_by_paths(&changed);
+    }
+    let block = NotAnalyzed::of_index(&scope, []);
+    if !block.has_unread_files() {
+        return Ok(None);
+    }
+    Ok(nothing_measured(gate, scope.len(), &block))
 }
 
 /// The mutants that an option removed from the run, for each option.

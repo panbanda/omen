@@ -17,7 +17,7 @@ use tree_sitter::{Node, Query, QueryCursor};
 use crate::config::CustomProvider;
 use crate::core::{
     full_days, is_dot_h, rfc3339, AnalysisContext, Analyzer as AnalyzerTrait, Error, Language,
-    Result,
+    Result, RowFilter,
 };
 use crate::parser::{get_tree_sitter_language, Parser};
 
@@ -109,6 +109,21 @@ impl AnalyzerTrait for Analyzer {
 
     fn description(&self) -> &'static str {
         "Find feature flags and assess staleness"
+    }
+
+    /// A flag is a row when one of its references is in a selected file. The
+    /// row keeps all its references, because its spread, its age, and its
+    /// priority come from all of them.
+    fn row_filter(&self) -> Option<RowFilter<Self::Output>> {
+        Some(|analysis, selection| {
+            analysis.flags.retain(|flag| {
+                flag.references
+                    .iter()
+                    .any(|reference| selection.contains(&reference.file))
+            });
+            analysis.summary = calculate_summary(&analysis.flags);
+            analysis.stale_count = analysis.summary.stale_flags;
+        })
     }
 
     fn analyze(&self, ctx: &AnalysisContext<'_>) -> Result<Self::Output> {
@@ -593,6 +608,7 @@ impl Analyzer {
                     Ok(result) => result,
                     Err(_) => return file_refs,
                 };
+                ctx.note_tree(Path::new(&rel_path), &parse_result);
 
                 let root = parse_result.root_node();
                 for query in queries.get(&parse_result.language).into_iter().flatten() {

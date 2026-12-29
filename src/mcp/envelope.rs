@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 
 use super::compact;
 use super::tools::{Pagination, ToolData};
+use crate::core::NOT_ANALYZED;
 
 /// The part of the primary list that a call requests.
 #[derive(Clone, Copy, Debug)]
@@ -107,6 +108,9 @@ pub(super) fn build(
     });
     if let Some(reason) = data.git_skipped_reason {
         envelope["git_skipped_reason"] = json!(reason);
+    }
+    if !data.not_analyzed.is_empty() {
+        envelope[NOT_ANALYZED] = json!(data.not_analyzed);
     }
     if compact {
         envelope = compact::encode(envelope);

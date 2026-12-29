@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::config::Config;
-use crate::core::{AnalysisContext, Analyzer, FileSet, Result};
+use crate::core::{AnalysisContext, Analyzer, FileSet, Result, Selection};
 use crate::git::GitRepo;
 
 mod compact;
@@ -61,6 +61,9 @@ fn text_result(text: String) -> Value {
 struct Scope {
     path: PathBuf,
     file_set: FileSet,
+    /// The file of the `path` argument, for a tool that reads the full
+    /// program. See `McpServer::program`.
+    selection: Option<Selection>,
 }
 
 /// MCP Server for LLM tool integration.
@@ -306,10 +309,43 @@ impl McpServer {
             return Ok(Scope {
                 path: directory.to_path_buf(),
                 file_set,
+                selection: None,
             });
         }
         let file_set = FileSet::from_path(&path, &self.config)?;
-        Ok(Scope { path, file_set })
+        Ok(Scope {
+            path,
+            file_set,
+            selection: None,
+        })
+    }
+
+    /// The scope of a tool whose result for a file depends on the other files.
+    /// For a `path` that is a file, the tool reads the program of the file and
+    /// gives the rows of the file. The program is the MCP root. For a file out
+    /// of the root, it is the repository of the file, or else its directory.
+    fn program(&self, arguments: &Arguments<'_>) -> std::result::Result<Scope, ToolError> {
+        let path = self.requested_path(arguments)?;
+        let (true, Some(directory)) = (path.is_file(), path.parent()) else {
+            return self.scope(arguments);
+        };
+        let repository = || {
+            let root = GitRepo::open(directory).ok()?.root().canonicalize().ok()?;
+            path.starts_with(&root).then_some(root)
+        };
+        let root = self
+            .root_path
+            .canonicalize()
+            .ok()
+            .filter(|root| path.starts_with(root))
+            .or_else(repository)
+            .unwrap_or_else(|| directory.to_path_buf());
+        let file = path.strip_prefix(&root).unwrap_or(&path).to_path_buf();
+        Ok(Scope {
+            file_set: FileSet::from_path(&root, &self.config)?.with_file(file.clone()),
+            selection: Some(Selection::default().with_paths([file])),
+            path: root,
+        })
     }
 
     fn analyze<A: Analyzer>(&self, arguments: &Arguments<'_>, analyzer: A) -> HandlerResult {
@@ -322,18 +358,24 @@ impl McpServer {
         config: &Config,
         analyzer: A,
     ) -> HandlerResult {
-        let scope = self.scope(arguments)?;
+        let scope = if analyzer.row_filter().is_some() {
+            self.program(arguments)?
+        } else {
+            self.scope(arguments)?
+        };
         let (git_root, git_skipped_reason) = match GitRepo::open(&scope.path) {
             Ok(repository) => (Some(repository.root().to_path_buf()), None),
             Err(error) => (None, Some(error.to_string())),
         };
         let mut context = AnalysisContext::new(&scope.file_set, config, Some(&scope.path))
+            .with_selection(scope.selection)
             .with_cancellation(stdio::cancellation());
         if let Some(git_root) = &git_root {
             context = context.with_git_path(git_root);
         }
-        let result = analyzer.analyze(&context)?;
+        let result = context.run(&analyzer)?;
         let mut value = serde_json::to_value(result)?;
+        let not_analyzed = Box::new(context.not_analyzed());
         crate::commands::test_rows::mark(
             &mut value,
             analyzer.name(),
@@ -342,6 +384,7 @@ impl McpServer {
         );
         Ok(ToolOutput::Data(ToolData {
             git_skipped_reason,
+            not_analyzed,
             ..ToolData::new(value)
         }))
     }

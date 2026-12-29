@@ -192,6 +192,9 @@ pub struct ChangeSet {
     /// Facts about the limits of this change set that the reader must know.
     #[serde(default)]
     pub notes: Vec<String>,
+    /// The changed files that omen did not read, or that have a syntax error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_analyzed: Option<crate::core::NotAnalyzed>,
     pub new_findings: Vec<NewFinding>,
     pub graph: ChangeGraph,
     /// The sinks, the entry points, and the paths that the change adds or removes.

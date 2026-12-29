@@ -211,6 +211,8 @@ pub struct CallView {
     summary: ResolutionSummary,
     /// The number of source files that the index read.
     pub sources: usize,
+    /// The source files whose tree has a syntax error, in path order.
+    pub syntax_errors: Vec<String>,
     /// The hash of the names and the contents of the source files and the
     /// manifest files. `None` when the view does not come from a `ViewCache`.
     pub fingerprint: Option<String>,
@@ -366,6 +368,12 @@ impl CallView {
             call_resolution_ranges,
             summary,
             sources: index.files.len(),
+            syntax_errors: index
+                .files
+                .iter()
+                .filter(|file| file.syntax_error)
+                .map(|file| file.file.clone())
+                .collect(),
             fingerprint: None,
         }
     }

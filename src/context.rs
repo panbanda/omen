@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::analyzers::{complexity, repomap, satd};
 use crate::config::Config;
-use crate::core::{AnalysisContext, Analyzer, ContentSource, FileSet, Language, Result};
+use crate::core::{
+    AnalysisContext, Analyzer, ContentSource, FileSet, Language, NotAnalyzed, Result,
+};
 
 pub fn max_symbols_for_token_budget(max_tokens: usize) -> usize {
     max_tokens.saturating_div(250).clamp(5, 100)
@@ -177,10 +179,12 @@ fn detect_entry_points(root: &Path, files: &FileSet) -> Vec<EntryPoint> {
 
 /// The lengths of the lists of a context before `max_symbols` and
 /// `max_risks` cut them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListTotals {
     pub top_symbols: usize,
     pub risks: usize,
+    /// The files that the context says nothing about, or not all.
+    pub not_analyzed: NotAnalyzed,
 }
 
 pub fn build_context(
@@ -271,6 +275,7 @@ pub fn build_context_with_source(
     let totals = ListTotals {
         top_symbols: repomap.symbols.len(),
         risks: total_risks,
+        not_analyzed: ctx.not_analyzed(),
     };
 
     Ok((

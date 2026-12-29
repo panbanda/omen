@@ -168,7 +168,9 @@ fn header(changes: &ChangeSet) -> String {
     for (name, value) in rows {
         text.push_str(&format!("| {name} | {value} |\n"));
     }
-    for note in &changes.notes {
+    let not_analyzed = changes.not_analyzed.as_ref();
+    let not_analyzed = not_analyzed.and_then(crate::core::NotAnalyzed::sentence);
+    for note in changes.notes.iter().chain(&not_analyzed) {
         text.push_str(&format!("\n{note}\n"));
     }
     text
@@ -661,6 +663,7 @@ mod tests {
                 owners: vec!["ada".to_string(), "grace".to_string()],
             }],
             notes: Vec::new(),
+            not_analyzed: None,
             new_findings: vec![NewFinding {
                 kind: FindingKind::Stub,
                 file: "src/a.rs".to_string(),

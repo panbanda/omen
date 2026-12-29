@@ -18,7 +18,7 @@ use std::time::Instant;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::core::{AnalysisContext, Analyzer as AnalyzerTrait, Language, Result};
+use crate::core::{AnalysisContext, Analyzer as AnalyzerTrait, Language, Result, RowFilter};
 use crate::index::extract::FileSymbols;
 use crate::index::imports::RustModules;
 use crate::index::model::{
@@ -77,6 +77,23 @@ impl AnalyzerTrait for Analyzer {
 
     fn description(&self) -> &'static str {
         "Find functions and methods that no code reaches"
+    }
+
+    /// The callers of a definition are in other files. The numbers of the
+    /// definitions that the analysis read are for all the files.
+    fn row_filter(&self) -> Option<RowFilter<Self::Output>> {
+        Some(|analysis, selection| {
+            analysis.items.retain(|row| selection.contains(&row.file));
+            analysis.summary.total_items = analysis.items.len();
+            analysis.summary.by_kind.clear();
+            for item in &analysis.items {
+                *analysis
+                    .summary
+                    .by_kind
+                    .entry(item.kind.clone())
+                    .or_insert(0) += 1;
+            }
+        })
     }
 
     fn analyze(&self, ctx: &AnalysisContext<'_>) -> Result<Self::Output> {

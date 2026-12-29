@@ -66,7 +66,7 @@ use jiff::Timestamp;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::core::{percentile, AnalysisContext, Analyzer as AnalyzerTrait, Result};
+use crate::core::{percentile, AnalysisContext, Analyzer as AnalyzerTrait, Result, RowFilter};
 use crate::git::{Blamer, FileChurnEntry, GitRepo};
 
 /// Weights for change-level defect prediction features.
@@ -192,6 +192,25 @@ impl AnalyzerTrait for Analyzer {
         "Predict which commits are likely to introduce bugs (JIT)"
     }
 
+    /// A commit is a row when it changed a selected file. Its score is
+    /// relative to all the commits of the window.
+    fn row_filter(&self) -> Option<RowFilter<Self::Output>> {
+        Some(|analysis, selection| {
+            analysis.commits.retain(|commit| {
+                commit
+                    .files_modified
+                    .iter()
+                    .any(|file| selection.contains(file))
+            });
+            analysis.summary = summarize(&analysis.commits);
+            analysis.churn_window = analysis.churn_window.take().map(|window| {
+                window
+                    .for_rows(analysis.commits.len())
+                    .without_all_history()
+            });
+        })
+    }
+
     fn requires_git(&self) -> bool {
         true
     }
@@ -280,10 +299,6 @@ impl AnalyzerTrait for Analyzer {
             .map(|(c, fr)| calculate_risk(c, &self.weights, &normalization, fr))
             .collect();
 
-        // Calculate percentile-based thresholds
-        let mut sorted_scores = scores.clone();
-        sorted_scores.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-
         // An automated commit has a fixed score. It is not a rank among the
         // commits of people, thus it is not a part of the thresholds.
         let mut ranked_scores: Vec<f64> = commits
@@ -296,29 +311,12 @@ impl AnalyzerTrait for Analyzer {
         let risk_thresholds = risk_thresholds_of(&ranked_scores);
 
         // Second pass: build commit risks with risk levels
-        let mut total_score = 0.0;
-        let mut high_risk_count = 0;
-        let mut medium_risk_count = 0;
-        let mut low_risk_count = 0;
-        let mut bug_fix_count = 0;
-
         let mut commit_risks: Vec<CommitRisk> = commits
             .iter()
             .zip(scores.iter())
             .zip(commit_file_risks)
             .map(|((features, &score), file_risk)| {
-                total_score += score;
-                if features.is_fix {
-                    bug_fix_count += 1;
-                }
-
                 let risk_level = commit_risk_level(features, score, &risk_thresholds);
-                match risk_level {
-                    RiskLevel::High => high_risk_count += 1,
-                    RiskLevel::Medium => medium_risk_count += 1,
-                    RiskLevel::Low => low_risk_count += 1,
-                }
-
                 build_commit_risk(
                     features,
                     score,
@@ -340,33 +338,44 @@ impl AnalyzerTrait for Analyzer {
                 .then_with(|| a.commit_hash.cmp(&b.commit_hash))
         });
 
-        let total_commits = commits.len();
-        let avg_risk_score = if total_commits > 0 {
-            total_score / total_commits as f64
-        } else {
-            0.0
-        };
-
         let churn_window = churn_window(commit_risks.len());
         Ok(Analysis {
             generated_at: Timestamp::now(),
             period_days: self.days,
+            summary: summarize(&commit_risks),
             commits: commit_risks,
-            summary: Summary {
-                total_commits,
-                high_risk_count,
-                medium_risk_count,
-                low_risk_count,
-                bug_fix_count,
-                avg_risk_score,
-                p50_risk_score: percentile(&sorted_scores, 50.0),
-                p95_risk_score: percentile(&sorted_scores, 95.0),
-            },
             weights: self.weights.clone(),
             normalization,
             risk_thresholds,
             churn_window,
         })
+    }
+}
+
+/// The numbers of the rows.
+fn summarize(commits: &[CommitRisk]) -> Summary {
+    if commits.is_empty() {
+        return Summary::default();
+    }
+    let count = |level: RiskLevel| {
+        commits
+            .iter()
+            .filter(|commit| commit.risk_level == level)
+            .count()
+    };
+    let mut scores: Vec<f64> = commits.iter().map(|commit| commit.risk_score).collect();
+    scores.sort_by(f64::total_cmp);
+    // The sum of sorted values does not depend on the order of the rows.
+    let avg_risk_score = scores.iter().sum::<f64>() / scores.len() as f64;
+    Summary {
+        total_commits: commits.len(),
+        high_risk_count: count(RiskLevel::High),
+        medium_risk_count: count(RiskLevel::Medium),
+        low_risk_count: count(RiskLevel::Low),
+        bug_fix_count: commits.iter().filter(|commit| commit.is_fix).count(),
+        avg_risk_score,
+        p50_risk_score: percentile(&scores, 50.0),
+        p95_risk_score: percentile(&scores, 95.0),
     }
 }
 
@@ -489,6 +498,9 @@ pub struct CommitRisk {
     pub recommendations: Vec<String>,
     pub files_modified: Vec<String>,
     pub file_risk: FileRiskSignals,
+    /// The commit is a bug fix. `message` can be too short to tell it.
+    #[serde(skip)]
+    pub is_fix: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1115,6 +1127,7 @@ fn build_commit_risk(
         recommendations,
         files_modified: features.files_modified.clone(),
         file_risk,
+        is_fix: features.is_fix,
     }
 }
 

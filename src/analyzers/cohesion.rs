@@ -32,7 +32,7 @@ use petgraph::graph::{DiGraph, NodeIndex};
 use serde::{Deserialize, Serialize};
 
 use crate::core::{
-    is_test_file, rfc3339, AnalysisContext, Analyzer as AnalyzerTrait, Language, Result,
+    is_test_file, rfc3339, AnalysisContext, Analyzer as AnalyzerTrait, Language, Result, RowFilter,
 };
 use crate::index::build::CodeIndex;
 use crate::index::extract::FileSymbols;
@@ -166,6 +166,14 @@ impl AnalyzerTrait for Analyzer {
 
     fn description(&self) -> &'static str {
         "Calculate CK object-oriented metrics (WMC, CBO, RFC, LCOM, DIT, NOC)"
+    }
+
+    /// The base classes and the subclasses of a class are in other files.
+    fn row_filter(&self) -> Option<RowFilter<Self::Output>> {
+        Some(|analysis, selection| {
+            analysis.classes.retain(|row| selection.contains(&row.file));
+            analysis.summary = calculate_summary(&analysis.classes);
+        })
     }
 
     fn analyze(&self, ctx: &AnalysisContext<'_>) -> Result<Self::Output> {

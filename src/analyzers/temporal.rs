@@ -22,7 +22,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::core::{
-    is_test_file, rfc3339, AnalysisContext, Analyzer as AnalyzerTrait, Error, Result,
+    is_test_file, rfc3339, AnalysisContext, Analyzer as AnalyzerTrait, Error, Result, RowFilter,
 };
 use crate::git::GitRepo;
 
@@ -247,6 +247,21 @@ impl AnalyzerTrait for Analyzer {
 
     fn description(&self) -> &'static str {
         "Find files that change together (hidden dependencies)"
+    }
+
+    /// A coupling is a row when one of its two files is selected.
+    fn row_filter(&self) -> Option<RowFilter<Self::Output>> {
+        Some(|analysis, selection| {
+            analysis
+                .couplings
+                .retain(|row| selection.contains(&row.file_a) || selection.contains(&row.file_b));
+            analysis.summary =
+                calculate_summary(&analysis.couplings, analysis.summary.total_files_analyzed);
+            analysis.churn_window = analysis
+                .churn_window
+                .take()
+                .map(|window| window.for_rows(analysis.couplings.len()));
+        })
     }
 
     fn requires_git(&self) -> bool {

@@ -667,7 +667,7 @@ min = 70.0
 gate = "error"
 ```
 
-A gated command writes its normal report to stdout in each gate mode. The gate writes the violations to stderr. `warn` exits with status 0, and `error` exits with status 2.
+A gated command writes its normal report to stdout in each gate mode. The gate writes the violations to stderr. `warn` exits with status 0, and `error` exits with status 2. A gate that can read none of the source files in its scope fails: it measured nothing.
 
 Run `omen score` to see your current scores, then set thresholds slightly below those values. Gradually increase them over time.
 
@@ -1021,6 +1021,10 @@ omen complexity --top 20
 # Do not list the rows that are test code
 omen defect --top 10 --exclude-tests
 
+# Only the rows of the changed files, with new files that git does not track
+omen deadcode --changed-since main
+omen clones --glob 'src/api/**'
+
 # The flags -p, -f, -c, -v, -j, and --compact are global.
 # Put them before or after the subcommand.
 omen score -p ./service -f json
@@ -1032,6 +1036,10 @@ omen deadcode --cargo-check
 # SARIF 2.1.0 for a code scanning service
 omen -f sarif complexity --max-cyclomatic 15
 ```
+
+`--changed-since`, `--glob`, and `--exclude` select the rows of the report. An analyzer whose result depends on other files still reads all files: a function that only an unchanged file calls is not dead, and a new copy of an unchanged function is a clone. See [the filters of the files](docs/LISTS_AND_WINDOWS.md#the-filters-of-the-files).
+
+When a repository has source files that omen does not support, or files with a syntax error, each report names them in `not_analyzed`, and a line on stderr says so. An empty report is thus not a clean report by mistake.
 
 `-p` can be a directory of a repository. The analysis then reads only that directory, and its paths are from that directory. This is also true for `omen diff` and for `omen report generate --ref`: they have only the changes in that directory. The configuration is that of the directory, and omen does not read the `omen.toml` of the repository root.
 

@@ -7,10 +7,15 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use super::{ContentSource, FileSet, Result};
+use super::not_analyzed::ReadLog;
+use super::{ContentSource, FileSet, NotAnalyzed, Result, Selection};
 use crate::config::Config;
 use crate::git::{Commit, GitLogData, GitRepo};
 use crate::index::build::CodeIndex;
+
+/// Keeps the rows of a result that are for the selected files, and calculates
+/// the numbers of the rows again.
+pub type RowFilter<Output> = fn(&mut Output, &Selection);
 
 /// Trait implemented by all analyzers.
 pub trait Analyzer: Send + Sync {
@@ -25,6 +30,16 @@ pub trait Analyzer: Send + Sync {
 
     /// Run analysis and return results.
     fn analyze(&self, ctx: &AnalysisContext<'_>) -> Result<Self::Output>;
+
+    /// How the file filters of a command apply, see [`AnalysisContext::run`].
+    ///
+    /// `None`: the result for a file comes from that file alone, thus the
+    /// analyzer reads only the selected files. An analyzer whose result for a
+    /// file depends on the other files gives a row filter. Then
+    /// `analyze` reads all the files and gives all the rows.
+    fn row_filter(&self) -> Option<RowFilter<Self::Output>> {
+        None
+    }
 
     /// Whether this analyzer requires git history.
     fn requires_git(&self) -> bool {
@@ -51,10 +66,15 @@ pub struct AnalysisContext<'a> {
     pub on_progress: Option<Box<dyn Fn(usize, usize) + Send + Sync + 'a>>,
     /// Optional content source for reading files (e.g., from git tree).
     pub content_source: Option<Arc<dyn ContentSource>>,
+    /// The files that the filters of the command select. `files` has all the
+    /// files. Only `run` reads it, and an analyzer with a limit of its own.
+    selection: Option<Selection>,
     /// True when nobody waits for the result.
     cancelled: Arc<AtomicBool>,
-    git_log_data: OnceLock<std::result::Result<Arc<GitLogData>, String>>,
-    code_index: OnceLock<Arc<CodeIndex>>,
+    git_log_data: Arc<OnceLock<std::result::Result<Arc<GitLogData>, String>>>,
+    code_index: Arc<OnceLock<Arc<CodeIndex>>>,
+    /// What the analyzers found when they read the files.
+    reads: Arc<ReadLog>,
 }
 
 impl<'a> AnalysisContext<'a> {
@@ -67,10 +87,103 @@ impl<'a> AnalysisContext<'a> {
             config,
             on_progress: None,
             content_source: None,
+            selection: None,
             cancelled: Arc::default(),
-            git_log_data: OnceLock::new(),
-            code_index: OnceLock::new(),
+            git_log_data: Arc::default(),
+            code_index: Arc::default(),
+            reads: Arc::default(),
         }
+    }
+
+    /// Apply the file filters of a command to each analyzer that `run` starts.
+    pub fn with_selection(mut self, selection: Option<Selection>) -> Self {
+        self.selection = selection;
+        self
+    }
+
+    /// The files that the filters of the command select. `None` selects all.
+    pub fn selection(&self) -> Option<&Selection> {
+        self.selection.as_ref()
+    }
+
+    /// Runs an analyzer for the selected files. An analyzer that reads each
+    /// file alone gets only the selected files. Each other analyzer gets all
+    /// the files, and the filters then select the rows of its result.
+    pub fn run<A: Analyzer>(&self, analyzer: &A) -> Result<A::Output> {
+        let Some(selection) = &self.selection else {
+            return analyzer.analyze(self);
+        };
+        if let Some(select) = analyzer.row_filter() {
+            let mut output = analyzer.analyze(self)?;
+            select(&mut output, selection);
+            return Ok(output);
+        }
+        let files = self.files.select(selection);
+        let context = AnalysisContext {
+            root: self.root,
+            files: &files,
+            git_path: self.git_path,
+            config: self.config,
+            on_progress: Some(Box::new(|current, total| {
+                self.report_progress(current, total);
+            })),
+            content_source: self.content_source.clone(),
+            selection: None,
+            cancelled: Arc::clone(&self.cancelled),
+            git_log_data: Arc::clone(&self.git_log_data),
+            code_index: Arc::default(),
+            reads: Arc::clone(&self.reads),
+        };
+        analyzer.analyze(&context)
+    }
+
+    /// A context for one section of a report with many analyzers. It has the
+    /// index and the history of this context, and a `not_analyzed` of its own.
+    pub fn section(&self) -> AnalysisContext<'a> {
+        AnalysisContext {
+            root: self.root,
+            files: self.files,
+            git_path: self.git_path,
+            config: self.config,
+            on_progress: None,
+            content_source: self.content_source.clone(),
+            selection: self.selection.clone(),
+            cancelled: Arc::clone(&self.cancelled),
+            git_log_data: Arc::clone(&self.git_log_data),
+            code_index: Arc::clone(&self.code_index),
+            reads: Arc::default(),
+        }
+    }
+
+    /// Adds the `not_analyzed` of an other context, whose results this context
+    /// uses.
+    pub fn absorb(&self, other: &AnalysisContext<'_>) {
+        self.reads.absorb(&other.reads);
+    }
+
+    /// Tells the context that an analyzer has the tree of a file. A tree with
+    /// a syntax error makes the file a part of `not_analyzed`.
+    pub(crate) fn note_tree(&self, file: &Path, parsed: &crate::parser::ParseResult) {
+        if parsed.root_node().has_error() {
+            self.note_syntax_error(file);
+        }
+    }
+
+    /// Tells the context that the tree of a file has a syntax error.
+    pub(crate) fn note_syntax_error(&self, file: &Path) {
+        self.reads.syntax_error(file);
+    }
+
+    /// Tells the context that an analyzer did not read a file, because the
+    /// file is over the size limit.
+    pub(crate) fn note_over_size_limit(&self, file: &Path) {
+        self.reads.over_size_limit(file);
+    }
+
+    /// The files of the scope that the analyzers of this context did not read,
+    /// or read with a syntax error. Call it after the analysis.
+    pub fn not_analyzed(&self) -> NotAnalyzed {
+        self.reads.block(self.files, self.selection.as_ref())
     }
 
     /// Return the index of the symbols, the imports, and the calls of the
@@ -84,6 +197,10 @@ impl<'a> AnalysisContext<'a> {
             let list = |directory: &Path| self.list_directory(directory);
             Arc::new(CodeIndex::build(self.root, &files, &read, &list))
         });
+        for file in index.files.iter().filter(|file| file.syntax_error) {
+            self.reads.syntax_error(Path::new(&file.file));
+        }
+        self.reads.components();
         Ok(Arc::clone(index))
     }
 

@@ -4,13 +4,14 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use super::gate::{gate_dispatch, resolve_gate_mode};
-use super::scope::{build_context, scoped_inputs, Scope};
+use super::not_analyzed::nothing_measured;
+use super::scope::{inputs, Scope};
 use crate::analyzers::security::{
     basis_of, category_of, mermaid, sarif, Analyzer as SecurityAnalyzer, Report, Section,
 };
 use crate::cli::SecuritySection;
 use crate::config::{Config, GateMode};
-use crate::core::{Analyzer, Error, Result};
+use crate::core::{Error, Result};
 use crate::index::model::ResolutionBasis;
 use crate::index::security::{Sink, SinkCategory};
 use crate::output::{format_with_limits, Format};
@@ -78,12 +79,9 @@ pub fn run(
             "`--entry` and `--sink` apply to `omen security paths` only.".to_string(),
         ));
     }
-    let (file_set, source) = scoped_inputs(path, config, &request.scope)?;
-    let mut ctx = build_context(path, &file_set, config);
-    if let Some(source) = source {
-        ctx = ctx.with_content_source(source);
-    }
-    let report = analyzer.analyze(&ctx)?.restricted(
+    let inputs = inputs(path, config, &request.scope)?;
+    let ctx = inputs.context(path, config);
+    let report = ctx.run(&analyzer)?.restricted(
         request.category.as_deref(),
         request.entry.as_deref(),
         request.sink.as_deref(),
@@ -99,6 +97,8 @@ pub fn run(
         Some(SecuritySection::Surface) => Section::Surface,
         Some(SecuritySection::Paths) => Section::Paths,
     };
+    let not_analyzed = ctx.not_analyzed();
+    super::not_analyzed::tell(&not_analyzed);
     let mut out = out;
     match format {
         Format::Sarif => {
@@ -113,18 +113,26 @@ pub fn run(
             }
             write!(out, "{}", mermaid(&report, 25))?;
         }
-        _ => format_with_limits(
-            report.section(section),
-            format,
-            request.scope.top,
-            request.scope.offset,
-            &mut out,
-        )?,
+        _ => {
+            let mut value = report.section(section);
+            not_analyzed.add_to(&mut value);
+            format_with_limits(
+                value,
+                format,
+                request.scope.top,
+                request.scope.offset,
+                &mut out,
+            )?;
+        }
     }
 
     let gate = resolve_gate_mode(request.gate, config.security.gate);
     if gate == GateMode::Off {
         return Ok(());
+    }
+    let files_read = inputs.selected().index_files().len();
+    if let Some(verdict) = nothing_measured(gate, files_read, &not_analyzed) {
+        return verdict;
     }
     let categories = if request.gate_categories.is_empty() {
         config.security.gate_categories.clone()

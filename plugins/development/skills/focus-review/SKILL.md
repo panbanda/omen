@@ -27,6 +27,10 @@ omen -f json impact <symbol-key> --depth 2
 # Check risk of changed files
 omen -f json defect --glob "{{.changed_files}}"
 
+# Check for dead code and copies in the change. The callers and the originals can be in unchanged files.
+omen -f json deadcode --changed-since main
+omen -f json clones --changed-since main
+
 # Check complexity
 omen -f json complexity --glob "{{.changed_files}}"
 
@@ -45,6 +49,8 @@ The `diff` command gives these keys for a review:
 - `symbols[].test_caller_count`: the value 0 on a changed symbol means that no test calls the symbol directly.
 - `new_findings`: the new stubs and the new debt comments.
 - `security`: the sinks, the entry points, and the paths that the branch adds or removes.
+
+If a report has `not_analyzed`, tell the reviewer: omen did not read these files, or not all of their code.
 
 If `symbols_omitted` is present, use `--offset` to get the next page.
 
