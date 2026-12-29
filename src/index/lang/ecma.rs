@@ -9,6 +9,7 @@ use crate::core::Language;
 use crate::index::extract::{
     field_of_type, Context, DefinitionRule, Draft, LanguageSpec, NameRule, ScopeRole,
 };
+use crate::index::flow::RegionKinds;
 use crate::index::model::{Exported, Span, SymbolKind};
 use crate::parser::function_binding_name;
 
@@ -83,6 +84,7 @@ const PAIR: &str = "pair";
 const FIELD_DEFINITION: &str = "field_definition";
 const PUBLIC_FIELD_DEFINITION: &str = "public_field_definition";
 const ASSIGNMENT_EXPRESSION: &str = "assignment_expression";
+const AUGMENTED_ASSIGNMENT_EXPRESSION: &str = "augmented_assignment_expression";
 const EXPORT_STATEMENT: &str = "export_statement";
 const EXPORT_CLAUSE: &str = "export_clause";
 const EXPORT_SPECIFIER: &str = "export_specifier";
@@ -790,6 +792,30 @@ impl LanguageSpec for Ecma {
         FUNCTION_VALUE_KINDS
     }
 
+    fn region_kinds(&self) -> RegionKinds {
+        RegionKinds {
+            branches: &[
+                "statement_block",
+                "if_statement",
+                "else_clause",
+                "switch_case",
+                "switch_default",
+                CATCH_CLAUSE,
+                "finally_clause",
+                "ternary_expression",
+                "binary_expression",
+                AUGMENTED_ASSIGNMENT_EXPRESSION,
+            ],
+            loops: &[
+                "for_statement",
+                FOR_IN_STATEMENT,
+                "while_statement",
+                "do_statement",
+            ],
+            closures: FUNCTION_VALUE_KINDS,
+        }
+    }
+
     fn call_kinds(&self) -> Vec<&'static str> {
         let mut kinds = self.call_syntax().call_kinds();
         kinds.extend(JSX_ELEMENTS);
@@ -828,6 +854,8 @@ impl LanguageSpec for Ecma {
             FOR_IN_STATEMENT,
             ARROW_FUNCTION,
             CATCH_CLAUSE,
+            ASSIGNMENT_EXPRESSION,
+            AUGMENTED_ASSIGNMENT_EXPRESSION,
         ]);
         kinds
     }
@@ -865,12 +893,14 @@ impl LanguageSpec for Ecma {
                         value: field("right").filter(|_| of).map(value_range),
                         element: of,
                         visible,
+                        is_write: keyword.is_none(),
                         ..LocalName::untyped(context.text(left))
                     });
-                } else if keyword.is_some() {
+                } else {
                     let names = pattern_names(left, context);
                     out.extend(names.into_iter().map(|name| LocalName {
                         visible: visible.clone(),
+                        is_write: keyword.is_none(),
                         ..LocalName::untyped(name)
                     }));
                 }
@@ -889,9 +919,40 @@ impl LanguageSpec for Ecma {
                 let name = field("parameter").filter(|name| name.kind() == IDENTIFIER);
                 out.extend(name.map(|name| parameter_name(context.text(name))));
             }
+            // `name = value` and `[name] = value` write names that a
+            // declaration binds.
+            ASSIGNMENT_EXPRESSION => {
+                let Some(left) = field("left") else {
+                    return;
+                };
+                let value = field("right")
+                    .filter(|_| left.kind() == IDENTIFIER)
+                    .map(value_range);
+                let names = pattern_names(left, context);
+                out.extend(
+                    names
+                        .into_iter()
+                        .map(|name| LocalName::write(name, value.clone())),
+                );
+            }
+            // `name ??= value` can give the name the value.
+            AUGMENTED_ASSIGNMENT_EXPRESSION => {
+                let operator = field("operator").map(|operator| operator.kind());
+                let left = field("left").filter(|left| left.kind() == IDENTIFIER);
+                if let (Some("??=" | "||=" | "&&="), Some(left)) = (operator, left) {
+                    let value = field("right").map(value_range);
+                    out.push(LocalName::write(context.text(left), value));
+                }
+            }
             VARIABLE_DECLARATOR => {
                 self.call_syntax().locals(node, context, out);
                 let value = field("value");
+                // A `for` statement gives a value to a name without one.
+                if value.is_none() {
+                    for local in out.iter_mut() {
+                        local.is_empty = local.type_name.is_none();
+                    }
+                }
                 let pattern = field("name")
                     .filter(|name| [OBJECT_PATTERN, ARRAY_PATTERN].contains(&name.kind()))
                     .filter(|_| !value.is_some_and(|value| is_module_value(value, context)));

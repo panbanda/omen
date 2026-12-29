@@ -4,10 +4,12 @@ use std::collections::HashSet;
 
 use tree_sitter::Node;
 
+use crate::core::Language;
 use crate::index::extract::{
     field_of_type, AliasOf, Context, DefinitionRule, Draft, GeneratedFor, LanguageSpec, NameRule,
     Scope, ScopeRole,
 };
+use crate::index::flow::RegionKinds;
 use crate::index::model::{Exported, Span, SymbolKind};
 
 use crate::index::model::{ImportBinding, ImportKind, ImportTarget};
@@ -30,7 +32,7 @@ const PARENTHESIZED_EXPRESSION: &str = "parenthesized_expression";
 const STRING_LITERALS: &[&str] = &["string", "encapsed_string"];
 const STRING_CONTENT: &str = "string_content";
 
-use crate::index::calls::{Argument, Call, CallSyntax, Callee};
+use crate::index::calls::{value_range, Argument, Call, CallSyntax, Callee, LocalName};
 use crate::index::model::{Receiver, ReferenceKind};
 
 const FUNCTION_CALL_EXPRESSION: &str = "function_call_expression";
@@ -72,6 +74,27 @@ const ATTRIBUTE_LIST: &str = "attribute_list";
 const ANONYMOUS_FUNCTION: &str = "anonymous_function";
 const ARROW_FUNCTION: &str = "arrow_function";
 const ASSIGNMENT_EXPRESSION: &str = "assignment_expression";
+const AUGMENTED_ASSIGNMENT_EXPRESSION: &str = "augmented_assignment_expression";
+const REFERENCE_ASSIGNMENT_EXPRESSION: &str = "reference_assignment_expression";
+const FOREACH_STATEMENT: &str = "foreach_statement";
+const CATCH_CLAUSE: &str = "catch_clause";
+const GLOBAL_DECLARATION: &str = "global_declaration";
+const STATIC_VARIABLE_DECLARATION: &str = "static_variable_declaration";
+const UNSET_STATEMENT: &str = "unset_statement";
+const LIST_LITERAL: &str = "list_literal";
+const BY_REF: &str = "by_ref";
+const USE_CLAUSE: &str = "anonymous_function_use_clause";
+const PAIR: &str = "pair";
+/// The statements that write a variable, and that are not `$name = value`.
+const WRITES: [&str; 7] = [
+    AUGMENTED_ASSIGNMENT_EXPRESSION,
+    REFERENCE_ASSIGNMENT_EXPRESSION,
+    FOREACH_STATEMENT,
+    CATCH_CLAUSE,
+    GLOBAL_DECLARATION,
+    STATIC_VARIABLE_DECLARATION,
+    UNSET_STATEMENT,
+];
 const VARIABLE_NAME: &str = "variable_name";
 const NAME: &str = "name";
 const QUALIFIED_NAME: &str = "qualified_name";
@@ -240,9 +263,149 @@ fn aliased_method(clause: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
     (alias.kind() == NAME && original.kind() == NAME).then_some((original, *alias))
 }
 
+/// The path `\` of a name that the source looks up in the global namespace, as
+/// `\PDO` or `\strlen`.
+pub fn global_namespace(source: &[u8], language: Language, callee: &Callee<'_>) -> Option<String> {
+    if language != Language::Php || callee.qualifier.is_some() || callee.receiver.is_some() {
+        return None;
+    }
+    let start = callee.name_node.start_byte();
+    // The node of a function is its last name, and the node of a class is the path.
+    let marks = [Some(start), start.checked_sub(1)];
+    let is_absolute = |at: usize| source.get(at) == Some(&b'\\');
+    marks
+        .into_iter()
+        .flatten()
+        .any(is_absolute)
+        .then(|| "\\".to_string())
+}
+
+/// The variables around a function value that it can write, as `$name` in
+/// `function () use (&$name) {}`.
+pub fn captured_references<'s>(function: Node<'_>, source: &'s [u8]) -> Vec<&'s str> {
+    let mut cursor = function.walk();
+    let clause = function
+        .named_children(&mut cursor)
+        .find(|child| child.kind() == USE_CLAUSE);
+    let Some(clause) = clause else {
+        return Vec::new();
+    };
+    let mut cursor = clause.walk();
+    clause
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() == BY_REF)
+        .filter_map(|child| child.named_child(0)?.utf8_text(source).ok())
+        .collect()
+}
+
+/// Adds a write with no known value for each variable of a target, as
+/// `[$first, 'key' => $second]` has two.
+fn target_writes(target: Node<'_>, context: &Context<'_, '_>, out: &mut Vec<LocalName>) {
+    // A stack in place of recursion, because a list can nest to any depth.
+    let mut pending = vec![target];
+    while let Some(node) = pending.pop() {
+        if node.kind() == VARIABLE_NAME {
+            out.push(LocalName::write(context.text(node), None));
+        } else if [LIST_LITERAL, BY_REF, PAIR].contains(&node.kind()) {
+            let mut cursor = node.walk();
+            let children: Vec<Node<'_>> = node.named_children(&mut cursor).collect();
+            pending.extend(children.into_iter().rev());
+        }
+    }
+}
+
 impl LanguageSpec for Php {
     fn lambda_kinds(&self) -> &'static [&'static str] {
         &["anonymous_function", "arrow_function"]
+    }
+
+    fn region_kinds(&self) -> RegionKinds {
+        RegionKinds {
+            branches: &[
+                "compound_statement",
+                "if_statement",
+                "else_clause",
+                "else_if_clause",
+                "colon_block",
+                "case_statement",
+                "default_statement",
+                "match_conditional_expression",
+                "match_default_expression",
+                CATCH_CLAUSE,
+                "finally_clause",
+                "conditional_expression",
+                BINARY_EXPRESSION,
+                AUGMENTED_ASSIGNMENT_EXPRESSION,
+            ],
+            loops: &[
+                FOREACH_STATEMENT,
+                "for_statement",
+                "while_statement",
+                "do_statement",
+            ],
+            closures: &[ANONYMOUS_FUNCTION, ARROW_FUNCTION],
+        }
+    }
+
+    fn local_kinds(&self) -> Vec<&'static str> {
+        let mut kinds = self.call_syntax().local_kinds();
+        kinds.extend(WRITES);
+        kinds
+    }
+
+    /// An assignment binds a variable. The other statements only write it.
+    fn locals(&self, node: Node<'_>, context: &Context<'_, '_>, out: &mut Vec<LocalName>) {
+        let field = |name| node.child_by_field_name(name);
+        let variable = |name| field(name).filter(|name| name.kind() == VARIABLE_NAME);
+        let mut cursor = node.walk();
+        match node.kind() {
+            AUGMENTED_ASSIGNMENT_EXPRESSION => {
+                let is_default = field("operator").is_some_and(|operator| operator.kind() == "??=");
+                if let Some(name) = variable("left").filter(|_| is_default) {
+                    let value = field("right").map(value_range);
+                    out.push(LocalName::write(context.text(name), value));
+                }
+            }
+            CATCH_CLAUSE => {
+                let types = field("type").filter(|types| types.named_child_count() == 1);
+                if let Some(name) = variable("name") {
+                    out.push(LocalName {
+                        type_name: types.map(|types| context.text(types)),
+                        ..LocalName::write(context.text(name), None)
+                    });
+                }
+            }
+            STATIC_VARIABLE_DECLARATION => {
+                if let Some(name) = variable("name") {
+                    out.push(LocalName::write(context.text(name), None));
+                }
+            }
+            FOREACH_STATEMENT => {
+                let body = field("body");
+                // The first child is the collection.
+                for target in node.named_children(&mut cursor).skip(1) {
+                    if Some(target) != body {
+                        target_writes(target, context, out);
+                    }
+                }
+            }
+            GLOBAL_DECLARATION | UNSET_STATEMENT => {
+                for target in node.named_children(&mut cursor) {
+                    target_writes(target, context, out);
+                }
+            }
+            REFERENCE_ASSIGNMENT_EXPRESSION => {
+                if let Some(target) = field("left") {
+                    target_writes(target, context, out);
+                }
+            }
+            _ => {
+                self.call_syntax().locals(node, context, out);
+                if let Some(list) = field("left").filter(|left| left.kind() == LIST_LITERAL) {
+                    target_writes(list, context, out);
+                }
+            }
+        }
     }
 
     fn call_syntax(&self) -> CallSyntax {
@@ -280,7 +443,16 @@ impl LanguageSpec for Php {
     }
 
     fn call_hook_kinds(&self) -> Vec<&'static str> {
-        vec![OBJECT_CREATION_EXPRESSION, ARGUMENTS]
+        let mut kinds = vec![
+            OBJECT_CREATION_EXPRESSION,
+            ARGUMENTS,
+            "anonymous_class",
+            LIST_LITERAL,
+            BY_REF,
+            PAIR,
+        ];
+        kinds.extend(WRITES);
+        kinds
     }
 
     /// `new Type(...)` has the type as a child without a field name. A call
@@ -292,7 +464,11 @@ impl LanguageSpec for Php {
         if node.kind() == OBJECT_CREATION_EXPRESSION {
             let mut cursor = node.walk();
             let children: Vec<Node<'tree>> = node.named_children(&mut cursor).collect();
-            let type_node = children.iter().find(|child| child.kind() != ARGUMENTS)?;
+            // `new class { ... }` has no name.
+            let type_node = children
+                .iter()
+                .find(|child| child.kind() != ARGUMENTS)
+                .filter(|child| child.kind() != "anonymous_class")?;
             let arguments = children.iter().find(|child| child.kind() == ARGUMENTS);
             let qualifier = (type_node.kind() == QUALIFIED_NAME)
                 .then(|| context.text(*type_node))

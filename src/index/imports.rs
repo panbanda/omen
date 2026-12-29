@@ -1069,7 +1069,10 @@ impl Repository<'_> {
                             .contains(package)
                     })
             };
-            let names = &self.python_packages()[&position];
+            // A file that is not `__init__.py` is not a package.
+            let Some(names) = self.python_packages().get(&position) else {
+                return false;
+            };
             if let Some(imports) = names.imports.get(name) {
                 return imports
                     .iter()
@@ -1077,6 +1080,23 @@ impl Repository<'_> {
             }
             !names.assigned.contains(name) && self.symbol_tables().get(position, name).is_none()
         })
+    }
+
+    /// Tells if Python uses the file `package.py` in place of the directory
+    /// `package` that contains the module `file`. A directory without
+    /// `__init__.py` comes after a module with its name.
+    fn is_behind_a_module(&self, file: &str) -> bool {
+        let is_package = file_name(file).starts_with("__init__.");
+        let place = directory(file);
+        let package = if is_package { directory(place) } else { place };
+        let exists = |path: String| self.by_path.contains_key(path.as_str());
+        !package.is_empty()
+            && ["py", "pyi"]
+                .iter()
+                .any(|end| exists(format!("{package}.{end}")))
+            && !["py", "pyi"]
+                .iter()
+                .any(|end| exists(format!("{package}/__init__.{end}")))
     }
 
     fn python(&self, binding: &ImportBinding) -> ImportTarget {
@@ -1091,8 +1111,10 @@ impl Repository<'_> {
         // `from package import name` refers to the module `package.name` if that module exists.
         let from_import = matches!(binding.kind, ImportKind::Named);
         if let (true, Some(name)) = (from_import, binding.imported_name.as_deref()) {
+            let of_package = !segments.is_empty();
             segments.push(name);
-            let submodule = self.python_module(base.as_deref(), &segments);
+            let mut submodule = self.python_module(base.as_deref(), &segments);
+            submodule.retain(|file| !(of_package && self.is_behind_a_module(file)));
             if !submodule.is_empty() {
                 return target_of(submodule, not_found);
             }

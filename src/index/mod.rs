@@ -9,6 +9,7 @@ mod deep_tests;
 pub mod dependencies;
 mod export_tables;
 pub mod extract;
+pub mod flow;
 pub mod graph;
 pub mod headers;
 pub mod imports;

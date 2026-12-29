@@ -265,10 +265,20 @@ interface of the repository that has the name of the method.
   `catch` parameter, a Java `instanceof` or record pattern, a C# `is`, `out`, or
   `switch` pattern, a Go type switch, a range and a `select` case, and a C++
   structured binding. The name is visible only in its block.
+- A function in a function value without a name, as in the callback of
+  `describe`, has an edge from each call in the block of its name.
+- Python `global name` gives an import of the name in a function to the file.
 - An import in a function binds the name in that function. The nearest binding
   of a name gives the target. A Rust `use`, and a JavaScript or TypeScript
   `const` or `let` with `require()` or `await import()`, bind the name only in
   their block. A `var` binds it in the full function.
+  When the same function also defines the name, as
+  `except ImportError` does with a fallback, an import from outside the
+  repository leaves the edge to the definition, and an import from the repository
+  gives two candidates and no edge. When the function also gives the name a value
+  other than `None`, or has a parameter with the name, the call has no edge.
+- The names in the body of a Python class are visible in that body only. A method
+  of the class finds the name of the module.
 - C++ `::name()` starts at the global scope. It does not call a method or a
   function of a namespace, and `::a::name()` needs the full path. C++
   `using a::name;` in a function hides `name` in the scopes around its block.
@@ -289,11 +299,30 @@ interface of the repository that has the name of the method.
 - PHP does not compare the case of the names of functions, methods, and types.
   A name with the same case comes first. Two definitions whose names differ
   only in case give candidates and no edge.
+- A PHP type has one full name. A `use` line gives the first name of the path, a
+  leading `\` starts at the global namespace, and each other name starts at the
+  namespace of the file. A type of the repository is the target only when its full
+  name is equal, without the case. Thus `\PDO` is not `App\Db\PDO`.
+- PHP `new class { ... }` names no type and gives no reference.
 
 ### The type of a value
 
-- The first value of a variable gives its type only when the full value is one
-  call or one construction. `flag ? make() : other()` gives no type.
+- A value of a variable gives its type only when the full value is one call or
+  one construction. `flag ? make() : other()` gives no type.
+- In Python, Ruby, PHP, and ECMAScript, one function can bind a name many times. A
+  use sees the last binding that always runs before it, and each binding between
+  the two that can run. In a loop, it also sees the bindings that follow it in the
+  loop. In a function value or an inner function, it sees all later bindings of the
+  outer scope. A call of a member has an edge only when the types of all these
+  bindings are known and give the same member. A null value, as `None`, gives no
+  type and does not count. A use that sees more than 64 bindings has no type.
+- A TypeScript name keeps its declared type, or the type of its first value. A
+  later value with no known type does not change it. In Python, a value with no
+  known type has the annotated type of the name.
+- A variable that a Ruby block or a PHP function value makes is visible in that
+  block or function value only.
+- The name of `except Type as name` and of `rescue Type => name` has the type in
+  its clause only.
 - A type in a pattern, a cast, a conversion, or a type assertion gives the type
   of the receiver: `(value as Type).run()`, `((Type) value).run()`,
   `value.(*Type).Run()`, and `static_cast<Type *>(value)->run()`.
@@ -356,6 +385,11 @@ Omen does not evaluate MSBuild, and it does not read:
   method give candidates and no edge.
 - Ruby `alias` and `alias_method`, and PHP `use Logs { log as write; }`, define a
   method. A call of the second name has an edge to the method with the first name.
+  In Ruby this is the method at the place of the alias: the last definition before
+  the alias in the class body, then the definition in a different file that opens
+  the class, and then the method of a parent. When more than one definition is
+  possible, the edge stays on the alias. This is also so in a Ruby core class or
+  module, as `Kernel`, when no definition is before the alias.
   Dead code does not report a second name. Ruby `define_method` with a literal
   name defines a method.
 - Each name of a Go field declaration, as `a, b *Service`, is a field.
@@ -396,6 +430,9 @@ Omen does not evaluate MSBuild, and it does not read:
   implicit conversion between argument types.
 - `<Type as Trait>::name()` finds each method `name` of the type. When the type and
   the trait both define the name, the call is ambiguous.
+- A Python `global` or `nonlocal` statement, a PHP parameter `&$name`, and a PHP
+  `$first = &$second` can change a different variable. The rules do not follow
+  such a change. They do follow `use (&$name)` of a PHP function value.
 - A PHP `insteadof` clause selects no method: the call stays ambiguous.
 - The cases `tests/fixtures/truth/*/name_binding` have these rules for each
   language that has the syntax.

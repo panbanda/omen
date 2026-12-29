@@ -1107,7 +1107,11 @@ fn declared_head(text: &str) -> Option<(Option<String>, String)> {
     if let Some(element) = text.strip_suffix("[]") {
         return (!element.trim().is_empty()).then(|| (None, "Array".to_string()));
     }
-    let (qualifier, name) = split_type(text);
+    let (mut qualifier, name) = split_type(text);
+    // The name `\Type` of PHP starts at the global namespace.
+    if text.starts_with('\\') {
+        qualifier = Some(format!("\\{}", qualifier.unwrap_or_default()));
+    }
     (!name.is_empty()).then_some((qualifier, name))
 }
 
@@ -1615,7 +1619,7 @@ impl<'a> Resolver<'a> {
             return false;
         }
         let language = self.files[file].language;
-        match qualifier {
+        match qualifier.filter(|qualifier| qualifier != "\\") {
             Some(qualifier) => {
                 let head = segments(&qualifier).first().copied().unwrap_or_default();
                 match self.binding_of(file, head) {

@@ -653,6 +653,13 @@ pub struct LocalName {
     /// The scope that a C++ `using scope::name;` in a function names. It is
     /// empty for `using ::name;`. The name is not a variable.
     pub using_scope: Option<String>,
+    /// The name stays bound after `visible`, but its value is not known there.
+    pub stays_bound: bool,
+    /// The node writes a name that a different node declares, as `name = value`
+    /// in ECMAScript does. It does not bind a name itself.
+    pub is_write: bool,
+    /// The declaration has no value, as `let name;` in ECMAScript has.
+    pub is_empty: bool,
 }
 
 impl LocalName {
@@ -669,6 +676,18 @@ impl LocalName {
             result_index: None,
             visible: None,
             using_scope: None,
+            stays_bound: false,
+            is_write: false,
+            is_empty: false,
+        }
+    }
+
+    /// A write of a name that a different node declares.
+    pub fn write(name: String, value: Option<std::ops::Range<usize>>) -> Self {
+        LocalName {
+            value,
+            is_write: true,
+            ..LocalName::untyped(name)
         }
     }
 

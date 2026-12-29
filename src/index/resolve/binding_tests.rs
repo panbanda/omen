@@ -4,7 +4,7 @@ use super::testing::rows;
 
 /// The rows of `file` without the line and the key of the caller:
 /// `callee status basis [candidate keys]`.
-fn calls(files: &[(&str, &str)], file: &str) -> Vec<String> {
+pub(super) fn calls(files: &[(&str, &str)], file: &str) -> Vec<String> {
     rows(files, file)
         .into_iter()
         .map(|row| match row.split_once('>') {
@@ -16,7 +16,7 @@ fn calls(files: &[(&str, &str)], file: &str) -> Vec<String> {
 
 /// The certain edges of `file`: `callee -> key`, and `callee` alone for a call
 /// without one certain callee.
-fn edges(files: &[(&str, &str)], file: &str) -> Vec<String> {
+pub(super) fn edges(files: &[(&str, &str)], file: &str) -> Vec<String> {
     calls(files, file)
         .into_iter()
         .map(|row| {
@@ -92,6 +92,39 @@ fn test_python_import_of_a_name_that_the_package_defines_is_not_the_submodule() 
             "{package}"
         );
     }
+}
+
+/// Python uses the module `pkg.py`, and not the directory `pkg` without
+/// `__init__.py`. With `__init__.py`, the directory comes first.
+#[test]
+fn test_python_module_comes_before_a_directory_without_an_init_file() {
+    let module = ("pkg.py", "def name():\n    pass\n");
+    let inner = ("pkg/name.py", "def go():\n    pass\n");
+    let app = (
+        "app.py",
+        "from pkg import name\n\n\ndef run():\n    name()\n    name.go()\n",
+    );
+    assert_eq!(
+        calls(&[module, inner, app], "app.py"),
+        [
+            "name UniqueCandidate ImportedName [pkg.py#name]",
+            "name.go Unresolved - []",
+        ]
+    );
+    let init = ("pkg/__init__.py", "");
+    assert_eq!(
+        calls(&[init, inner, app], "app.py"),
+        [
+            "name Unresolved - []",
+            "name.go UniqueCandidate ImportedModule [pkg/name.py#go]",
+        ]
+    );
+    // Without the function in `pkg.py`, the import names nothing that omen reads.
+    let empty = ("pkg.py", "X = 1\n");
+    assert_eq!(
+        calls(&[empty, inner, app], "app.py"),
+        ["name Unresolved - []", "name.go Unresolved - []"]
+    );
 }
 
 #[test]

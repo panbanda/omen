@@ -9,10 +9,13 @@ use crate::index::extract::{
     field_of_type, find_descendant, Context, DefinitionRule, Draft, LanguageSpec, NameRule,
     ScopeRole,
 };
+use crate::index::flow::RegionKinds;
 use crate::index::model::{Exported, Span, SymbolKind};
 
 use crate::index::model::{ImportBinding, ImportKind};
 
+/// A name that this statement gives is a name of the file, also for an import.
+pub const GLOBAL_STATEMENT: &str = "global_statement";
 const IMPORT_STATEMENT: &str = "import_statement";
 const IMPORT_FROM_STATEMENT: &str = "import_from_statement";
 const ALIASED_IMPORT: &str = "aliased_import";
@@ -393,6 +396,30 @@ impl LanguageSpec for Python {
         (context.text(call.callee.name_node) != "super").then_some(call)
     }
 
+    fn region_kinds(&self) -> RegionKinds {
+        RegionKinds {
+            branches: &[
+                "block",
+                "elif_clause",
+                "else_clause",
+                EXCEPT_CLAUSE,
+                "finally_clause",
+                "case_clause",
+                "boolean_operator",
+                "conditional_expression",
+            ],
+            loops: &[
+                FOR_STATEMENT,
+                "while_statement",
+                "list_comprehension",
+                "set_comprehension",
+                "dictionary_comprehension",
+                "generator_expression",
+            ],
+            closures: &[LAMBDA],
+        }
+    }
+
     fn local_kinds(&self) -> Vec<&'static str> {
         let mut kinds = self.call_syntax().local_kinds();
         kinds.extend([
@@ -501,8 +528,11 @@ impl LanguageSpec for Python {
                         local.value = value.map(value_range);
                         local.entered = true;
                     }
-                    // `except Type as name` binds an object of the type.
+                    // `except Type as name` binds an object of the type, and
+                    // removes the name at the end of the clause.
                     Some(EXCEPT_CLAUSE) => {
+                        local.visible = context.ancestors.last().map(|clause| clause.byte_range());
+                        local.stays_bound = true;
                         local.type_name = value
                             .filter(|value| [IDENTIFIER, ATTRIBUTE].contains(&value.kind()))
                             .map(|value| context.text(value));
@@ -531,7 +561,7 @@ impl LanguageSpec for Python {
     }
 
     fn import_kinds(&self) -> Vec<&'static str> {
-        vec![IMPORT_STATEMENT, IMPORT_FROM_STATEMENT]
+        vec![IMPORT_STATEMENT, IMPORT_FROM_STATEMENT, GLOBAL_STATEMENT]
     }
 
     fn import_hook_kinds(&self) -> Vec<&'static str> {
