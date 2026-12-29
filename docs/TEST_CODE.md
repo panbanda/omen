@@ -121,7 +121,7 @@ type, thus it does not report a method that can override one of its members:
 | Language | Methods |
 | --- | --- |
 | Java, C# | `public` and `protected` methods that are not `static`. |
-| C++ | `virtual` methods. |
+| C++ | `virtual` methods, and `public` and `protected` methods that are not `static`. |
 | JavaScript, TypeScript, PHP | Methods that are not private and not static. |
 | Python | Methods with a name that does not start with `__`. |
 
@@ -129,6 +129,8 @@ type, thus it does not report a method that can override one of its members:
 - A type of the repository with the same name is not the type outside, when the
   imports, the package, or the namespace give a different type.
   `class Component extends React.Component` has a base outside the repository.
+- A C++ method that hides a method of the repository that is not `virtual` is
+  not an override.
 - `Object` is not a reason. In Python, a builtin class and a class of `abc`,
   `typing`, `typing_extensions`, or `enum` are not a reason too. In PHP, an
   interface is not a reason, because its methods are public.
@@ -147,6 +149,25 @@ methods that override it are dead too.
 - In C++, only a virtual method can be overridden. In Java, C#, and C++, a
   method overrides a method with the same number of parameters.
 - When the base can be more than one class, each of them counts.
+
+Two supertypes of one type can have a method with the same name. A call of one
+of these methods can run the other one:
+
+- In Python, the method of the earlier base runs. `class C(Mixin, Base)` uses
+  the method of `Mixin` when `Base` calls it.
+- A PHP trait and the base class of a class give methods to each other. Two
+  traits of one class do this too.
+- In Java, C#, TypeScript, and PHP, a method of the base class implements the
+  method of an interface.
+- When each such type defines the method itself, there is no such use.
+
+Limits:
+
+- Omen reports a `private` C++ method that overrides a virtual method of a type
+  outside the repository without the keyword `override` or `virtual`.
+- A Python class that has the methods of a `Protocol` and that does not name the
+  `Protocol` as its base is not a subtype of it. Omen reports a method with a
+  name that starts with `_` when only a call through the `Protocol` runs it.
 
 ### Rules for one language
 

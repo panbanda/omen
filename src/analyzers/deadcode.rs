@@ -4356,7 +4356,7 @@ mod index_tests {
             ),
             (
                 "m.cpp",
-                "class File {\npublic:\n  ~File() { close_it(); }\n  bool operator<(const File& o) const { return less(); }\n  operator bool() const { return ok(); }\n  int* begin() { return 0; }\n  int* end() { return 0; }\n  void unusedOne() {}\n  void operatorCount() {}\nprivate:\n  void close_it() {}\n  bool less() const { return true; }\n  bool ok() const { return true; }\n};\nclass Window : public QWidget {\nprotected:\n  void paintEvent(int e) override { draw(); }\n  virtual void closeEvent(int e) {}\n  void draw() {}\n  void unusedTwo() {}\n};\nint main() { File f; File g; for (int i : f) {} Window w; return f < g; }\n",
+                "class File {\npublic:\n  ~File() { close_it(); }\n  bool operator<(const File& o) const { return less(); }\n  operator bool() const { return ok(); }\n  int* begin() { return 0; }\n  int* end() { return 0; }\n  void unusedOne() {}\n  void operatorCount() {}\nprivate:\n  void close_it() {}\n  bool less() const { return true; }\n  bool ok() const { return true; }\n};\nclass Window : public QWidget {\nprotected:\n  void paintEvent(int e) override { draw(); }\n  virtual void closeEvent(int e) {}\n  void draw() {}\nprivate:\n  void unusedTwo() {}\n};\nint main() { File f; File g; for (int i : f) {} Window w; return f < g; }\n",
                 &["operatorCount", "unusedOne", "unusedTwo"],
             ),
             (
