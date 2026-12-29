@@ -3186,8 +3186,12 @@ impl CallSites {
             );
             let _ = context.go_declared.set(names.names(&package));
             if let Some(sites) = sites {
-                let own_index =
-                    FileUses::new(tree.root_node(), &tree.source, file, &context, false);
+                let ends: HashSet<usize> = sites
+                    .iter()
+                    .map(|(reference, _)| reference.name_range.end_byte)
+                    .collect();
+                let root = tree.root_node();
+                let own_index = FileUses::new(root, &tree.source, file, &context, false, &ends);
                 let mut other_index: Option<FileUses<'_, '_>> = None;
                 for (reference, keys) in sites {
                     let strict = keys.iter().any(|key| wrappers.contains(*key));
@@ -3200,14 +3204,10 @@ impl CallSites {
                         &own_index
                     } else {
                         &*other_index.get_or_insert_with(|| {
-                            FileUses::new(tree.root_node(), &tree.source, file, &context, true)
+                            FileUses::new(root, &tree.source, file, &context, true, &ends)
                         })
                     };
-                    let found = index.use_of(
-                        reference.name_range.start_byte,
-                        reference.name_range.end_byte,
-                        strict,
-                    );
+                    let found = index.use_of(reference.name_range.end_byte, strict);
                     if found == FactoryUse::Mounted {
                         mounted.extend(keys.into_iter().map(str::to_string));
                     } else if found == FactoryUse::Attached {
@@ -3287,9 +3287,34 @@ impl CallSites {
     }
 }
 
-/// The uses of the variables of one file that the classification of a call site needs.
+/// The use of the result of a call.
+#[derive(Clone, Copy)]
+enum ResultUse<'t> {
+    /// The use when a call of a method of the router is a use as a router, and the use when it is
+    /// not. See `FileUses::bad_strict`.
+    Known {
+        loose: FactoryUse,
+        strict: FactoryUse,
+    },
+    /// The call gives the value of a new local variable. The uses of the name between the two
+    /// bytes decide.
+    Local {
+        name: &'t str,
+        from: usize,
+        to: usize,
+    },
+}
+
+/// The innermost nodes around a node of the walk.
+#[derive(Clone, Copy, Default)]
+struct Enclosing<'t> {
+    literal: Option<Node<'t>>,
+    block: Option<Node<'t>>,
+}
+
+/// The uses of the variables and of the results of calls of one file that the classification of
+/// a call site needs.
 struct FileUses<'t, 'c> {
-    root: Node<'t>,
     source: &'t [u8],
     /// The context of the file. It tells if a local name hides a package name.
     context: &'c Context<'t>,
@@ -3304,6 +3329,13 @@ struct FileUses<'t, 'c> {
     /// A call that registers a route on the result is a use that the walk cannot order. A
     /// file that does not declare the factory uses this mode.
     registrations_block: bool,
+    /// The use of the result of each call site, by the end of the name of the callee.
+    results: HashMap<usize, ResultUse<'t>>,
+    /// The mounted handler of each `Mount` call that the walk read, by node id.
+    mounted: HashSet<usize>,
+    /// The declaration and the name that receive a value, by the node id of the value. A
+    /// declaration with another number of names than of values is not here.
+    targets: HashMap<usize, (Node<'t>, Node<'t>)>,
 }
 
 impl<'t, 'c> FileUses<'t, 'c> {
@@ -3313,25 +3345,49 @@ impl<'t, 'c> FileUses<'t, 'c> {
         file: &FileSymbols,
         context: &'c Context<'t>,
         registrations_block: bool,
+        sites: &HashSet<usize>,
     ) -> Self {
         let mut uses = Self {
             registrations_block,
-            root,
             source,
             context,
             http: package_names(file, |module| module == "net/http", "http"),
             bad: HashMap::new(),
             bad_strict: HashMap::new(),
             mounts: HashMap::new(),
+            results: HashMap::new(),
+            mounted: HashSet::new(),
+            targets: HashMap::new(),
         };
         // The walk keeps the ancestors of each node. `Node::parent` searches down from the root,
         // so a call for each name costs time in proportion to the depth.
         let mut ancestors: Vec<Node<'t>> = Vec::new();
-        let mut pending = vec![(root, 0)];
-        while let Some((node, depth)) = pending.pop() {
+        let mut pending = vec![(root, 0, Enclosing::default())];
+        while let Some((node, depth, around)) = pending.pop() {
             ancestors.truncate(depth);
+            let mut inside = around;
+            match node.kind() {
+                "composite_literal" => inside.literal = Some(node),
+                "block" => inside.block = Some(node),
+                "short_var_declaration" | "var_spec" | "assignment_statement" => {
+                    uses.note_targets(node);
+                }
+                "call_expression" => {
+                    let mounted = mount_argument(node, &|name| uses.text(name));
+                    uses.mounted.extend(mounted.map(|mounted| mounted.id()));
+                    let site = node
+                        .child_by_field_name("function")
+                        .map(|function| function.end_byte())
+                        .filter(|end| sites.contains(end));
+                    if let Some(end) = site {
+                        let found = uses.result_use(node, &ancestors, around);
+                        uses.results.insert(end, found);
+                    }
+                }
+                _ => {}
+            }
             let found = if node.kind() == "identifier" {
-                uses.variable_use(node, &ancestors, true)
+                uses.variable_use(node, &ancestors, around.literal, true)
             } else {
                 FactoryUse::Served
             };
@@ -3342,7 +3398,9 @@ impl<'t, 'c> FileUses<'t, 'c> {
                     .push(node.start_byte());
             } else if found == FactoryUse::Attached {
                 let name = uses.text(node).to_string();
-                if uses.variable_use(node, &ancestors, false) == FactoryUse::Attached {
+                if uses.variable_use(node, &ancestors, around.literal, false)
+                    == FactoryUse::Attached
+                {
                     uses.bad
                         .entry(name.clone())
                         .or_default()
@@ -3355,10 +3413,55 @@ impl<'t, 'c> FileUses<'t, 'c> {
             }
             let mut cursor = node.walk();
             let children: Vec<Node<'t>> = node.named_children(&mut cursor).collect();
-            pending.extend(children.into_iter().rev().map(|child| (child, depth + 1)));
+            pending.extend(
+                children
+                    .into_iter()
+                    .rev()
+                    .map(|child| (child, depth + 1, inside)),
+            );
             ancestors.push(node);
         }
         uses
+    }
+
+    /// Notes the name that receives each value of a declaration or an assignment.
+    fn note_targets(&mut self, declaration: Node<'t>) {
+        let is_spec = declaration.kind() == "var_spec";
+        let values = declaration.child_by_field_name(if is_spec { "value" } else { "right" });
+        let Some(values) = values.map(syntax::items) else {
+            return;
+        };
+        let names: Vec<Node<'t>> = if is_spec {
+            let mut cursor = declaration.walk();
+            declaration
+                .children_by_field_name("name", &mut cursor)
+                .collect()
+        } else {
+            declaration
+                .child_by_field_name("left")
+                .map(syntax::items)
+                .unwrap_or_default()
+        };
+        if names.len() == values.len() {
+            let targets = values.iter().zip(names);
+            self.targets
+                .extend(targets.map(|(value, name)| (value.id(), (declaration, name))));
+        }
+    }
+
+    /// A value, or the outer of the parentheses around it, and its parent. `up` gives the
+    /// ancestors of the value, from the innermost.
+    fn unwrapped_parent(
+        value: Node<'t>,
+        up: &mut impl Iterator<Item = Node<'t>>,
+    ) -> (Node<'t>, Option<Node<'t>>) {
+        let mut child = value;
+        loop {
+            match up.next() {
+                Some(found) if found.kind() == "parenthesized_expression" => child = found,
+                parent => return (child, parent),
+            }
+        }
     }
 
     fn text(&self, node: Node<'t>) -> &'t str {
@@ -3438,13 +3541,9 @@ impl<'t, 'c> FileUses<'t, 'c> {
     /// The use of an argument of a call: the root handler of a server, the handler of a mount,
     /// or a use that the walk does not follow.
     fn argument_use(&self, argument: Node<'t>, call: Option<Node<'t>>) -> FactoryUse {
-        let mounted = || {
-            call.filter(|call| call.kind() == "call_expression")
-                .and_then(|call| mount_argument(call, &|name| self.text(name)))
-        };
         if self.is_sink(call) {
             FactoryUse::Served
-        } else if mounted() == Some(argument) {
+        } else if self.mounted.contains(&argument.id()) {
             FactoryUse::Mounted
         } else {
             FactoryUse::Attached
@@ -3453,15 +3552,17 @@ impl<'t, 'c> FileUses<'t, 'c> {
 
     /// The use of a name, if the name holds a router. A use that the walk understands is a
     /// receiver of a call, the root handler of a server, or the handler of a mount.
-    /// `ancestors` holds the ancestors of the node, with its parent last.
-    fn variable_use(&self, node: Node<'t>, ancestors: &[Node<'t>], strict: bool) -> FactoryUse {
-        let mut child = node;
+    /// `ancestors` holds the ancestors of the node, with its parent last, and `literal` is the
+    /// innermost composite literal around the node.
+    fn variable_use(
+        &self,
+        node: Node<'t>,
+        ancestors: &[Node<'t>],
+        literal: Option<Node<'t>>,
+        strict: bool,
+    ) -> FactoryUse {
         let mut up = ancestors.iter().rev().copied();
-        let mut parent = up.next();
-        while let Some(found) = parent.filter(|found| found.kind() == "parenthesized_expression") {
-            child = found;
-            parent = up.next();
-        }
+        let (child, parent) = Self::unwrapped_parent(node, &mut up);
         let Some(parent) = parent else {
             return FactoryUse::Served;
         };
@@ -3483,10 +3584,6 @@ impl<'t, 'c> FileUses<'t, 'c> {
                 }
             }
             "literal_element" | "keyed_element" | "literal_value" => {
-                let literal = std::iter::once(grand)
-                    .flatten()
-                    .chain(up)
-                    .find(|found| found.kind() == "composite_literal");
                 !literal.is_some_and(|literal| self.is_server_literal(literal))
             }
             "block" | "statement_list" | "expression_statement" | "source_file" => false,
@@ -3495,96 +3592,76 @@ impl<'t, 'c> FileUses<'t, 'c> {
         FactoryUse::from_attached(attached)
     }
 
-    /// The use of the result of the call site that has the name at these bytes.
-    fn use_of(&self, start: usize, end: usize, strict: bool) -> FactoryUse {
-        let Some(mut node) = self.root.descendant_for_byte_range(start, end) else {
-            return FactoryUse::Attached;
+    /// The use of the result of a call. `ancestors` holds the ancestors of the call, with its
+    /// parent last, and `around` the innermost nodes around the call.
+    fn result_use(
+        &self,
+        call: Node<'t>,
+        ancestors: &[Node<'t>],
+        around: Enclosing<'t>,
+    ) -> ResultUse<'t> {
+        let one = |found| ResultUse::Known {
+            loose: found,
+            strict: found,
         };
-        let call = loop {
-            if node.kind() == "call_expression"
-                && node
-                    .child_by_field_name("function")
-                    .is_some_and(|function| function.end_byte() == end)
-            {
-                break node;
-            }
-            match node.parent() {
-                Some(parent) => node = parent,
-                None => return FactoryUse::Attached,
-            }
-        };
-        let mut value = call;
-        let mut parent = value.parent();
-        while let Some(found) = parent.filter(|found| found.kind() == "parenthesized_expression") {
-            value = found;
-            parent = found.parent();
-        }
+        let mut up = ancestors.iter().rev().copied();
+        let (value, parent) = Self::unwrapped_parent(call, &mut up);
         let Some(parent) = parent else {
-            return FactoryUse::Attached;
+            return one(FactoryUse::Attached);
         };
-        let attached = match parent.kind() {
-            "expression_statement" => false,
-            "selector_expression" => strict || !self.is_router_call(parent, value, parent.parent()),
-            "argument_list" => return self.argument_use(value, parent.parent()),
-            "literal_element" | "keyed_element" => {
-                let mut up = parent.parent();
-                while let Some(found) = up.filter(|found| found.kind() != "composite_literal") {
-                    up = found.parent();
+        match parent.kind() {
+            "expression_statement" => one(FactoryUse::Served),
+            "selector_expression" => {
+                let is_router = self.is_router_call(parent, value, up.next());
+                ResultUse::Known {
+                    loose: FactoryUse::from_attached(!is_router),
+                    strict: FactoryUse::Attached,
                 }
-                !up.is_some_and(|literal| self.is_server_literal(literal))
             }
-            "expression_list" => return self.assignment_use(value, parent, strict),
-            _ => true,
-        };
-        FactoryUse::from_attached(attached)
+            "argument_list" => one(self.argument_use(value, up.next())),
+            "literal_element" | "keyed_element" => {
+                let serves = around
+                    .literal
+                    .is_some_and(|literal| self.is_server_literal(literal));
+                one(FactoryUse::from_attached(!serves))
+            }
+            "expression_list" => self.assignment_use(value, around.block),
+            _ => one(FactoryUse::Attached),
+        }
     }
 
     /// The use of a call in a list of values. A local variable that only receives calls, or the
     /// blank name, does not attach the result.
-    fn assignment_use(&self, value: Node<'t>, list: Node<'t>, strict: bool) -> FactoryUse {
-        let Some(declaration) = list.parent() else {
-            return FactoryUse::Attached;
+    fn assignment_use(&self, value: Node<'t>, block: Option<Node<'t>>) -> ResultUse<'t> {
+        let one = |found| ResultUse::Known {
+            loose: found,
+            strict: found,
         };
-        let kind = declaration.kind();
-        if !matches!(
-            kind,
-            "short_var_declaration" | "var_spec" | "assignment_statement"
-        ) {
-            return FactoryUse::Attached;
-        }
-        let values = syntax::items(list);
-        let Some(position) = values.iter().position(|candidate| *candidate == value) else {
-            return FactoryUse::Attached;
+        let Some((declaration, target)) = self.targets.get(&value.id()).copied() else {
+            return one(FactoryUse::Attached);
         };
-        let mut cursor = declaration.walk();
-        let names: Vec<Node<'t>> = if kind == "var_spec" {
-            declaration
-                .children_by_field_name("name", &mut cursor)
-                .collect()
-        } else {
-            let Some(left) = declaration.child_by_field_name("left") else {
-                return FactoryUse::Attached;
-            };
-            syntax::items(left)
-        };
-        let Some(target) = names.get(position).filter(|_| names.len() == values.len()) else {
-            return FactoryUse::Attached;
-        };
-        let name = self.text(*target);
+        let name = self.text(target);
         if name == "_" {
-            return FactoryUse::Served;
+            return one(FactoryUse::Served);
         }
-        if kind == "assignment_statement" {
-            return FactoryUse::Attached;
+        match block.filter(|_| declaration.kind() != "assignment_statement") {
+            Some(block) => ResultUse::Local {
+                name,
+                from: declaration.end_byte(),
+                to: block.end_byte(),
+            },
+            None => one(FactoryUse::Attached),
         }
-        let mut block = declaration.parent();
-        while let Some(found) = block.filter(|found| found.kind() != "block") {
-            block = found.parent();
-        }
-        let Some(block) = block else {
-            return FactoryUse::Attached;
+    }
+
+    /// The use of the result of the call site whose callee has a name that ends at this byte.
+    fn use_of(&self, end: usize, strict: bool) -> FactoryUse {
+        let (name, from, to) = match self.results.get(&end) {
+            None => return FactoryUse::Attached,
+            Some(ResultUse::Known { strict: found, .. }) if strict => return *found,
+            Some(ResultUse::Known { loose, .. }) => return *loose,
+            Some(ResultUse::Local { name, from, to }) => (*name, *from, *to),
         };
-        let (from, to) = (declaration.end_byte(), block.end_byte());
         let is_used = |uses: &HashMap<String, Vec<usize>>| {
             uses.get(name).is_some_and(|starts| {
                 let first = starts.partition_point(|start| *start <= from);

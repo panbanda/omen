@@ -2967,6 +2967,109 @@ fn a_mounted_factory_and_its_caller_keep_two_routes_with_one_key() {
 }
 
 #[test]
+fn parentheses_around_a_factory_call_do_not_change_its_use() {
+    let wrap = |call: &str| {
+        let count = crate::parser::deep::DEPTH;
+        format!("{}{call}{}", "(".repeat(count), ")".repeat(count))
+    };
+    let call = wrap("newAPI()");
+    for (body, expected) in [
+        (
+            format!("func main() {{\n\troot := chi.NewRouter()\n\troot.Mount(\"/api\", {call})\n}}"),
+            "chi GET /api/in first",
+        ),
+        (
+            format!("func main() {{\n\troot := chi.NewRouter()\n\tn, api := 1, {call}\n\troot.Mount(\"/api\", {})\n\t_ = n\n}}", wrap("api")),
+            "chi GET /api/in first",
+        ),
+        (
+            format!("func main() {{\n\thttp.ListenAndServe(\":1\", {call})\n}}"),
+            "chi GET /in first",
+        ),
+        (
+            format!("func main() {{\n\ts := &http.Server{{Handler: {call}}}\n\ts.ListenAndServe()\n}}"),
+            "chi GET /in first",
+        ),
+        (
+            format!("func main() {{\n\thold({call})\n}}\n\nfunc hold(h http.Handler) {{}}"),
+            "chi GET <unresolved>/in first",
+        ),
+        (
+            format!("var api http.Handler\n\nfunc main() {{\n\tapi = {call}\n}}"),
+            "chi GET <unresolved>/in first",
+        ),
+    ] {
+        assert_eq!(factory_rows(&body), [expected], "{}", body.replace(['(', ')'], ""));
+    }
+}
+
+/// The time of the search for the entry points of a file whose references have targets.
+fn resolved_time(body: &str) -> std::time::Duration {
+    let source = go(CHI, &format!("{NEW_API}\n\n{body}"));
+    entries_timed(Language::Go, &[("main.go", &source)], true).1
+}
+
+#[test]
+#[ignore = "timing: run in release"]
+fn timing_parentheses_around_a_factory_call_cost_linear_time() {
+    assert_scales_linearly("parentheses around a factory call", 5_000, |size| {
+        resolved_time(&format!(
+            "func main() {{\n\troot := chi.NewRouter()\n\troot.Mount(\"/api\", {}newAPI(){})\n}}",
+            "(".repeat(size),
+            ")".repeat(size)
+        ))
+    });
+}
+
+#[test]
+#[ignore = "timing: run in release"]
+fn timing_factory_calls_inside_each_other_cost_linear_time() {
+    assert_scales_linearly("nested factory calls", 1_000, |size| {
+        resolved_time(&format!(
+            "func main() {{\n\t_ = {}nil{}\n}}",
+            "newAPI(".repeat(size),
+            ")".repeat(size)
+        ))
+    });
+}
+
+#[test]
+#[ignore = "timing: run in release"]
+fn timing_factory_calls_in_deep_literals_cost_linear_time() {
+    assert_scales_linearly("factory calls in deep literals", 1_000, |size| {
+        resolved_time(&format!(
+            "func main() {{\n\t_ = []any{{{}1{}}}\n}}",
+            "{newAPI(), ".repeat(size),
+            "}".repeat(size)
+        ))
+    });
+}
+
+#[test]
+#[ignore = "timing: run in release"]
+fn timing_factory_calls_in_one_list_cost_linear_time() {
+    assert_scales_linearly("factory calls in one list", 1_000, |size| {
+        let names: Vec<String> = (0..size).map(|index| format!("a{index}")).collect();
+        resolved_time(&format!(
+            "func main() {{\n\t{} := {}\n}}",
+            names.join(", "),
+            vec!["newAPI()"; size].join(", ")
+        ))
+    });
+}
+
+#[test]
+#[ignore = "timing: run in release"]
+fn timing_a_long_chain_of_selectors_in_a_method_costs_linear_time() {
+    assert_scales_linearly("chain of selectors", 5_000, |size| {
+        resolved_time(&format!(
+            "type server struct {{ router *chi.Mux }}\n\nfunc (s *server) Get(path string, handler http.HandlerFunc) {{\n\ts.router.Get(path, handler)\n\t_ = s{}\n}}",
+            ".a".repeat(size)
+        ))
+    });
+}
+
+#[test]
 fn the_routes_of_a_factory_with_more_than_one_place_have_no_resolved_path() {
     for body in [
         // Two calls, two mounts, and a mount and a server.

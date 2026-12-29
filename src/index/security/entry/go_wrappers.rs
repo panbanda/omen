@@ -736,8 +736,10 @@ fn method_fact(context: &Context<'_>, node: Node<'_>, directory: &str) -> Option
     let Some(body) = node.child_by_field_name("body") else {
         return Some(fact);
     };
-    let mut pending = vec![body];
-    while let Some(current) = pending.pop() {
+    // Each node with its parent and the parent of its parent. `Node::parent` searches down from
+    // the root, so in a deep tree a call for each selector costs quadratic time.
+    let mut pending: Vec<(Node<'_>, Option<Node<'_>>, Option<Node<'_>>)> = vec![(body, None, None)];
+    while let Some((current, parent, grandparent)) = pending.pop() {
         match current.kind() {
             "short_var_declaration" | "assignment_statement" => {
                 let left = current
@@ -873,18 +875,16 @@ fn method_fact(context: &Context<'_>, node: Node<'_>, directory: &str) -> Option
                     .is_some_and(|operand| {
                         operand.kind() == "identifier" && context.text(operand) == receiver
                     });
-                let parent = current.parent();
                 let is_called = parent.is_some_and(|parent| {
                     parent.kind() == "call_expression"
                         && parent.child_by_field_name("function") == Some(current)
                 });
                 let is_assigned = parent
                     .filter(|parent| parent.kind() == "expression_list")
-                    .and_then(|list| {
-                        let statement = list.parent()?;
-                        Some(statement.child_by_field_name("left") == Some(list))
-                    })
-                    .unwrap_or(false);
+                    .zip(grandparent)
+                    .is_some_and(|(list, statement)| {
+                        statement.child_by_field_name("left") == Some(list)
+                    });
                 if on_receiver && !is_called && !is_assigned {
                     if let Some(field) = current.child_by_field_name("field") {
                         fact.read_fields.insert(context.text(field).to_string());
@@ -896,7 +896,11 @@ fn method_fact(context: &Context<'_>, node: Node<'_>, directory: &str) -> Option
         }
         let mut children = items(current);
         children.reverse();
-        pending.extend(children);
+        pending.extend(
+            children
+                .into_iter()
+                .map(|child| (child, Some(current), parent)),
+        );
     }
     Some(fact)
 }
