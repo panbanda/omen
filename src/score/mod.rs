@@ -483,12 +483,21 @@ pub fn compute_from_documents(
 }
 
 fn complexity_details(result: &crate::analyzers::complexity::Analysis) -> String {
-    format!(
+    let mut details = format!(
         "Analyzed {} files, p90 cyclomatic: {}, avg: {:.1}",
         result.files.len(),
         result.summary.p90_cyclomatic,
         result.summary.avg_cyclomatic
-    )
+    );
+    let skipped = &result.summary.skipped_files;
+    if !skipped.is_empty() {
+        details += &format!(
+            ", {} over the size limit: {}",
+            skipped.len(),
+            skipped.join(", ")
+        );
+    }
+    details
 }
 
 fn calculate_complexity_score(result: &crate::analyzers::complexity::Analysis) -> f64 {

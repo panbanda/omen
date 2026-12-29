@@ -34,7 +34,7 @@ const UPSERT_SYMBOL_SQL: &str = r#"
 /// Change this value when the chunks that omen makes for one source file change.
 /// A cache that an older version made then has chunks that are not valid for
 /// files that did not change, so omen builds the index again.
-const INDEX_VERSION: u32 = 1;
+const INDEX_VERSION: u32 = 2;
 
 const SCHEMA_SQL: &str = r#"
     CREATE TABLE IF NOT EXISTS symbols (
@@ -325,6 +325,9 @@ impl EmbeddingCache {
         }
         let has_files = !self.get_all_indexed_files()?.is_empty();
         let transaction = self.conn.unchecked_transaction().map_err(fail)?;
+        transaction
+            .execute_batch("DELETE FROM meta WHERE key = 'indexed'")
+            .map_err(fail)?;
         if has_files {
             transaction
                 .execute_batch("DELETE FROM symbols; DELETE FROM files;")
@@ -337,6 +340,31 @@ impl EmbeddingCache {
             )
             .map_err(fail)?;
         transaction.commit().map_err(fail)
+    }
+
+    /// Record that an index run read the full project. A project without
+    /// source files then has an index that is empty.
+    pub(crate) fn record_index_run(&self) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('indexed', '1')",
+                [],
+            )
+            .map_err(|e| Error::analysis(format!("Failed to record the index run: {e}")))?;
+        Ok(())
+    }
+
+    /// True if an index run of this index version read the project, or if the
+    /// cache has symbols that omen migrated from an older schema.
+    pub(crate) fn has_index(&self) -> Result<bool> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM meta WHERE key = 'indexed') \
+                 OR EXISTS (SELECT 1 FROM symbols) OR EXISTS (SELECT 1 FROM files)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| Error::analysis(format!("Failed to check the index: {e}")))
     }
 
     /// Initialize the database schema.
@@ -545,6 +573,25 @@ mod tests {
 
         assert_eq!(cache.symbol_count().unwrap(), 1);
         assert_eq!(cache.get_all_indexed_files().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_an_index_run_leaves_a_mark_that_an_older_version_does_not_keep() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("search.db");
+        assert!(!EmbeddingCache::open(&path).unwrap().has_index().unwrap());
+
+        let cache = EmbeddingCache::open(&path).unwrap();
+        cache.record_index_run().unwrap();
+        assert!(cache.has_index().unwrap());
+        drop(cache);
+        assert!(EmbeddingCache::open(&path).unwrap().has_index().unwrap());
+
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("UPDATE meta SET value = '1' WHERE key = 'index_version'")
+            .unwrap();
+        assert!(!EmbeddingCache::open(&path).unwrap().has_index().unwrap());
     }
 
     #[test]

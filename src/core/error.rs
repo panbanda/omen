@@ -26,6 +26,14 @@ pub enum Error {
     #[error("Parse error in {path}: {message}")]
     Parse { path: PathBuf, message: String },
 
+    /// The file has more bytes than the analysis reads.
+    #[error("File too large: {path} has {bytes} bytes (max {limit})")]
+    FileTooLarge {
+        path: PathBuf,
+        bytes: u64,
+        limit: u64,
+    },
+
     /// Git operation error.
     #[error("Git error: {0}")]
     Git(String),

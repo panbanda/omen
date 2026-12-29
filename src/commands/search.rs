@@ -160,7 +160,7 @@ fn query(root: &Path, args: &SearchQueryArgs, count: usize) -> Result<SearchOutp
 
 fn no_index(project: &Path) -> Error {
     Error::InvalidArgument(format!(
-        "`{0}` has no search index, so the search finds nothing in it. \
+        "`{0}` has no search index of this version of omen, so the search finds nothing in it. \
          Run `omen -p {0} search index` first.",
         project.display()
     ))

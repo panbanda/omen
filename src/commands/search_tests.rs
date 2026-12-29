@@ -118,6 +118,32 @@ fn test_an_included_project_must_be_a_directory_with_an_index() {
     assert!(!absent.join(".omen").exists(), "a query makes no index");
 }
 
+/// The index of a project without source files is empty, and it is an index.
+#[test]
+fn test_an_included_project_without_source_files_is_searched_after_an_index_run() {
+    let (directory, path) = indexed_repository();
+    let empty = directory.path().join("empty");
+    std::fs::create_dir(&empty).expect("create");
+    std::fs::write(empty.join("readme.txt"), "text\n").expect("write");
+    let query = || {
+        let project = empty.to_str().expect("UTF-8");
+        search(&path, &["helper", "--include-project", project])
+    };
+    index(&empty);
+    let report = query().expect("the empty project has an index");
+    assert_eq!(report["results"][0]["symbol_name"], "helper");
+
+    // An index that an older version of omen made is not an index.
+    rusqlite::Connection::open(index_path(&empty))
+        .expect("open")
+        .execute_batch("UPDATE meta SET value = '1' WHERE key = 'index_version'")
+        .expect("set the version");
+    let error = query().unwrap_err().to_string();
+    assert!(error.contains("has no search index"), "{error}");
+    index(&empty);
+    assert!(query().is_ok());
+}
+
 #[test]
 fn test_the_report_names_the_root() {
     let (directory, path) = indexed_repository();

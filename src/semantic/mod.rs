@@ -149,10 +149,10 @@ impl SemanticSearch {
         ))
     }
 
-    /// True if an index run found files in the project.
+    /// True if an index run read the project. The index of a project without
+    /// source files is empty.
     pub fn has_index(&self) -> Result<bool> {
-        // A cache that omen migrated has symbols and no file hashes.
-        Ok(self.cache.symbol_count()? > 0 || !self.cache.file_hashes()?.is_empty())
+        self.cache.has_index()
     }
 
     /// Get the number of indexed symbols.

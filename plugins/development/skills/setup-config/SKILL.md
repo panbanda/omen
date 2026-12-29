@@ -65,15 +65,15 @@ query = '''
   receiver: (constant) @receiver
   method: (identifier) @method
   arguments: (argument_list
-    (string (string_content) @flag_key)))
-(#eq? @receiver "MyFlags")
-(#eq? @method "enabled?")
+    (string (string_content) @flag_key))
+  (#eq? @receiver "MyFlags")
+  (#eq? @method "enabled?"))
 '''
 ```
 
 Key points for custom providers:
 - `name`: The provider name shown in output (choose something descriptive)
-- `languages`: List of languages to apply this query to (e.g., `["ruby", "python"]`)
+- `languages`: List of languages to apply this query to (e.g., `["typescript", "tsx"]`). Each language in the list must have the node types of the query
 - `query`: A tree-sitter query that captures the flag key as `@flag_key` or `@key`
 - Custom providers run automatically and don't need to be listed in `providers`
 
@@ -206,9 +206,9 @@ providers = []
 # (call
 #   receiver: (constant) @receiver
 #   method: (identifier) @method
-#   arguments: (argument_list (string (string_content) @flag_key)))
-# (#eq? @receiver "MyFlags")
-# (#eq? @method "enabled?")
+#   arguments: (argument_list (string (string_content) @flag_key))
+#   (#eq? @receiver "MyFlags")
+#   (#eq? @method "enabled?"))
 # '''
 ```
 

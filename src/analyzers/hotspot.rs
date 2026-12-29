@@ -226,6 +226,7 @@ impl Analyzer {
                 .collect());
         }
 
+        complexity::warn_over_size_limit(root, files.iter().map(|file| file.as_path()));
         let results: Vec<FileComplexity> = files
             .par_iter()
             .filter_map(|file| {

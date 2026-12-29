@@ -874,6 +874,7 @@ fn compute_file_risk_profiles(
     use rayon::prelude::*;
 
     let complexity_analyzer = crate::analyzers::complexity::Analyzer::default();
+    crate::analyzers::complexity::warn_over_size_limit(root, files.iter().map(Path::new));
 
     files
         .par_iter()

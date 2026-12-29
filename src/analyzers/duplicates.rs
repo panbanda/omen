@@ -17,6 +17,7 @@
 //! in the configuration (0.9).
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::Path;
 
 use rayon::prelude::*;
@@ -201,25 +202,26 @@ impl Analyzer {
         let mut fragments = Vec::new();
         let mut excluded_as_test = false;
         if let Some(parsed) = &parsed {
-            let root = parsed.root_node();
-            let test_ranges = if self.config.exclude_tests && parsed.language == Language::Rust {
-                test_ranges_of_tree(root, content, parsed.language)
-            } else {
-                Vec::new()
-            };
-            for function in outermost_functions(root, parsed.language) {
-                if test_ranges
-                    .iter()
-                    .any(|range| range.contains(&function.start_byte()))
-                {
+            let mut functions = Vec::new();
+            let file = Block { byte: 0, row: 0 };
+            file.functions(
+                parsed.root_node(),
+                content,
+                parsed.language,
+                MAX_MACRO_DEPTH,
+                &mut functions,
+            );
+            functions.sort_by_key(|function| function.bytes.start);
+            for function in functions {
+                if self.config.exclude_tests && function.is_test {
                     excluded_as_test = true;
                     continue;
                 }
                 fragments.extend(self.create_fragment(
                     path,
-                    function.start_position().row,
-                    function.end_position().row,
-                    &content_str[function.byte_range()],
+                    function.rows.0,
+                    function.rows.1,
+                    &content_str[function.bytes],
                     comments,
                 ));
             }
@@ -856,6 +858,138 @@ fn outermost_functions(root: Node<'_>, language: Language) -> Vec<Node<'_>> {
     }
     functions.sort_by_key(Node::start_byte);
     functions
+}
+
+/// The number of macro calls and of blocks in them that the search for Rust
+/// functions goes into. It limits the time for generated code.
+const MAX_MACRO_DEPTH: usize = 8;
+
+/// The place of a function in its file.
+struct FunctionPlace {
+    bytes: Range<usize>,
+    /// The first row and the last row. Rows start at 0.
+    rows: (usize, usize),
+    /// A Rust `#[cfg(test)]` or `#[test]` has the function.
+    is_test: bool,
+}
+
+/// The place in the file where a text starts that omen parses alone.
+#[derive(Clone, Copy)]
+struct Block {
+    byte: usize,
+    row: usize,
+}
+
+impl Block {
+    /// Adds the outermost functions of the tree. `text` is the text of the
+    /// tree. For Rust, the functions in the braces of a macro call are also
+    /// functions of the file, as in `cfg_net! { impl A { fn run() {} } }`.
+    fn functions(
+        self,
+        root: Node<'_>,
+        text: &[u8],
+        language: Language,
+        depth: usize,
+        found: &mut Vec<FunctionPlace>,
+    ) {
+        let is_rust = language == Language::Rust;
+        let test_ranges = if is_rust {
+            test_ranges_of_tree(root, text, language)
+        } else {
+            Vec::new()
+        };
+        let is_test = |byte: usize| test_ranges.iter().any(|range| range.contains(&byte));
+        let functions = outermost_functions(root, language);
+        if is_rust && depth > 0 {
+            for macro_body in macro_bodies(root, &functions) {
+                let first = found.len();
+                self.functions_of_macro(macro_body, text, depth, found);
+                if is_test(macro_body.start_byte()) {
+                    for function in &mut found[first..] {
+                        function.is_test = true;
+                    }
+                }
+            }
+        }
+        found.extend(functions.iter().map(|function| {
+            let bytes = function.byte_range();
+            FunctionPlace {
+                is_test: is_test(bytes.start),
+                bytes: self.byte + bytes.start..self.byte + bytes.end,
+                rows: (
+                    self.row + function.start_position().row,
+                    self.row + function.end_position().row,
+                ),
+            }
+        }));
+    }
+
+    /// Adds the functions in the braces of a macro call. The grammar gives
+    /// only tokens for them, so omen parses the text between the braces. If
+    /// that text is not Rust, as `if #[cfg(unix)] { ... }` in `cfg_if!`, omen
+    /// tries each pair of braces directly in it.
+    fn functions_of_macro(
+        self,
+        body: Node<'_>,
+        text: &[u8],
+        depth: usize,
+        found: &mut Vec<FunctionPlace>,
+    ) {
+        let bytes = body.byte_range();
+        if depth == 0
+            || !(text[bytes.clone()].starts_with(b"{") && text[bytes.clone()].ends_with(b"}"))
+        {
+            return;
+        }
+        let inner = &text[bytes.start + 1..bytes.end - 1];
+        let Ok(parsed) = TreeSitterParser::new().parse(inner, Language::Rust, Path::new("")) else {
+            return;
+        };
+        if !parsed.root_node().has_error() {
+            let block = Block {
+                byte: self.byte + bytes.start + 1,
+                row: self.row + body.start_position().row,
+            };
+            block.functions(parsed.root_node(), inner, Language::Rust, depth - 1, found);
+            return;
+        }
+        let mut cursor = body.walk();
+        for child in body.children(&mut cursor) {
+            if child.kind() == "token_tree" {
+                self.functions_of_macro(child, text, depth - 1, found);
+            }
+        }
+    }
+}
+
+/// The tokens of each Rust macro call that is not in one of the functions,
+/// which are in the order of the source.
+fn macro_bodies<'tree>(root: Node<'tree>, functions: &[Node<'tree>]) -> Vec<Node<'tree>> {
+    let mut functions = functions.iter().peekable();
+    let mut bodies = Vec::new();
+    walk_preorder(root, |node| {
+        let start = node.start_byte();
+        while functions
+            .next_if(|function| function.end_byte() <= start)
+            .is_some()
+        {}
+        if functions
+            .peek()
+            .is_some_and(|function| function.id() == node.id())
+        {
+            return Walk::SkipChildren;
+        }
+        if node.kind() != "macro_invocation" {
+            return Walk::Children;
+        }
+        let mut cursor = node.walk();
+        bodies.extend(
+            node.children(&mut cursor)
+                .find(|child| child.kind() == "token_tree"),
+        );
+        Walk::SkipChildren
+    });
+    bodies
 }
 
 /// The function value that a JavaScript call has as its callee, as
@@ -2204,6 +2338,90 @@ end
         assert_eq!(lines(small), [(1, 3)]);
         let large = "int four(int a, int b) {\n  return a * b + a * a + b * b;\n}\n";
         assert_eq!(lines(&format!("{small}{large}")), [(4, 6)]);
+    }
+
+    /// The grammar gives only tokens for the body of a macro call.
+    #[test]
+    fn test_functions_in_a_rust_macro_call_are_fragments() {
+        let run = |name: &str| {
+            let statements: String = (0..8)
+                .map(|n| format!("        let v{n} = input * {n} + 1;\n"))
+                .collect();
+            format!(
+                "    pub fn {name}(&self, input: u32) -> u32 {{\n{statements}        v0\n    }}\n"
+            )
+        };
+        let (one, two) = (run("one"), run("two"));
+        let lines = |code: &str| {
+            Analyzer::new()
+                .with_min_tokens(20)
+                .extract_fragments("a.rs", code.as_bytes())
+                .iter()
+                .map(|fragment| (fragment.start_line, fragment.end_line))
+                .collect::<Vec<_>>()
+        };
+        for (code, expected) in [
+            // One macro call, and one in an `impl` block after a function.
+            (
+                format!("cfg_net! {{\nimpl A {{\n{one}}}\n}}\nimpl B {{\n{two}cfg_rt! {{\n{one}}}\n}}\n"),
+                vec![(3, 13), (17, 27), (29, 39)],
+            ),
+            // A macro call in a macro call, with text before the first line.
+            (
+                format!("cfg_a! {{ cfg_b! {{ struct \u{e9}; impl A {{\n{one}}} }}\n{two}}}\n"),
+                vec![(2, 12), (14, 24)],
+            ),
+            // The body of `cfg_if!` is not Rust, and each block in it is.
+            (
+                format!("cfg_if::cfg_if! {{\n  if #[cfg(unix)] {{\n{one}  }} else {{\n{two}  }}\n}}\n"),
+                vec![(3, 13), (15, 25)],
+            ),
+            // A macro in a function is a part of the function.
+            (
+                format!("fn main() {{\n  cfg_net! {{\n{one}  }}\n}}\n"),
+                vec![(1, 15)],
+            ),
+            // The test code in a macro call and around it is excluded.
+            (
+                format!("cfg_test! {{\n#[cfg(test)]\nmod tests {{\n{one}}}\n}}\n#[cfg(test)]\nmod more {{\ncfg_net! {{\n{two}}}\n}}\n"),
+                vec![],
+            ),
+        ] {
+            assert_eq!(lines(&code), expected, "{code}");
+        }
+        // Text that is not Rust, and calls nested deeper than the limit.
+        let deep = format!("{}{one}{}", "a! { ".repeat(2_000), "}".repeat(2_000));
+        for code in ["html! { <p>{ \"a\" }</p> }\n", "a! { b }\n", &deep] {
+            let last = code.lines().count() as u32;
+            assert!(
+                lines(code).iter().all(|place| *place == (1, last)),
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_a_function_in_a_rust_macro_call_is_a_clone() {
+        let run = "cfg_net! {\nimpl A {\n    pub fn run(&self, input: u32) -> u32 {\n        let first = input * 2 + 1;\n        let second = first * input - 3;\n        let third = second + first * input;\n        first + second + third\n    }\n}\n}\n";
+        let other = |size: usize| {
+            let calls: String = (0..size)
+                .map(|n| format!("    call_{n}(\"{n}\");\n"))
+                .collect();
+            format!("fn other() {{\n{calls}}}\n{run}")
+        };
+        let analysis = analyze_sources(&[("a.rs", &other(20)), ("b.rs", &format!("{run}fn b(x: [u8; 4]) -> bool {{\n    match x {{ [a, .., b] if a > b || b == 0 => true, [_, c, ..] => c < 9, _ => loop {{ break false }} }}\n}}\n"))]);
+        let clones: Vec<_> = analysis
+            .clones
+            .iter()
+            .map(|clone| {
+                (
+                    (clone.start_line_a, clone.end_line_a),
+                    (clone.start_line_b, clone.end_line_b),
+                    clone.similarity,
+                )
+            })
+            .collect();
+        assert_eq!(clones, [((25, 30), (3, 8), 1.0)]);
     }
 
     /// Test from Go: exact clones should be detected

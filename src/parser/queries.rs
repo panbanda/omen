@@ -489,10 +489,11 @@ pub fn get_comment_node_types(lang: Language) -> &'static [&'static str] {
         | Language::Jsx
         | Language::C
         | Language::Cpp
-        | Language::CSharp
         | Language::Ruby
         | Language::Php
         | Language::Bash => &["comment"],
+        // One node has all the `///` lines before a declaration.
+        Language::CSharp => &["comment", "documentation_comment"],
     }
 }
 
