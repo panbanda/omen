@@ -6,14 +6,13 @@ use serde_json::Value;
 
 use super::{
     Arguments, HandlerResult, Pagination, Param, ParamDefault, ToolData, ToolOutput, ToolSpec,
-    MAX_COUNT,
+    EXCLUDE_TESTS, MAX_COUNT,
 };
-use crate::config::Config;
 use crate::mcp::envelope::Truncation;
 use crate::mcp::error::{ErrorCode, ToolError};
 use crate::mcp::McpServer;
-use crate::semantic::multi_repo::{file_in_project, file_label, Projects, UnknownLabel};
-use crate::semantic::search::ranked_definitions;
+use crate::semantic::multi_repo::{file_in_project, file_label, Notice, Projects, UnknownLabel};
+use crate::semantic::search::{find, SearchKind};
 use crate::semantic::{SearchFilters, SearchOutput};
 
 const TOP_K: Param = Param::integer(
@@ -39,6 +38,16 @@ const FILES: Param = Param::string_array(
      and a path with a `[label] ` before it, as in the `file` of a result, applies to that project.",
 );
 
+const KIND: Param = Param::choice(
+    "kind",
+    &["function", "type"],
+    "`function` searches in functions, methods, and constructors. `type` searches in classes, \
+     structs, interfaces, traits, enums, type aliases, and Ruby modules. A search with \
+     `function` gives the types that agree in `types`, but only when no function has a word \
+     of the query.",
+)
+.with_default(ParamDefault::String("function"));
+
 const MAX_COMPLEXITY: Param = Param::integer(
     "max_complexity",
     0,
@@ -56,13 +65,17 @@ pub(super) static SEARCH: ToolSpec = ToolSpec {
     name: "search",
     description: "Finds the symbols that agree best with a query. \
         The query can have the words of a description or a code snippet. \
-        The tool matches terms. It does not use embeddings.",
+        The tool compares full words. Only when no such symbol has a word of the query, \
+        it compares the parts of the identifiers, and `match` is `identifier_parts`. \
+        It does not use embeddings.",
     params: &[
         Param::string("query", "The words of a description, or a code snippet.").required(),
         TOP_K,
         MIN_SCORE,
+        KIND,
         FILES,
         MAX_COMPLEXITY,
+        EXCLUDE_TESTS,
         INCLUDE_PROJECTS,
     ],
     paginated: Pagination::Field("results"),
@@ -72,9 +85,15 @@ pub(super) static SEARCH: ToolSpec = ToolSpec {
 fn search(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
     let text = arguments.string("query").unwrap_or_default();
     let top_k = arguments.count("top_k").unwrap_or(10);
+    let kind = match arguments.string("kind") {
+        Some("type") => SearchKind::Type,
+        _ => SearchKind::Function,
+    };
     let filters = SearchFilters {
+        kind,
         min_score: arguments.number("min_score").unwrap_or(0.0) as f32,
         max_complexity: arguments.count_u32("max_complexity"),
+        exclude_tests: arguments.excludes_tests(),
     };
     let include_projects: Vec<PathBuf> = arguments
         .strings("include_projects")
@@ -91,40 +110,38 @@ fn search(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
 
     // One search at a time updates an index.
     let mut engines = server.search_engines.lock();
-    let projects = Projects::open(&server.root_path, &include_projects)?;
+    let mut projects = Projects::open(&server.root_path, &include_projects)?;
     let files = projects
         .file_filter(arguments.strings("files").as_deref())
         .map_err(|unknown| unknown_project_label(&unknown, projects.labels()))?;
-    for (position, project) in projects.iter().enumerate() {
-        if position == 0 {
-            project.index(&server.config)?;
-        } else {
-            // The index of a project agrees with its own configuration, as
-            // the index that `omen search index` makes there.
-            project.index(&Config::load_default(project.root_path())?)?;
+    projects.update(&server.config, &mut |notice| {
+        if matches!(notice, Notice::InMemory { .. }) {
+            eprintln!("{notice}");
         }
-    }
-    let engine = engines.load(&projects)?;
+    })?;
+    let found = find(
+        text,
+        &filters,
+        |file| files.accepts(file),
+        |kind, basis| engines.load(&projects, kind, basis),
+    )?;
     drop(engines);
 
-    // The filters apply before `top_k`, or a result that a filter removes
-    // takes the place of a result that the filters accept.
-    let mut results = ranked_definitions(&engine, text, usize::MAX, |meta, score| {
-        filters.accept(meta, score) && files.accepts(&meta.file_path)
-    });
-    let accepted = results.len();
-    results.truncate(top_k);
-
-    let truncated = if results.len() < accepted {
-        vec![Truncation {
-            path: "/results".to_string(),
-            total: accepted,
-            returned: results.len(),
-        }]
-    } else {
-        Vec::new()
-    };
-    let output = SearchOutput::new(text.to_string(), &server.root_path, engine.len(), results);
+    let accepted = [
+        found.results.len(),
+        found.types.as_ref().map_or(0, |types| types.results.len()),
+    ];
+    let output = SearchOutput::new(text, &server.root_path, kind, found, top_k);
+    let truncated = [("/results", &output.results), ("/types", &output.types)]
+        .into_iter()
+        .zip(accepted)
+        .filter(|((_, rows), total)| rows.len() < *total)
+        .map(|((path, rows), total)| Truncation {
+            path: path.to_string(),
+            total,
+            returned: rows.len(),
+        })
+        .collect();
     let mut result = serde_json::to_value(&output)?;
     if !include_projects.is_empty() {
         add_project_fields(
@@ -163,19 +180,28 @@ fn add_project_fields(
             Err(_) => project.to_string_lossy().into_owned(),
         })
         .collect();
-    let results = result["results"].as_array_mut().into_iter().flatten();
-    for entry in results {
-        let Some(file) = entry["file"].as_str() else {
-            continue;
-        };
-        let project = file_label(file)
-            .and_then(|label| labels.iter().position(|known| known == label))
-            .map(|index| paths[index].clone());
-        if let Some(project) = project {
-            let project_file = file_in_project(file).to_string();
-            entry["project"] = Value::String(project);
-            entry["project_file"] = Value::String(project_file);
+    let mut lists = result.as_object_mut();
+    for list in ["results", "types"] {
+        let rows = lists
+            .as_mut()
+            .and_then(|lists| lists.get_mut(list)?.as_array_mut());
+        for entry in rows.into_iter().flatten() {
+            add_project(entry, &paths, labels);
         }
+    }
+}
+
+fn add_project(entry: &mut Value, paths: &[String], labels: &[String]) {
+    let Some(file) = entry["file"].as_str() else {
+        return;
+    };
+    let project = file_label(file)
+        .and_then(|label| labels.iter().position(|known| known == label))
+        .map(|index| paths[index].clone());
+    if let Some(project) = project {
+        let project_file = file_in_project(file).to_string();
+        entry["project"] = Value::String(project);
+        entry["project_file"] = Value::String(project_file);
     }
 }
 

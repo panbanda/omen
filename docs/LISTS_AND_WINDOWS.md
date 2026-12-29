@@ -24,6 +24,7 @@ most important. A second key breaks each tie, so two runs give the same order.
 | `ownership` | `files` | `concentration`, highest first. Then the number of lines, then the path. |
 | `repomap` | `symbols` | `pagerank`, highest first. Then the file and the position. |
 | `satd` | `items` | Severity, from `critical` to `low`. Then the file and the line. |
+| `search query` | `results`, `types` | `score`, highest first. Then the file, the line, and the name. `--offset` applies to `results`. |
 | `smells` | `smells` | Severity, highest first. Then the type and the components. |
 | `stubs` | `stubs` | Severity, from `high` to `low`. Then the file and the line. |
 | `tdg` | `files` | `total`, lowest first: a low score is much debt. Then the path. |
@@ -46,8 +47,8 @@ A command states each cut that it makes:
 
 - The CLI adds `<list>_omitted` for each list that `--top` or `--offset` cuts.
   `complexity` adds `functions_omitted` and `files_omitted`.
-- `churn` and `hotspot` have a default `--top` of 20. The other commands give
-  each row when `--top` is absent.
+- `churn` and `hotspot` have a default `--top` of 20, and `search query` has
+  10. The other commands give each row when `--top` is absent.
 - An MCP tool gives `total_items`, `returned`, `has_more`, `next_offset`, and
   one `truncated` entry for each list that it cut. `limit` has the default 50.
 
@@ -153,9 +154,11 @@ For `complexity`, the number is for the functions. The default keeps each row.
 
 These commands and tools have the option: `churn`, `clones`, `cohesion`,
 `complexity`, `deadcode`, `defect`, `graph`, `hotspot`, `ownership`, `repomap`,
-`satd`, `security`, `smells`, `stubs`, `tdg`, and `temporal`. The command `all`
-has it too. For `security`, the option removes the sinks and the entry points
-in test code, and `tests_excluded` is the number of removed sinks. A command
+`satd`, `search`, `security`, `smells`, `stubs`, `tdg`, and `temporal`. The
+command `all` has it too. For `security`, the option removes the sinks and the entry points
+in test code, and `tests_excluded` is the number of removed sinks. For
+`search`, the option applies before the cut at `--top` or `top_k`, and the
+number is for the rows that the other filters accept. A command
 without a list of files, such as `changes`, gives an error for the flag.
 
 The key `exclude_tests` of the configuration is a different control. It
@@ -168,8 +171,8 @@ Two limits apply:
 - An analyzer that does not read the shared index does not follow a Rust
   `#[cfg(test)] mod name;` declaration to the file of the module. Such a file
   has `is_test: true` only when its path follows a test convention.
-  `deadcode`, `security`, `repomap`, `cohesion`, `smells`, and `graph` read
-  the index and follow the declaration.
+  `deadcode`, `security`, `repomap`, `cohesion`, `smells`, `graph`, and
+  `search` follow the declaration.
 
 Omen does not read a vendored, minified, or generated file. The file set
 ignores the directories `node_modules`, `vendor`, `target`, `dist`, `build`,

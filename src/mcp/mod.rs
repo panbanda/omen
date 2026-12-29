@@ -1095,9 +1095,9 @@ mod tests {
         );
         assert_eq!(find("first_name"), first);
 
-        std::fs::write(dir.path().join("a.py"), "def second_name():\n    pass\n").unwrap();
+        std::fs::write(dir.path().join("a.py"), "def other_label():\n    pass\n").unwrap();
         assert_eq!(result_files(&find("first_name")), [""; 0]);
-        assert_eq!(result_files(&find("second_name")), ["a.py"]);
+        assert_eq!(result_files(&find("other_label")), ["a.py"]);
     }
 
     fn result_files(envelope: &Value) -> Vec<&str> {

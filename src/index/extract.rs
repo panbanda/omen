@@ -1143,17 +1143,59 @@ fn signature(draft: &Draft<'_>, source: &[u8]) -> String {
     }
 }
 
-/// The comments that end on the line before the definition, with no line between them.
-fn doc(node: Node<'_>, comment_before: &HashMap<usize, Node<'_>>, source: &[u8]) -> Option<String> {
+/// The comment before a node, and the row on which the code after it starts.
+#[derive(Clone, Copy)]
+struct CommentBefore<'tree> {
+    comment: Node<'tree>,
+    next_row: usize,
+}
+
+/// Tells if the comment before `parent` is also the comment before `node`: the
+/// grammar puts an exported, a decorated, or a generic definition in a node of
+/// its own, and the comment is before that node. A declaration can have a list
+/// of definitions, thus only a definition on its first line has the comment.
+/// The body of a Python or a Ruby definition starts with its first statement.
+fn has_the_comment_of(parent: Node<'_>, node: Node<'_>, is_first: bool) -> bool {
+    match parent.kind() {
+        "export_statement"
+        | "ambient_declaration"
+        | "decorated_definition"
+        | "template_declaration" => true,
+        "type_declaration"
+        | "type_definition"
+        | "declaration"
+        | "lexical_declaration"
+        | "variable_declaration"
+        | "variable_declarator" => node.start_position().row == parent.start_position().row,
+        "block" | "body_statement" => is_first,
+        _ => false,
+    }
+}
+
+/// The comments that end on the line before the definition, with no line
+/// between them. The attributes and the decorators of the definition are a part
+/// of it.
+fn doc(
+    node: Node<'_>,
+    comment_before: &HashMap<usize, CommentBefore<'_>>,
+    source: &[u8],
+) -> Option<String> {
     let mut lines = Vec::new();
-    let mut next_start_row = node.start_position().row;
     let mut previous = comment_before.get(&node.id());
-    while let Some(comment) = previous {
-        if comment.end_position().row + 1 != next_start_row {
+    while let Some(CommentBefore { comment, next_row }) = previous {
+        // The node of the `///` lines of C# contains the last line break, thus
+        // it ends in column 0 of the line after the comment.
+        let end = comment.end_position();
+        let line_after = if end.column == 0 {
+            end.row
+        } else {
+            end.row + 1
+        };
+        if line_after != *next_row {
             break;
         }
-        lines.push(comment.utf8_text(source).unwrap_or("").to_string());
-        next_start_row = comment.start_position().row;
+        let text = comment.utf8_text(source).unwrap_or("");
+        lines.push(text.trim_end_matches(['\r', '\n']).to_string());
         previous = comment_before.get(&comment.id());
     }
     if lines.is_empty() {
@@ -1374,7 +1416,7 @@ struct Extractor<'a, 'tree> {
     python: Option<crate::index::lang::python_classes::Collector>,
     /// The comment before each node that follows a comment, by the id of the node.
     /// `Node::prev_sibling` searches from the root, so the walk records the sibling.
-    comment_before: HashMap<usize, Node<'tree>>,
+    comment_before: HashMap<usize, CommentBefore<'tree>>,
     rules: HashMap<&'static str, DefinitionRule>,
     file: &'a str,
     source: &'a [u8],
@@ -1934,10 +1976,23 @@ impl<'tree> Extractor<'_, 'tree> {
         let mut previous: Option<Node<'tree>> = None;
         loop {
             let node = cursor.node();
-            if let Some(comment) =
-                previous.filter(|sibling| comment_kinds.contains(&sibling.kind()))
-            {
-                self.comment_before.insert(node.id(), comment);
+            let before = match previous {
+                Some(sibling) if comment_kinds.contains(&sibling.kind()) => Some(CommentBefore {
+                    comment: sibling,
+                    next_row: node.start_position().row,
+                }),
+                // An attribute of Rust is a sibling of its item.
+                Some(sibling) if sibling.kind() == "attribute_item" => {
+                    self.comment_before.get(&sibling.id()).copied()
+                }
+                _ => self
+                    .ancestors
+                    .last()
+                    .filter(|parent| has_the_comment_of(**parent, node, previous.is_none()))
+                    .and_then(|parent| self.comment_before.get(&parent.id()).copied()),
+            };
+            if let Some(before) = before {
+                self.comment_before.insert(node.id(), before);
             }
             self.enter(node, depth);
             previous = None;
@@ -3036,8 +3091,91 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::rows;
+    use super::testing::{rows, symbols};
     use crate::core::Language;
+
+    /// A definition with a decorator, a modifier, or a node around it has the
+    /// comment before it. `D` is the text of that comment.
+    #[test]
+    fn test_doc_of_a_definition_in_each_language() {
+        use Language::*;
+        let cases = [
+            (Bash, "# D\nbox() {\n  :\n}\n"),
+            (C, "// D\nstruct box { int a; };\n"),
+            (C, "// D\ntypedef struct { int a; } box;\n"),
+            (C, "// D\nstatic struct box { int a; } one;\n"),
+            (Cpp, "// D\ntemplate <typename T>\nclass box {};\n"),
+            (Cpp, "// D\ntemplate <typename T> void box() {}\n"),
+            (CSharp, "/// D\n[A]\npublic class box {}\n"),
+            (Go, "package a\n\n// D\nfunc box() {}\n"),
+            (Go, "package a\n\n// D\ntype box struct {\n\tf int\n}\n"),
+            (Go, "package a\n\ntype (\n\t// D\n\tbox struct{}\n)\n"),
+            (Java, "// D\n@A\npublic class box {}\n"),
+            (JavaScript, "// D\nexport default class box {}\n"),
+            (JavaScript, "// D\nconst box = class {};\n"),
+            (Jsx, "// D\nexport const box = () => <a/>;\n"),
+            (Php, "<?php\n// D\n#[A]\nfinal class box {}\n"),
+            (Python, "# D\n@a\n@b\nclass box:\n    pass\n"),
+            (Python, "# D\n@a\ndef box():\n    pass\n"),
+            (Ruby, "# D\ndef box\nend\n"),
+            (
+                Rust,
+                "/// D\n#[derive(Debug)]\n#[repr(C)]\npub struct box;\n",
+            ),
+            (Rust, "/// D\npub fn box() {}\n"),
+            (Tsx, "// D\nexport function box() { return <a/>; }\n"),
+            (TypeScript, "// D\nexport interface box {}\n"),
+            (TypeScript, "// D\nexport type box = number;\n"),
+            (TypeScript, "// D\ndeclare class box {}\n"),
+            (TypeScript, "// D\n@a\nexport class box {}\n"),
+        ];
+        for (language, source) in cases {
+            let source = source.replace("box", "BoxName");
+            let found = symbols(language, &source);
+            let docs: Vec<Option<&str>> = found
+                .iter()
+                .filter(|symbol| symbol.name == "BoxName")
+                .map(|symbol| symbol.doc.as_deref())
+                .collect();
+            let [Some(doc)] = docs[..] else {
+                panic!("{language:?} {source:?}: {docs:?}");
+            };
+            let text = doc.trim_start_matches(['/', '#', ' ']);
+            assert_eq!(text, "D", "{language:?} {source:?}");
+        }
+
+        let nested = [
+            (Python, "class A:\n    # D\n    class B:\n        pass\n"),
+            (Ruby, "module A\n  # D\n  class B\n  end\nend\n"),
+        ];
+        for (language, source) in nested {
+            let found = symbols(language, source);
+            assert_eq!(found[0].doc, None, "{language:?}");
+            assert_eq!(found[1].doc.as_deref(), Some("# D"), "{language:?}");
+        }
+    }
+
+    /// The comment before a group, before a blank line, or before an attribute
+    /// with its own comment.
+    #[test]
+    fn test_doc_does_not_take_the_comment_of_another_definition() {
+        let docs = |language, source: &str| -> Vec<Option<String>> {
+            let found = symbols(language, source);
+            found.into_iter().map(|symbol| symbol.doc).collect()
+        };
+        let group = "package a\n\n// group\ntype (\n\tA struct{}\n\tB struct{}\n)\n";
+        assert_eq!(docs(Language::Go, group), [None, None]);
+        let blank = "// D\n\nexport class A {}\n";
+        assert_eq!(docs(Language::TypeScript, blank), [None]);
+        let blank = "/// D\n\n#[derive(Debug)]\nstruct A;\nstruct B;\n";
+        assert_eq!(docs(Language::Rust, blank), [None, None]);
+        let two = "/// D\n#[derive(Debug)]\n// E\nstruct A;\nstruct B;\n";
+        let expected = Some("/// D\n// E".to_string());
+        assert_eq!(docs(Language::Rust, two), [expected, None]);
+        let statements = "# D\nclass A:\n    class B:\n        pass\n";
+        let expected = Some("# D".to_string());
+        assert_eq!(docs(Language::Python, statements), [expected, None]);
+    }
 
     #[test]
     fn test_name_path_reads_each_kind_of_member_access() {

@@ -37,7 +37,7 @@
   },
   {
     "id": "bash/i-part-receiver",
-    "rank": null
+    "rank": 1
   },
   {
     "id": "bash/i-pick",
@@ -104,6 +104,14 @@
     "rank": 1
   },
   {
+    "id": "c/c-type-struct",
+    "rank": 1
+  },
+  {
+    "id": "c/c-type-typedef",
+    "rank": 1
+  },
+  {
     "id": "c/c-typedef",
     "rank": null
   },
@@ -117,7 +125,7 @@
   },
   {
     "id": "c/i-part-area",
-    "rank": null
+    "rank": 1
   },
   {
     "id": "c/i-part-tag",
@@ -133,6 +141,14 @@
   },
   {
     "id": "c/i-twice-local",
+    "rank": 1
+  },
+  {
+    "id": "c/i-type-circle",
+    "rank": 1
+  },
+  {
+    "id": "c/i-type-unit",
     "rank": 1
   },
   {
@@ -154,6 +170,14 @@
   {
     "id": "c/n-times-two",
     "rank": null
+  },
+  {
+    "id": "c/n-type-insert",
+    "rank": 1
+  },
+  {
+    "id": "c/n-type-units",
+    "rank": 1
   },
   {
     "id": "c/n-units",
@@ -184,6 +208,14 @@
     "rank": 1
   },
   {
+    "id": "cpp/c-type-class",
+    "rank": 1
+  },
+  {
+    "id": "cpp/c-type-using",
+    "rank": 1
+  },
+  {
     "id": "cpp/c-value-times",
     "rank": 1
   },
@@ -201,7 +233,7 @@
   },
   {
     "id": "cpp/i-part-overload",
-    "rank": null
+    "rank": 1
   },
   {
     "id": "cpp/i-part-scaled",
@@ -217,6 +249,14 @@
   },
   {
     "id": "cpp/i-twice",
+    "rank": 1
+  },
+  {
+    "id": "cpp/i-type-point",
+    "rank": 1
+  },
+  {
+    "id": "cpp/i-type-square",
     "rank": 1
   },
   {
@@ -244,6 +284,14 @@
     "rank": 1
   },
   {
+    "id": "cpp/n-type-coordinates",
+    "rank": 1
+  },
+  {
+    "id": "cpp/n-type-units",
+    "rank": 1
+  },
+  {
     "id": "csharp/c-four-edges",
     "rank": 1
   },
@@ -268,6 +316,14 @@
     "rank": 1
   },
   {
+    "id": "csharp/c-type-class",
+    "rank": 1
+  },
+  {
+    "id": "csharp/c-type-record",
+    "rank": 1
+  },
+  {
     "id": "csharp/c-width-height",
     "rank": 1
   },
@@ -289,7 +345,7 @@
   },
   {
     "id": "csharp/i-part-real",
-    "rank": null
+    "rank": 1
   },
   {
     "id": "csharp/i-perimeter",
@@ -301,6 +357,14 @@
   },
   {
     "id": "csharp/i-twice-local",
+    "rank": 1
+  },
+  {
+    "id": "csharp/i-type-counter",
+    "rank": 1
+  },
+  {
+    "id": "csharp/i-type-ishape",
     "rank": 1
   },
   {
@@ -322,6 +386,14 @@
   {
     "id": "csharp/n-twice-radius",
     "rank": 7
+  },
+  {
+    "id": "csharp/n-type-count",
+    "rank": 1
+  },
+  {
+    "id": "csharp/n-type-units",
+    "rank": 1
   },
   {
     "id": "csharp/n-width-height",
@@ -352,6 +424,14 @@
     "rank": 1
   },
   {
+    "id": "go/c-type-alias",
+    "rank": 1
+  },
+  {
+    "id": "go/c-type-interface",
+    "rank": 1
+  },
+  {
     "id": "go/i-new-circle",
     "rank": 1
   },
@@ -365,7 +445,7 @@
   },
   {
     "id": "go/i-part-here",
-    "rank": null
+    "rank": 1
   },
   {
     "id": "go/i-part-local",
@@ -377,6 +457,14 @@
   },
   {
     "id": "go/i-twice-local",
+    "rank": 1
+  },
+  {
+    "id": "go/i-type-circle",
+    "rank": 1
+  },
+  {
+    "id": "go/i-type-group",
     "rank": 1
   },
   {
@@ -402,6 +490,14 @@
   {
     "id": "go/n-times-two",
     "rank": null
+  },
+  {
+    "id": "go/n-type-members",
+    "rank": 1
+  },
+  {
+    "id": "go/n-type-radius",
+    "rank": 1
   },
   {
     "id": "go/n-upper-case",
@@ -436,6 +532,14 @@
     "rank": 1
   },
   {
+    "id": "java/c-type-class",
+    "rank": 1
+  },
+  {
+    "id": "java/c-type-record",
+    "rank": 1
+  },
+  {
     "id": "java/i-counter",
     "rank": null
   },
@@ -453,7 +557,7 @@
   },
   {
     "id": "java/i-part-real",
-    "rank": null
+    "rank": 1
   },
   {
     "id": "java/i-perimeter",
@@ -465,6 +569,14 @@
   },
   {
     "id": "java/i-twice-local",
+    "rank": 1
+  },
+  {
+    "id": "java/i-type-counter",
+    "rank": 1
+  },
+  {
+    "id": "java/i-type-shape",
     "rank": 1
   },
   {
@@ -486,6 +598,14 @@
   {
     "id": "java/n-twice-radius",
     "rank": 7
+  },
+  {
+    "id": "java/n-type-lead",
+    "rank": 1
+  },
+  {
+    "id": "java/n-type-units",
+    "rank": 1
   },
   {
     "id": "java/n-units",
@@ -517,6 +637,10 @@
   },
   {
     "id": "javascript/c-times-two",
+    "rank": 1
+  },
+  {
+    "id": "javascript/c-type-class",
     "rank": 1
   },
   {
@@ -556,6 +680,14 @@
     "rank": 1
   },
   {
+    "id": "javascript/i-type-base",
+    "rank": 1
+  },
+  {
+    "id": "javascript/i-type-circle",
+    "rank": 1
+  },
+  {
     "id": "javascript/n-add-to-count",
     "rank": 2
   },
@@ -578,6 +710,14 @@
   {
     "id": "javascript/n-times-two",
     "rank": null
+  },
+  {
+    "id": "javascript/n-type-name",
+    "rank": 1
+  },
+  {
+    "id": "javascript/n-type-side",
+    "rank": 1
   },
   {
     "id": "javascript/n-unit-circle",
@@ -608,6 +748,10 @@
     "rank": 1
   },
   {
+    "id": "jsx/c-type-class",
+    "rank": 1
+  },
+  {
     "id": "jsx/c-use-state",
     "rank": 1
   },
@@ -633,7 +777,7 @@
   },
   {
     "id": "jsx/i-part-click",
-    "rank": null
+    "rank": 1
   },
   {
     "id": "jsx/i-twice",
@@ -641,6 +785,14 @@
   },
   {
     "id": "jsx/i-twice-local",
+    "rank": 1
+  },
+  {
+    "id": "jsx/i-type-base",
+    "rank": 1
+  },
+  {
+    "id": "jsx/i-type-circle",
     "rank": 1
   },
   {
@@ -666,6 +818,14 @@
   {
     "id": "jsx/n-times-three",
     "rank": 4
+  },
+  {
+    "id": "jsx/n-type-name",
+    "rank": 1
+  },
+  {
+    "id": "jsx/n-type-side",
+    "rank": 1
   },
   {
     "id": "php/c-arrow-function",
@@ -697,6 +857,14 @@
   },
   {
     "id": "php/c-times-two",
+    "rank": 1
+  },
+  {
+    "id": "php/c-type-class",
+    "rank": 1
+  },
+  {
+    "id": "php/c-type-enum-case",
     "rank": 1
   },
   {
@@ -736,6 +904,14 @@
     "rank": 1
   },
   {
+    "id": "php/i-type-describes",
+    "rank": 1
+  },
+  {
+    "id": "php/i-type-shape",
+    "rank": 1
+  },
+  {
     "id": "php/n-capital-label",
     "rank": null
   },
@@ -754,6 +930,14 @@
   {
     "id": "php/n-twice-radius",
     "rank": 5
+  },
+  {
+    "id": "php/n-type-lead",
+    "rank": 1
+  },
+  {
+    "id": "php/n-type-units",
+    "rank": 1
   },
   {
     "id": "php/n-unit-circle",
@@ -788,6 +972,14 @@
     "rank": 1
   },
   {
+    "id": "python/c-type-alias",
+    "rank": 1
+  },
+  {
+    "id": "python/c-type-class",
+    "rank": 1
+  },
+  {
     "id": "python/i-circle",
     "rank": null
   },
@@ -816,6 +1008,14 @@
     "rank": 1
   },
   {
+    "id": "python/i-type-circle",
+    "rank": 1
+  },
+  {
+    "id": "python/i-type-pair",
+    "rank": 1
+  },
+  {
     "id": "python/n-circle-area",
     "rank": null
   },
@@ -834,6 +1034,14 @@
   {
     "id": "python/n-times-two",
     "rank": null
+  },
+  {
+    "id": "python/n-type-radius",
+    "rank": 1
+  },
+  {
+    "id": "python/n-type-side",
+    "rank": 1
   },
   {
     "id": "python/n-unit-circle",
@@ -872,6 +1080,10 @@
     "rank": 1
   },
   {
+    "id": "ruby/c-type-class",
+    "rank": 1
+  },
+  {
     "id": "ruby/i-bare-no-parens",
     "rank": 1
   },
@@ -893,7 +1105,7 @@
   },
   {
     "id": "ruby/i-part-parens",
-    "rank": null
+    "rank": 1
   },
   {
     "id": "ruby/i-twice",
@@ -901,6 +1113,14 @@
   },
   {
     "id": "ruby/i-twice-local",
+    "rank": 1
+  },
+  {
+    "id": "ruby/i-type-describable",
+    "rank": 1
+  },
+  {
+    "id": "ruby/i-type-util",
     "rank": 1
   },
   {
@@ -926,6 +1146,14 @@
   {
     "id": "ruby/n-twice-radius",
     "rank": 7
+  },
+  {
+    "id": "ruby/n-type-diameter",
+    "rank": 1
+  },
+  {
+    "id": "ruby/n-type-side",
+    "rank": 1
   },
   {
     "id": "ruby/n-unit-circle",
@@ -956,6 +1184,14 @@
     "rank": 1
   },
   {
+    "id": "rust/c-type-struct",
+    "rank": 1
+  },
+  {
+    "id": "rust/c-type-trait",
+    "rank": 1
+  },
+  {
     "id": "rust/i-circle",
     "rank": null
   },
@@ -965,7 +1201,7 @@
   },
   {
     "id": "rust/i-part-here",
-    "rank": null
+    "rank": 2
   },
   {
     "id": "rust/i-part-local",
@@ -981,6 +1217,14 @@
   },
   {
     "id": "rust/i-twice-local",
+    "rank": 1
+  },
+  {
+    "id": "rust/i-type-circle",
+    "rank": 1
+  },
+  {
+    "id": "rust/i-type-pair",
     "rank": 1
   },
   {
@@ -1002,6 +1246,14 @@
   {
     "id": "rust/n-times-two",
     "rank": null
+  },
+  {
+    "id": "rust/n-type-side",
+    "rank": 1
+  },
+  {
+    "id": "rust/n-type-units",
+    "rank": 1
   },
   {
     "id": "rust/n-units",
@@ -1032,6 +1284,14 @@
     "rank": 1
   },
   {
+    "id": "tsx/c-type-class",
+    "rank": 1
+  },
+  {
+    "id": "tsx/c-type-interface",
+    "rank": 1
+  },
+  {
     "id": "tsx/c-value-plus-helper",
     "rank": 1
   },
@@ -1057,7 +1317,7 @@
   },
   {
     "id": "tsx/i-part-click",
-    "rank": null
+    "rank": 1
   },
   {
     "id": "tsx/i-part-props",
@@ -1069,6 +1329,18 @@
   },
   {
     "id": "tsx/i-twice-local",
+    "rank": 1
+  },
+  {
+    "id": "tsx/i-type-badge-props",
+    "rank": 1
+  },
+  {
+    "id": "tsx/i-type-part-props",
+    "rank": 1
+  },
+  {
+    "id": "tsx/i-type-square",
     "rank": 1
   },
   {
@@ -1096,6 +1368,14 @@
     "rank": 3
   },
   {
+    "id": "tsx/n-type-component-properties",
+    "rank": 1
+  },
+  {
+    "id": "tsx/n-type-units",
+    "rank": 1
+  },
+  {
     "id": "typescript/c-arrow-constant",
     "rank": 1
   },
@@ -1121,6 +1401,14 @@
   },
   {
     "id": "typescript/c-times-two",
+    "rank": 1
+  },
+  {
+    "id": "typescript/c-type-alias",
+    "rank": 1
+  },
+  {
+    "id": "typescript/c-type-interface",
     "rank": 1
   },
   {
@@ -1152,6 +1440,14 @@
     "rank": 1
   },
   {
+    "id": "typescript/i-type-pair",
+    "rank": 1
+  },
+  {
+    "id": "typescript/i-type-unit",
+    "rank": 1
+  },
+  {
     "id": "typescript/i-unit",
     "rank": 1
   },
@@ -1178,6 +1474,14 @@
   {
     "id": "typescript/n-twice-squared",
     "rank": null
+  },
+  {
+    "id": "typescript/n-type-lead",
+    "rank": 1
+  },
+  {
+    "id": "typescript/n-type-units",
+    "rank": 1
   },
   {
     "id": "typescript/n-units",

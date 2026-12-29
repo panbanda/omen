@@ -559,7 +559,7 @@ impl LanguageSpec for CSharp {
     }
 
     fn comment_kinds(&self) -> &'static [&'static str] {
-        &["comment"]
+        &["comment", "documentation_comment"]
     }
 
     /// A lambda or an anonymous method has a name only when a declaration
@@ -792,6 +792,28 @@ pub fn global_usings(root: Node<'_>, source: &[u8]) -> Vec<String> {
 mod tests {
     use crate::core::Language;
     use crate::index::extract::testing::{keys, rows, symbols};
+
+    #[test]
+    fn test_a_documentation_comment_is_the_doc_of_the_definition_after_it() {
+        for (source, expected) in [
+            ("/// One.\nclass A {}\n", Some("/// One.")),
+            (
+                "/// One.\r\n/// Two.\r\nclass A {}\r\n",
+                Some("/// One.\r\n/// Two."),
+            ),
+            ("// One.\n/// Two.\nclass A {}\n", Some("// One.\n/// Two.")),
+            ("/// One.\n// Two.\nclass A {}\n", Some("/// One.\n// Two.")),
+            ("/** One. */\nclass A {}\n", Some("/** One. */")),
+            ("/// One.\n\nclass A {}\n", None),
+        ] {
+            let found = symbols(Language::CSharp, source);
+            assert_eq!(found[0].name, "A", "{source:?}");
+            assert_eq!(found[0].doc.as_deref(), expected, "{source:?}");
+        }
+        let method = "class A\n{\n    /// One.\n    void F() {}\n}\n";
+        let found = symbols(Language::CSharp, method);
+        assert_eq!(found[1].doc.as_deref(), Some("/// One."));
+    }
 
     #[test]
     fn test_types() {

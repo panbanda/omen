@@ -68,6 +68,7 @@ These conditions are not test code:
 | `task_context` | A symbol that is test code has the role hint `test_candidate`, with the basis `test_syntax_or_path`. |
 | `tdg` | The critical defects of test code are not in the result. |
 | `clones` | The clones of Rust test code are not in the result. |
+| `search` | Each result has `is_test`. The cache keeps the module declarations of each Rust file, thus a change of `#[cfg(test)] mod name;` also changes the rows of the module file. |
 | Each list of files or of symbols | Each row has `is_test`, and `--exclude-tests` removes the test rows. See `docs/LISTS_AND_WINDOWS.md`. |
 
 ## Dead code

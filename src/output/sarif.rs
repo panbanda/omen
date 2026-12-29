@@ -15,11 +15,12 @@ use crate::core::Result;
 type ReadRow = fn(&Map<String, Value>) -> Vec<Finding>;
 
 /// The lists of the reports that hold findings, by their keys.
-const FINDING_LISTS: [(&str, ReadRow); 9] = [
+const FINDING_LISTS: [(&str, ReadRow); 10] = [
     ("items", located_row),
     ("stubs", stub_row),
     ("violations", located_row),
     ("results", located_row),
+    ("types", located_row),
     ("classes", class_row),
     ("clones", clone_row),
     ("smells", smell_row),

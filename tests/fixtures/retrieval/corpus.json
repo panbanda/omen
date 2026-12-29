@@ -1,7 +1,7 @@
 {
   "version": 1,
   "split": "development",
-  "oracle": "An author wrote each query and its expected symbols from the source files of the case. The author did not look at search results. After the first baseline, the author wrote 17 natural language queries again from the source, because each had a word of the symbol name. The harness does not run the code.",
+  "oracle": "An author wrote each query and its expected symbols from the source files of the case. The author did not look at search results. After the first baseline, the author wrote 17 natural language queries again from the source, because each had a word of the symbol name. The author wrote the queries with the kind `type` from the source, before a search for types ran. The harness does not run the code.",
   "cases": [
     {
       "language": "bash",
@@ -58,7 +58,13 @@
         {"id": "c-typedef", "type": "code_sketch", "query": "typedef double Scale;", "expected": ["scale"]},
         {"id": "x-identifier", "type": "identifier", "query": "zebra_crossing", "expected": []},
         {"id": "x-words", "type": "natural_language", "query": "quantum teleport entanglement", "expected": []},
-        {"id": "x-code", "type": "code_sketch", "query": "xyzzy_plugh(frobnicate, zork)", "expected": []}
+        {"id": "x-code", "type": "code_sketch", "query": "xyzzy_plugh(frobnicate, zork)", "expected": []},
+        {"id": "i-type-circle", "type": "identifier", "kind": "type", "query": "Circle", "expected": ["circle"]},
+        {"id": "i-type-unit", "type": "identifier", "kind": "type", "query": "Unit", "expected": ["unit"]},
+        {"id": "n-type-units", "type": "natural_language", "kind": "type", "query": "units metre and foot", "expected": ["unit"]},
+        {"id": "n-type-insert", "type": "natural_language", "kind": "type", "query": "a record that holds an insert function", "expected": ["table"]},
+        {"id": "c-type-typedef", "type": "code_sketch", "kind": "type", "query": "typedef double Scale;", "expected": ["scale"]},
+        {"id": "c-type-struct", "type": "code_sketch", "kind": "type", "query": "struct Square { double side; };", "expected": ["square"]}
       ]
     },
     {
@@ -88,7 +94,13 @@
         {"id": "c-lambda", "type": "code_sketch", "query": "auto helper = []() { return 9; };", "expected": ["shadow", "shadow_helper"]},
         {"id": "x-identifier", "type": "identifier", "query": "zebra_crossing", "expected": []},
         {"id": "x-words", "type": "natural_language", "query": "quantum teleport entanglement", "expected": []},
-        {"id": "x-code", "type": "code_sketch", "query": "xyzzy_plugh(frobnicate, zork)", "expected": []}
+        {"id": "x-code", "type": "code_sketch", "query": "xyzzy_plugh(frobnicate, zork)", "expected": []},
+        {"id": "i-type-point", "type": "identifier", "kind": "type", "query": "Point", "expected": ["point"]},
+        {"id": "i-type-square", "type": "identifier", "kind": "type", "query": "Square", "expected": ["square"]},
+        {"id": "n-type-coordinates", "type": "natural_language", "kind": "type", "query": "two coordinates x and y", "expected": ["point"]},
+        {"id": "n-type-units", "type": "natural_language", "kind": "type", "query": "units metre and foot", "expected": ["unit"]},
+        {"id": "c-type-class", "type": "code_sketch", "kind": "type", "query": "class Circle : public Shape", "expected": ["circle"]},
+        {"id": "c-type-using", "type": "code_sketch", "kind": "type", "query": "using Scale = double;", "expected": ["scale"]}
       ]
     },
     {
@@ -118,7 +130,13 @@
         {"id": "c-four-edges", "type": "code_sketch", "query": "return 4 * Edge();", "expected": ["square_perimeter"]},
         {"id": "x-identifier", "type": "identifier", "query": "ZebraCrossing", "expected": []},
         {"id": "x-words", "type": "natural_language", "query": "quantum teleport entanglement", "expected": []},
-        {"id": "x-code", "type": "code_sketch", "query": "xyzzyPlugh(frobnicate, zork)", "expected": []}
+        {"id": "x-code", "type": "code_sketch", "query": "xyzzyPlugh(frobnicate, zork)", "expected": []},
+        {"id": "i-type-ishape", "type": "identifier", "kind": "type", "query": "IShape", "expected": ["shape"]},
+        {"id": "i-type-counter", "type": "identifier", "kind": "type", "query": "Counter", "expected": ["counter"]},
+        {"id": "n-type-units", "type": "natural_language", "kind": "type", "query": "units metre and foot", "expected": ["unit"]},
+        {"id": "n-type-count", "type": "natural_language", "kind": "type", "query": "holds a count and gives the next one", "expected": ["counter"]},
+        {"id": "c-type-record", "type": "code_sketch", "kind": "type", "query": "public record Size(double Width, double Height)", "expected": ["size"]},
+        {"id": "c-type-class", "type": "code_sketch", "kind": "type", "query": "internal class Ring : Circle", "expected": ["ring"]}
       ]
     },
     {
@@ -147,7 +165,13 @@
         {"id": "c-interface-method", "type": "code_sketch", "query": "Area() float64", "expected": ["shape_area", "circle_area", "square_area"]},
         {"id": "x-identifier", "type": "identifier", "query": "ZebraCrossing", "expected": []},
         {"id": "x-words", "type": "natural_language", "query": "quantum teleport entanglement", "expected": []},
-        {"id": "x-code", "type": "code_sketch", "query": "xyzzyPlugh(frobnicate, zork)", "expected": []}
+        {"id": "x-code", "type": "code_sketch", "query": "xyzzyPlugh(frobnicate, zork)", "expected": []},
+        {"id": "i-type-circle", "type": "identifier", "kind": "type", "query": "Circle", "expected": ["circle"]},
+        {"id": "i-type-group", "type": "identifier", "kind": "type", "query": "Group", "expected": ["group"]},
+        {"id": "n-type-members", "type": "natural_language", "kind": "type", "query": "a lead circle and its members", "expected": ["group"]},
+        {"id": "n-type-radius", "type": "natural_language", "kind": "type", "query": "a value with only a radius", "expected": ["circle"]},
+        {"id": "c-type-interface", "type": "code_sketch", "kind": "type", "query": "type Shape interface { Area() float64 }", "expected": ["shape"]},
+        {"id": "c-type-alias", "type": "code_sketch", "kind": "type", "query": "type Scale = float64", "expected": ["scale"]}
       ]
     },
     {
@@ -177,7 +201,13 @@
         {"id": "c-four-edges", "type": "code_sketch", "query": "return 4 * edge();", "expected": ["square_perimeter"]},
         {"id": "x-identifier", "type": "identifier", "query": "zebraCrossing", "expected": []},
         {"id": "x-words", "type": "natural_language", "query": "quantum teleport entanglement", "expected": []},
-        {"id": "x-code", "type": "code_sketch", "query": "xyzzyPlugh(frobnicate, zork)", "expected": []}
+        {"id": "x-code", "type": "code_sketch", "query": "xyzzyPlugh(frobnicate, zork)", "expected": []},
+        {"id": "i-type-counter", "type": "identifier", "kind": "type", "query": "Counter", "expected": ["counter"]},
+        {"id": "i-type-shape", "type": "identifier", "kind": "type", "query": "Shape", "expected": ["shape"]},
+        {"id": "n-type-units", "type": "natural_language", "kind": "type", "query": "units metre and foot", "expected": ["unit"]},
+        {"id": "n-type-lead", "type": "natural_language", "kind": "type", "query": "a lead circle, the rest, and the next", "expected": ["pair"]},
+        {"id": "c-type-record", "type": "code_sketch", "kind": "type", "query": "public record Point(double x, double y)", "expected": ["point"]},
+        {"id": "c-type-class", "type": "code_sketch", "kind": "type", "query": "class Ring extends Circle", "expected": ["ring"]}
       ]
     },
     {
@@ -209,7 +239,12 @@
         {"id": "c-lambda", "type": "code_sketch", "query": "const helper = () => 9;", "expected": ["shadow", "shadow_helper"]},
         {"id": "x-identifier", "type": "identifier", "query": "zebraCrossing", "expected": []},
         {"id": "x-words", "type": "natural_language", "query": "quantum teleport entanglement", "expected": []},
-        {"id": "x-code", "type": "code_sketch", "query": "xyzzyPlugh(frobnicate, zork)", "expected": []}
+        {"id": "x-code", "type": "code_sketch", "query": "xyzzyPlugh(frobnicate, zork)", "expected": []},
+        {"id": "i-type-circle", "type": "identifier", "kind": "type", "query": "Circle", "expected": ["circle"]},
+        {"id": "i-type-base", "type": "identifier", "kind": "type", "query": "Base", "expected": ["base"]},
+        {"id": "n-type-side", "type": "natural_language", "kind": "type", "query": "has a side and an area", "expected": ["square"]},
+        {"id": "n-type-name", "type": "natural_language", "kind": "type", "query": "the parent that describes itself by its name", "expected": ["base"]},
+        {"id": "c-type-class", "type": "code_sketch", "kind": "type", "query": "export class Circle extends Base", "expected": ["circle"]}
       ]
     },
     {
@@ -239,7 +274,12 @@
         {"id": "c-side-squared", "type": "code_sketch", "query": "return this.side * this.side;", "expected": ["square_area"]},
         {"id": "x-identifier", "type": "identifier", "query": "zebraCrossing", "expected": []},
         {"id": "x-words", "type": "natural_language", "query": "quantum teleport entanglement", "expected": []},
-        {"id": "x-code", "type": "code_sketch", "query": "<Xyzzy plugh={frobnicate} />", "expected": []}
+        {"id": "x-code", "type": "code_sketch", "query": "<Xyzzy plugh={frobnicate} />", "expected": []},
+        {"id": "i-type-circle", "type": "identifier", "kind": "type", "query": "Circle", "expected": ["circle"]},
+        {"id": "i-type-base", "type": "identifier", "kind": "type", "query": "Base", "expected": ["base"]},
+        {"id": "n-type-side", "type": "natural_language", "kind": "type", "query": "has a side and an area", "expected": ["square"]},
+        {"id": "n-type-name", "type": "natural_language", "kind": "type", "query": "the parent that describes itself by its name", "expected": ["base"]},
+        {"id": "c-type-class", "type": "code_sketch", "kind": "type", "query": "export class Circle extends Base", "expected": ["circle"]}
       ]
     },
     {
@@ -272,7 +312,13 @@
         {"id": "c-enum-case", "type": "code_sketch", "query": "case Metre = 'm';", "expected": ["unit"]},
         {"id": "x-identifier", "type": "identifier", "query": "zebra_crossing", "expected": []},
         {"id": "x-words", "type": "natural_language", "query": "quantum teleport entanglement", "expected": []},
-        {"id": "x-code", "type": "code_sketch", "query": "xyzzy_plugh(frobnicate, zork)", "expected": []}
+        {"id": "x-code", "type": "code_sketch", "query": "xyzzy_plugh(frobnicate, zork)", "expected": []},
+        {"id": "i-type-describes", "type": "identifier", "kind": "type", "query": "Describes", "expected": ["describes"]},
+        {"id": "i-type-shape", "type": "identifier", "kind": "type", "query": "Shape", "expected": ["shape"]},
+        {"id": "n-type-units", "type": "natural_language", "kind": "type", "query": "units metre and foot", "expected": ["unit"]},
+        {"id": "n-type-lead", "type": "natural_language", "kind": "type", "query": "a lead circle with a corner and a spare", "expected": ["pair"]},
+        {"id": "c-type-enum-case", "type": "code_sketch", "kind": "type", "query": "case Metre = 'm';", "expected": ["unit"]},
+        {"id": "c-type-class", "type": "code_sketch", "kind": "type", "query": "abstract class Base implements Shape", "expected": ["base"]}
       ]
     },
     {
@@ -300,7 +346,13 @@
         {"id": "c-classmethod", "type": "code_sketch", "query": "@classmethod def from_side(cls, side)", "expected": ["square_from_side"]},
         {"id": "x-identifier", "type": "identifier", "query": "zebra_crossing", "expected": []},
         {"id": "x-words", "type": "natural_language", "query": "quantum teleport entanglement", "expected": []},
-        {"id": "x-code", "type": "code_sketch", "query": "xyzzy_plugh(frobnicate, zork)", "expected": []}
+        {"id": "x-code", "type": "code_sketch", "query": "xyzzy_plugh(frobnicate, zork)", "expected": []},
+        {"id": "i-type-circle", "type": "identifier", "kind": "type", "query": "Circle", "expected": ["circle"]},
+        {"id": "i-type-pair", "type": "identifier", "kind": "type", "query": "Pair", "expected": ["pair"]},
+        {"id": "n-type-side", "type": "natural_language", "kind": "type", "query": "a figure made from a side", "expected": ["square"]},
+        {"id": "n-type-radius", "type": "natural_language", "kind": "type", "query": "a figure made from a radius", "expected": ["circle"]},
+        {"id": "c-type-class", "type": "code_sketch", "kind": "type", "query": "class Circle(Shape):", "expected": ["circle"]},
+        {"id": "c-type-alias", "type": "code_sketch", "kind": "type", "query": "Scale: TypeAlias = float", "expected": ["scale"]}
       ]
     },
     {
@@ -332,7 +384,12 @@
         {"id": "c-singleton-method", "type": "code_sketch", "query": "def self.build(radius)", "expected": ["circle_build"]},
         {"id": "x-identifier", "type": "identifier", "query": "zebra_crossing", "expected": []},
         {"id": "x-words", "type": "natural_language", "query": "quantum teleport entanglement", "expected": []},
-        {"id": "x-code", "type": "code_sketch", "query": "xyzzy_plugh(frobnicate, zork)", "expected": []}
+        {"id": "x-code", "type": "code_sketch", "query": "xyzzy_plugh(frobnicate, zork)", "expected": []},
+        {"id": "i-type-describable", "type": "identifier", "kind": "type", "query": "Describable", "expected": ["describable"]},
+        {"id": "i-type-util", "type": "identifier", "kind": "type", "query": "Util", "expected": ["util"]},
+        {"id": "n-type-diameter", "type": "natural_language", "kind": "type", "query": "answers with a diameter and a radius", "expected": ["circle"]},
+        {"id": "n-type-side", "type": "natural_language", "kind": "type", "query": "a figure made from a side", "expected": ["square"]},
+        {"id": "c-type-class", "type": "code_sketch", "kind": "type", "query": "class Square < Shape", "expected": ["square"]}
       ]
     },
     {
@@ -360,7 +417,13 @@
         {"id": "c-struct", "type": "code_sketch", "query": "pub struct Circle { pub radius: f64 }", "expected": ["circle"]},
         {"id": "x-identifier", "type": "identifier", "query": "zebra_crossing", "expected": []},
         {"id": "x-words", "type": "natural_language", "query": "quantum teleport entanglement", "expected": []},
-        {"id": "x-code", "type": "code_sketch", "query": "xyzzy_plugh(frobnicate, zork)", "expected": []}
+        {"id": "x-code", "type": "code_sketch", "query": "xyzzy_plugh(frobnicate, zork)", "expected": []},
+        {"id": "i-type-circle", "type": "identifier", "kind": "type", "query": "Circle", "expected": ["circle"]},
+        {"id": "i-type-pair", "type": "identifier", "kind": "type", "query": "Pair", "expected": ["pair"]},
+        {"id": "n-type-units", "type": "natural_language", "kind": "type", "query": "units metre and foot", "expected": ["unit"]},
+        {"id": "n-type-side", "type": "natural_language", "kind": "type", "query": "something with a side", "expected": ["square"]},
+        {"id": "c-type-struct", "type": "code_sketch", "kind": "type", "query": "pub struct Circle { pub radius: f64 }", "expected": ["circle"]},
+        {"id": "c-type-trait", "type": "code_sketch", "kind": "type", "query": "pub trait Shape { fn area(&self) -> f64; }", "expected": ["shape"]}
       ]
     },
     {
@@ -391,7 +454,14 @@
         {"id": "c-side-squared-twice", "type": "code_sketch", "query": "return this.side * this.side * 2;", "expected": ["square_doubled"]},
         {"id": "x-identifier", "type": "identifier", "query": "zebraCrossing", "expected": []},
         {"id": "x-words", "type": "natural_language", "query": "quantum teleport entanglement", "expected": []},
-        {"id": "x-code", "type": "code_sketch", "query": "<Xyzzy plugh={frobnicate} />", "expected": []}
+        {"id": "x-code", "type": "code_sketch", "query": "<Xyzzy plugh={frobnicate} />", "expected": []},
+        {"id": "i-type-badge-props", "type": "identifier", "kind": "type", "query": "BadgeProps", "expected": ["badge_props"]},
+        {"id": "i-type-part-props", "type": "identifier", "kind": "type", "query": "props", "expected": ["badge_props"]},
+        {"id": "i-type-square", "type": "identifier", "kind": "type", "query": "Square", "expected": ["square"]},
+        {"id": "n-type-component-properties", "type": "natural_language", "kind": "type", "query": "properties that the label component accepts", "expected": ["badge_props"]},
+        {"id": "n-type-units", "type": "natural_language", "kind": "type", "query": "units metre and foot", "expected": ["unit_enum"]},
+        {"id": "c-type-interface", "type": "code_sketch", "kind": "type", "query": "interface BadgeProps { label: string; }", "expected": ["badge_props"]},
+        {"id": "c-type-class", "type": "code_sketch", "kind": "type", "query": "export abstract class Base", "expected": ["base"]}
       ]
     },
     {
@@ -422,7 +492,13 @@
         {"id": "c-lambda", "type": "code_sketch", "query": "const helper = (): number => 9;", "expected": ["shadow", "shadow_helper"]},
         {"id": "x-identifier", "type": "identifier", "query": "zebraCrossing", "expected": []},
         {"id": "x-words", "type": "natural_language", "query": "quantum teleport entanglement", "expected": []},
-        {"id": "x-code", "type": "code_sketch", "query": "xyzzyPlugh(frobnicate, zork)", "expected": []}
+        {"id": "x-code", "type": "code_sketch", "query": "xyzzyPlugh(frobnicate, zork)", "expected": []},
+        {"id": "i-type-unit", "type": "identifier", "kind": "type", "query": "Unit", "expected": ["unit_enum"]},
+        {"id": "i-type-pair", "type": "identifier", "kind": "type", "query": "Pair", "expected": ["pair"]},
+        {"id": "n-type-units", "type": "natural_language", "kind": "type", "query": "units metre and foot", "expected": ["unit_enum"]},
+        {"id": "n-type-lead", "type": "natural_language", "kind": "type", "query": "a lead circle and the rest", "expected": ["pair"]},
+        {"id": "c-type-interface", "type": "code_sketch", "kind": "type", "query": "export interface Shape { area(): number; }", "expected": ["shape"]},
+        {"id": "c-type-alias", "type": "code_sketch", "kind": "type", "query": "export type Scale = number;", "expected": ["scale"]}
       ]
     }
   ],

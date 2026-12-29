@@ -10,6 +10,9 @@ use std::sync::LazyLock;
 
 use rayon::prelude::*;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+use super::tokenize::tokenize;
 
 /// Metadata for an indexed document.
 #[derive(Debug, Clone)]
@@ -27,6 +30,28 @@ pub struct DocMeta {
     pub end_line: u32,
     pub cyclomatic_complexity: Option<u32>,
     pub cognitive_complexity: Option<u32>,
+    /// The definition is test code. See `crate::index::test_code`.
+    pub is_test: bool,
+}
+
+/// The terms that a search compares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchBasis {
+    /// Each full word: `DoubledReal` is one word.
+    Words,
+    /// Each part of an identifier, and the full identifier: `DoubledReal` has
+    /// `doubled`, `real`, and `doubledreal`. See [`super::tokenize`].
+    IdentifierParts,
+}
+
+impl MatchBasis {
+    fn words_of(self, text: &str) -> Vec<Cow<'_, str>> {
+        match self {
+            Self::Words => words_of(text),
+            Self::IdentifierParts => tokenize(text).into_iter().map(Cow::Owned).collect(),
+        }
+    }
 }
 
 /// Sparse vector: parallel arrays of column indices and values.
@@ -72,6 +97,7 @@ type TermKey = (u32, u32);
 
 /// TF-IDF engine. Fits a vocabulary from a corpus, then supports search queries.
 pub struct TfidfEngine {
+    basis: MatchBasis,
     /// Each word of the corpus, in byte order. The position is the word number.
     words: Vec<String>,
     /// Each term of the corpus, in the order of the keys, with its column.
@@ -85,15 +111,22 @@ pub struct TfidfEngine {
 }
 
 impl TfidfEngine {
+    /// Build a TF-IDF engine that compares full words.
+    pub fn fit(docs: &[(String, DocMeta)]) -> Self {
+        Self::fit_by(MatchBasis::Words, docs)
+    }
+
     /// Build a TF-IDF engine from a corpus of (text, metadata) pairs.
     ///
     /// The vocabulary has each term of the corpus. A term that only one
     /// document has, such as the name of a function, selects that document.
-    pub fn fit(docs: &[(String, DocMeta)]) -> Self {
+    pub fn fit_by(basis: MatchBasis, docs: &[(String, DocMeta)]) -> Self {
         let n = docs.len() as f32;
 
-        let doc_words: Vec<Vec<Cow<'_, str>>> =
-            docs.par_iter().map(|(text, _)| words_of(text)).collect();
+        let doc_words: Vec<Vec<Cow<'_, str>>> = docs
+            .par_iter()
+            .map(|(text, _)| basis.words_of(text))
+            .collect();
         let mut words: Vec<&str> = doc_words
             .par_iter()
             .fold(HashSet::new, |mut seen: HashSet<&str>, words| {
@@ -158,6 +191,7 @@ impl TfidfEngine {
         }
 
         let mut engine = Self {
+            basis,
             words: words.into_iter().map(str::to_string).collect(),
             terms,
             first_terms,
@@ -213,7 +247,9 @@ impl TfidfEngine {
 
     /// The vector of a query.
     fn query_vector(&self, query: &str) -> SparseVec {
-        let numbers: Vec<Option<u32>> = words_of(query)
+        let numbers: Vec<Option<u32>> = self
+            .basis
+            .words_of(query)
             .iter()
             .map(|word| {
                 let position = self
@@ -224,6 +260,11 @@ impl TfidfEngine {
             })
             .collect();
         self.vector(&count_equal(term_keys(&numbers)))
+    }
+
+    /// True if a document has a term of the query.
+    pub fn has_term_of(&self, query: &str) -> bool {
+        !self.query_vector(query).indices.is_empty()
     }
 
     /// A total order for two hits: the higher score first, then the file, the
@@ -345,6 +386,25 @@ fn count_equal_sorted(keys: &[TermKey]) -> Vec<(TermKey, u32)> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_part_of_an_identifier_is_a_term_only_by_identifier_parts() {
+        let docs = [
+            ("doubledReal(value)".to_string(), make_meta("doubledReal")),
+            ("other_name(value)".to_string(), make_meta("other_name")),
+        ];
+        let words = TfidfEngine::fit(&docs);
+        let parts = TfidfEngine::fit_by(MatchBasis::IdentifierParts, &docs);
+        assert!(!words.has_term_of("real"));
+        assert!(words.search("real", 10).is_empty());
+        assert!(words.has_term_of("doubledreal"));
+        assert!(parts.has_term_of("real"));
+        let found = parts.search("real", 10);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0.symbol_name, "doubledReal");
+        assert!(!parts.has_term_of("absent"));
+        assert!(!parts.has_term_of(""));
+    }
+
     fn make_meta(name: &str) -> DocMeta {
         DocMeta {
             file_path: "test.rs".to_string(),
@@ -357,6 +417,7 @@ mod tests {
             end_line: 5,
             cyclomatic_complexity: None,
             cognitive_complexity: None,
+            is_test: false,
         }
     }
 

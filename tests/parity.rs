@@ -88,7 +88,10 @@ const MIRRORS: &[Mirror] = &[
     mirror("search", &["search", "query", "helper"])
         .not_paged()
         .arguments(r#"{"query": "helper"}"#)
-        .option(&["--min-score", "0"], r#"{"min_score": 0}"#),
+        .option(
+            &["--exclude-tests", "--max-complexity", "3"],
+            r#"{"exclude_tests": true, "max_complexity": 3}"#,
+        ),
     // `same_file` removes the imported callees of `run`.
     mirror("get_symbol", &["symbol", "run"])
         .arguments(r#"{"name": "run"}"#)
@@ -295,7 +298,8 @@ fn merged(base: &str, extra: &str) -> Value {
 
 /// Runs each mirror on the two sides and gives the differences.
 fn compare_all(repository: &Path, label: &str) -> Vec<String> {
-    // `search query` reads the index that `search index` writes.
+    // A search makes the directory `.omen`, and `diff` does not read the
+    // hotspots of a working tree that has a new file. Thus the index is first.
     let index = omen(repository)
         .args(["search", "index"])
         .output()
@@ -559,6 +563,8 @@ const PARAMETER_FLAGS: &[((&str, &str), &str)] = &[
     (("search", "top_k"), "top"),
     (("search", "min_score"), "min_score"),
     (("search", "files"), "files"),
+    (("search", "kind"), "kind"),
+    (("search", "max_complexity"), "max_complexity"),
     (("search", "include_projects"), "include_project"),
     (("get_symbol", "name"), "name"),
     // The flag is the opposite of the parameter.
@@ -619,10 +625,6 @@ const MCP_ONLY: &[((&str, &str), &str)] = &[
     (
         ("score", "offset"),
         "The `score` command has no `--offset` flag.",
-    ),
-    (
-        ("search", "max_complexity"),
-        "The `search query` command has no complexity filter.",
     ),
     (("get_symbol", "compact"), TABLE_ENCODING),
     (("impact", "compact"), TABLE_ENCODING),
