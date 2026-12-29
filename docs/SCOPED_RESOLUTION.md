@@ -276,6 +276,8 @@ interface of the repository that has the name of the method.
   repository, the member is only a candidate, because the parent class can have
   the name too. Java `Outer.this.name()` is a call on the object of `Outer`. A
   nested Ruby class does not get the methods of the class around it.
+- The parameters of a callback in C and C++ are names of the callback. `code` in
+  `void on(void (*done)(int code))` does not hide a function `code` in `on`.
 - PHP does not compare the case of the names of functions, methods, and types.
   A name with the same case comes first. Two definitions whose names differ
   only in case give candidates and no edge.
@@ -320,6 +322,8 @@ interface of the repository that has the name of the method.
   the call is ambiguous.
 - The type of a C and C++ parameter has the pointer, reference, and array marks
   of its declarator. Thus `pick(pointer)` selects `pick<int *>` and not `pick<int>`.
+  The names of the parameters of a callback are not a part of its type:
+  `void on(void (*done)(int code))` declares `void on(void (*)(int)) {}`.
 
 ### Limits
 

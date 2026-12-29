@@ -599,7 +599,8 @@ pub fn parameter_list(parameters: Node<'_>, source: &[u8]) -> ParameterList {
                 declared.map_or("", text_of).to_string()
             }
             _ if node.child_by_field_name("declarator").is_some() => {
-                lang::c::full_type(node, node.child_by_field_name("declarator"), source)
+                let declarator = node.child_by_field_name("declarator");
+                lang::c::DeclaredType::of(node, source).full(declarator, source)
             }
             _ => node
                 .child_by_field_name("type")

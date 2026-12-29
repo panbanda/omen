@@ -6054,6 +6054,8 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod binding_tests;
+#[cfg(test)]
+mod static_tests;
 
 #[cfg(test)]
 mod false_edge_tests {
