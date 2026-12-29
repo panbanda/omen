@@ -922,3 +922,55 @@ fn test_a_python_module_is_not_a_function() {
         ["task", "task.task -> task.py#task"]
     );
 }
+
+/// C++ `::name` starts at the global scope, and `using scope::name;` in a
+/// block hides the name in the scopes around the block.
+#[test]
+fn test_a_cpp_name_of_the_global_scope_or_of_a_using_declaration() {
+    let source = "void close() {}\nnamespace a { void close() {} void swap() {} struct T { T() {} static void run() {} }; }\nnamespace n {\n  void close() {}\n  void swap() {}\n  struct F {\n    void close() {\n      ::close();\n      close();\n      ::a::close();\n      ::a::T::run();\n      ::open();\n      { using a::close; close(); }\n      { close(); using ::close; close(); }\n      close();\n    }\n    void swap() {\n      using std::swap;\n      swap();\n    }\n  };\n}\n";
+    assert_eq!(
+        edges(&[("a.cpp", source)], "a.cpp"),
+        [
+            "close -> a.cpp#close",
+            "close -> a.cpp#n.F.close",
+            "a::close -> a.cpp#a.close",
+            "a::T::run -> a.cpp#a.T.run",
+            "open",
+            "close -> a.cpp#a.close",
+            "close -> a.cpp#n.F.close",
+            "close -> a.cpp#close",
+            "close -> a.cpp#n.F.close",
+            "swap",
+        ]
+    );
+    // Two namespaces can have the same last name.
+    let two = "namespace a { void go() {} }\nnamespace b { namespace a { void go() {} } }\nnamespace a { void one() { ::a::go(); ::b::a::go(); ::a::go; } }\n";
+    assert_eq!(
+        edges(&[("a.cpp", two)], "a.cpp"),
+        ["a::go -> a.cpp#a.go", "b::a::go -> a.cpp#b.a.go"]
+    );
+    // The arguments can select a function of the repository.
+    let swap = calls(&[("a.cpp", source)], "a.cpp")
+        .pop()
+        .unwrap_or_default();
+    assert_eq!(swap, "swap Ambiguous NameOnly [a.cpp#a.swap, a.cpp#n.swap]");
+}
+
+/// A call in a subclass finds the members of the base that the import and the
+/// scope give, and not those of a nested type with the same name.
+#[test]
+fn test_a_member_of_the_base_that_is_in_scope() {
+    let python = [
+        (
+            "a.py",
+            "from base import Config\nclass App(Config):\n    def go(self): self.load()\nclass Model:\n    class Config:\n        def load(self): pass\n",
+        ),
+        ("base.py", "class Config:\n    def load(self): pass\n"),
+    ];
+    assert_eq!(edges(&python, "a.py"), ["self.load -> base.py#Config.load"]);
+    let java = "class Base { static class Handler { void hook() {} } }\nclass Handler { void hook() {} }\nclass Sub extends Base { static class Mine extends Handler { void go() { hook(); } } }\n";
+    assert_eq!(
+        edges(&[("A.java", java)], "A.java"),
+        ["hook -> A.java#Base.Handler.hook"]
+    );
+}

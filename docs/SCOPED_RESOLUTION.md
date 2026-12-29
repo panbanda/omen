@@ -267,6 +267,11 @@ interface of the repository that has the name of the method.
   structured binding. The name is visible only in its block.
 - An import in a function binds the name in that function. The nearest binding
   of a name gives the target.
+- C++ `::name()` starts at the global scope. It does not call a method or a
+  function of a namespace, and `::a::name()` needs the full path. C++
+  `using a::name;` in a function hides `name` in the scopes around its block.
+  When the repository does not have `a::name`, the functions with the name are
+  candidates without an edge, because the types of the arguments can select one.
 - Python `import a.b` binds the name `a`, the package. `a.run()` calls a function
   of `a/__init__.py`, and `a.b.run()` calls a function of the module. A module is
   not a function.
@@ -274,7 +279,8 @@ interface of the repository that has the name of the method.
 - In Java, C#, and C++, a bare call finds the member of the nearest type around
   it that has the name. When a type between them has a parent class outside the
   repository, the member is only a candidate, because the parent class can have
-  the name too. Java `Outer.this.name()` is a call on the object of `Outer`. A
+  the name too. A C++ member hides a function of the namespace around its type.
+  Java `Outer.this.name()` is a call on the object of `Outer`. A
   nested Ruby class does not get the methods of the class around it.
 - PHP does not compare the case of the names of functions, methods, and types.
   A name with the same case comes first. Two definitions whose names differ
@@ -289,6 +295,40 @@ interface of the repository that has the name of the method.
   `value.(*Type).Run()`, and `static_cast<Type *>(value)->run()`.
 - `with Type() as name` gives the type that `__enter__` returns. When the method
   returns `self`, this is the type itself.
+
+### Base types
+
+The name of a base type gives a type in this order:
+
+1. The types of the scopes around the type that has the base clause, the
+   innermost scope first. A nested type of a different scope is not in scope.
+   Python code in a class does not see the names of the classes around it.
+2. In Java and C#, a scope that is a type also has the nested types that it
+   inherits. They come before the types of the next scope. `Sub.Handler` can
+   name `Base.Handler`. A nested type that the subclass cannot use, such as a
+   `private` one, is not inherited.
+3. The imports of the file.
+4. The other types that the file can see: the package or the namespace, the
+   wildcard imports, and the global usings of a C# project.
+
+A Python, JavaScript, or TypeScript class with the name of its base extends the
+class with that name before it, and not itself.
+
+When these rules give no type, a language without namespaces uses the types
+with the name.
+
+The global usings of a C# project are its `global using` directives and the
+`Using` items of its `.csproj` file and of the nearest `Directory.Build.props`
+file in the directory of the project or above it. `Remove` removes an item.
+Omen does not evaluate MSBuild, and it does not read:
+
+- An item with `Static` or `Alias`, because it does not give the types of a
+  namespace.
+- An item with a `Condition` on the item or on its group, and an item in
+  `Choose` or in `Target`.
+- A value with a property, a different item, or a wildcard.
+- The items that an `Import`, `Directory.Build.targets`, or `ImplicitUsings`
+  adds.
 
 ### Members of a type
 

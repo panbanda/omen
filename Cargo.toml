@@ -36,6 +36,9 @@ serde_json = { version = "1.0", features = ["float_roundtrip"] }
 toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
 figment = { version = "0.11", features = ["toml", "env"] }
 
+# XML of the C# project files
+quick-xml = "0.43"
+
 # Unicode normalization for the identifier tokenizer. gix already depends on it.
 unicode-normalization = "0.1.25"
 

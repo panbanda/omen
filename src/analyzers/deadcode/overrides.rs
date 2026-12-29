@@ -8,7 +8,7 @@
 //! A supertype can be more than one type of the repository. Each of them
 //! counts, because a method that can run is not dead.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use petgraph::graph::{DiGraph, NodeIndex};
 
@@ -254,6 +254,22 @@ fn calls_its_subtypes(facts: &FileSymbols, text: &str) -> bool {
     }
 }
 
+/// How a call of a method of one supertype can run the method that a
+/// different supertype of the same type gives.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Siblings {
+    /// C++ has no such call, and each Ruby method with the name is a
+    /// candidate of a call.
+    #[default]
+    None,
+    /// The method of an earlier supertype runs: the order of the bases of a
+    /// Python class, and a class before an interface.
+    Earlier,
+    /// Each one can run: the method of a PHP trait comes before the method
+    /// of the base class, but not when the method of the trait is abstract.
+    Each,
+}
+
 /// A type of the hierarchy. The parts of one class are one type.
 #[derive(Default)]
 struct Type {
@@ -262,6 +278,7 @@ struct Type {
     /// A type outside the repository can call the methods of the type.
     outside: bool,
     is_interface: bool,
+    siblings: Siblings,
     slots: Vec<usize>,
 }
 
@@ -273,7 +290,7 @@ struct Slot {
     keys: Vec<SharedStr>,
 }
 
-/// The overrides of one member in the subtypes of a group of types.
+/// The methods of one member that a call can run.
 #[derive(Default)]
 struct Hub {
     slots: Vec<usize>,
@@ -346,6 +363,12 @@ impl Overrides {
         &self.exported
     }
 
+    fn new_hub(&mut self, hubs: Vec<usize>) -> usize {
+        let slots = Vec::new();
+        self.hubs.push(Hub { slots, hubs });
+        self.hubs.len() - 1
+    }
+
     /// Adds the methods that the call of the slot runs, one time each.
     fn follow(&self, slot: usize, seen_hubs: &mut [bool], mut found: impl FnMut(usize)) {
         let mut pending = self.hubs_of_slot[slot].clone();
@@ -360,18 +383,24 @@ impl Overrides {
 
     /// Removes the overrides of the C++ functions that are not virtual. A
     /// function that overrides a virtual function is virtual without a keyword.
-    /// Only a virtual function can override a function of an outside type.
+    ///
+    /// Only a virtual function can override a function of an outside type. The
+    /// override needs no keyword, thus each `public` and `protected` function
+    /// of a subtype of an outside type can be one. A function that hides a
+    /// function of the repository that is not virtual is not one.
     fn read_virtual_functions(&mut self, files: &[FileSymbols], types: &[Type]) {
         let mut is_virtual = vec![false; self.slots.len()];
+        let mut is_open = vec![false; self.slots.len()];
         let mut pending = Vec::new();
-        for symbol in files
+        for (symbol, link) in files
             .iter()
             .filter(|facts| facts.language == Language::Cpp)
-            .flat_map(|facts| &facts.symbols)
+            .flat_map(|facts| facts.symbols.iter().zip(&facts.link_facts))
         {
             let Some(slot) = self.slot_of_key.get(&symbol.key) else {
                 continue;
             };
+            is_open[*slot] |= link.open_member;
             let marked = ["virtual", "override", "final"]
                 .iter()
                 .any(|word| has_word(symbol, word));
@@ -387,13 +416,37 @@ impl Overrides {
                 }
             });
         }
+        let is_cpp = |slot: &Slot| slot.language == Language::Cpp;
+        let mut has_base = vec![false; self.slots.len()];
+        let mut seen_hubs = vec![false; self.hubs.len()];
+        for slot in (0..self.slots.len()).filter(|slot| is_cpp(&self.slots[*slot])) {
+            self.follow(slot, &mut seen_hubs, |other| has_base[other] = true);
+        }
+        let mut is_reached = is_virtual.clone();
+        let mut pending: Vec<usize> = Vec::new();
         for (position, slot) in self.slots.iter().enumerate() {
-            if slot.language != Language::Cpp {
+            let is_first = is_open[position] && !has_base[position] && !is_virtual[position];
+            if is_cpp(slot) && is_first && types[slot.owner].outside {
+                is_reached[position] = true;
+                pending.push(position);
+            }
+        }
+        let mut seen_hubs = vec![false; self.hubs.len()];
+        while let Some(slot) = pending.pop() {
+            self.follow(slot, &mut seen_hubs, |other| {
+                if !std::mem::replace(&mut is_reached[other], true) {
+                    pending.push(other);
+                }
+            });
+        }
+        for (position, slot) in self.slots.iter().enumerate() {
+            if !is_cpp(slot) {
                 continue;
             }
             if !is_virtual[position] {
                 self.hubs_of_slot[position].clear();
-            } else if types[slot.owner].outside {
+            }
+            if is_reached[position] && types[slot.owner].outside {
                 self.outside.extend(slot.keys.iter().cloned());
             }
         }
@@ -465,6 +518,11 @@ impl<'a> Builder<'a> {
                     builder.types.push(Type::default());
                 }
                 builder.types[found].is_interface |= symbol.kind == SymbolKind::Interface;
+                builder.types[found].siblings = match facts.language {
+                    Language::Php => Siblings::Each,
+                    Language::Cpp | Language::Ruby => Siblings::None,
+                    _ => Siblings::Earlier,
+                };
                 of_symbol[position] = Some(found);
                 if facts.language == Language::Cpp {
                     let path = facts.link_facts[position]
@@ -643,8 +701,15 @@ impl<'a> Builder<'a> {
                     ImportTarget::External | ImportTarget::Unresolved
                 )
         });
-        let in_file =
-            qualifier.is_none() && self.by_name_in_file.contains_key(&(file, name.as_str()));
+        // A type of the file with the name of an import is in a namespace or
+        // in a function, thus the name can be the import.
+        let is_imported = facts
+            .imports
+            .iter()
+            .any(|binding| binding.local_name.as_deref() == Some(first));
+        let in_file = qualifier.is_none()
+            && !is_imported
+            && self.by_name_in_file.contains_key(&(file, name.as_str()));
         let query = (in_file.then_some(file), group, name);
         let list = match self.named_lists.get(&query) {
             Some(list) => *list,
@@ -829,7 +894,14 @@ impl<'a> Builder<'a> {
             groups_above.push(next);
         }
         overrides.hubs_of_slot = vec![Vec::new(); overrides.slots.len()];
-        let mut hub_of: HashMap<(usize, usize), usize> = HashMap::new();
+        let mut links = Links {
+            types: &self.types,
+            types_of_group,
+            groups_above,
+            definers,
+            hub_of: HashMap::new(),
+            given_by: HashMap::new(),
+        };
         for slot in 0..overrides.slots.len() {
             let member = overrides.slots[slot].member;
             if uses[&member] < 2 {
@@ -842,40 +914,209 @@ impl<'a> Builder<'a> {
                 .collect();
             starts.sort_unstable();
             starts.dedup();
-            // Each entry is a group and the hub or the method below it.
-            let mut pending: Vec<(usize, Option<usize>)> =
-                starts.into_iter().map(|group| (group, None)).collect();
-            while let Some((group, below)) = pending.pop() {
-                let next = overrides.hubs.len();
-                let hub = *hub_of.entry((group, member)).or_insert(next);
-                if hub == next {
-                    overrides.hubs.push(Hub::default());
-                    let found = definers
-                        .get(&(group, member))
-                        .map_or(&[][..], Vec::as_slice);
-                    for definer in found {
-                        // A C# method of a class needs the keyword `override`,
-                        // and a method with it is an entry point.
-                        let owner = &self.types[overrides.slots[*definer].owner];
-                        let is_csharp = overrides.slots[*definer].language == Language::CSharp;
-                        if !is_csharp || owner.is_interface {
-                            overrides.hubs_of_slot[*definer].push(hub);
+            links.climb(overrides, &starts, member, Below::Slot(slot));
+        }
+        self.link_siblings(overrides, &mut links, &group_of_list);
+    }
+
+    /// Links the methods with one name that different supertypes of one type
+    /// give, as a Python mixin and a base class do. No supertype is above the
+    /// other one, thus `link` does not find these methods.
+    fn link_siblings(
+        &self,
+        overrides: &mut Overrides,
+        links: &mut Links<'_>,
+        group_of_list: &[usize],
+    ) {
+        // The types by the groups of their supertypes. Two types with the same
+        // supertypes have the same links.
+        let mut families: BTreeMap<(Siblings, Vec<usize>), Vec<usize>> = BTreeMap::new();
+        for (position, found) in self.types.iter().enumerate() {
+            if found.siblings == Siblings::None || found.supertypes.len() < 2 {
+                continue;
+            }
+            // A class comes before an interface. The sort keeps the order of
+            // the source.
+            let mut lists: Vec<&usize> = found
+                .supertypes
+                .iter()
+                .filter(|list| !self.lists[**list].is_empty())
+                .collect();
+            lists.sort_by_key(|list| {
+                let mut types = self.lists[**list].iter();
+                types.all(|found| self.types[*found].is_interface)
+            });
+            let mut seen = HashSet::new();
+            let mut groups: Vec<usize> = lists.iter().map(|list| group_of_list[**list]).collect();
+            groups.retain(|group| seen.insert(*group));
+            if groups.len() > 1 {
+                let family = families.entry((found.siblings, groups)).or_default();
+                family.push(position);
+            }
+        }
+        for ((siblings, groups), types) in families {
+            // A method that the type itself defines runs in place of the
+            // methods of its supertypes.
+            let mut own: HashMap<usize, usize> = HashMap::new();
+            for slot in types.iter().flat_map(|found| &self.types[*found].slots) {
+                *own.entry(overrides.slots[*slot].member).or_default() += 1;
+            }
+            for member in links.shared_members(overrides, &groups) {
+                if own.get(&member) == Some(&types.len()) {
+                    continue;
+                }
+                match siblings {
+                    Siblings::None => {}
+                    Siblings::Each => {
+                        let hubs = groups
+                            .iter()
+                            .map(|group| links.methods_of(overrides, *group, member))
+                            .collect();
+                        let joined = overrides.new_hub(hubs);
+                        links.climb(overrides, &groups, member, Below::Hub(joined));
+                    }
+                    Siblings::Earlier => {
+                        let mut earlier = links.methods_of(overrides, groups[0], member);
+                        for group in &groups[1..] {
+                            let start = std::slice::from_ref(group);
+                            links.climb(overrides, start, member, Below::Hub(earlier));
+                            let own = links.methods_of(overrides, *group, member);
+                            earlier = overrides.new_hub(vec![earlier, own]);
                         }
                     }
-                    // The method of the one type of the group has the
-                    // methods above it as its own base.
-                    let is_complete = types_of_group[group].len() == 1 && !found.is_empty();
-                    if !is_complete {
-                        let above = groups_above[group].iter();
-                        pending.extend(above.map(|other| (*other, Some(hub))));
-                    }
-                }
-                match below {
-                    None => overrides.hubs[hub].slots.push(slot),
-                    Some(below) => overrides.hubs[hub].hubs.push(below),
                 }
             }
         }
+    }
+}
+
+/// What a search up the hierarchy adds to the hubs that it visits.
+#[derive(Clone, Copy)]
+enum Below {
+    Slot(usize),
+    Hub(usize),
+}
+
+/// The groups of the lists of supertypes, and the hubs that the links use.
+struct Links<'t> {
+    types: &'t [Type],
+    types_of_group: Vec<Vec<usize>>,
+    groups_above: Vec<Vec<usize>>,
+    /// The methods of a member name that the types of a group define, when a
+    /// different type has the name too.
+    definers: HashMap<(usize, usize), Vec<usize>>,
+    /// The hub with the overrides below each group, by the member.
+    hub_of: HashMap<(usize, usize), usize>,
+    /// The hub with the methods that each group gives, by the member.
+    given_by: HashMap<(usize, usize), usize>,
+}
+
+impl Links<'_> {
+    fn definers(&self, group: usize, member: usize) -> &[usize] {
+        let found = self.definers.get(&(group, member));
+        found.map_or(&[][..], Vec::as_slice)
+    }
+
+    /// The one type of the group defines the member, thus the methods above
+    /// it are the bases of that method only.
+    fn is_complete(&self, group: usize, member: usize) -> bool {
+        self.types_of_group[group].len() == 1 && !self.definers(group, member).is_empty()
+    }
+
+    /// Adds `below` to the overrides of the member in the groups `starts` and
+    /// above them.
+    fn climb(&mut self, overrides: &mut Overrides, starts: &[usize], member: usize, below: Below) {
+        let mut pending: Vec<(usize, Below)> = starts.iter().map(|group| (*group, below)).collect();
+        while let Some((group, below)) = pending.pop() {
+            let next = overrides.hubs.len();
+            let hub = *self.hub_of.entry((group, member)).or_insert(next);
+            if hub == next {
+                overrides.new_hub(Vec::new());
+                for definer in self.definers(group, member) {
+                    // A C# method of a class needs the keyword `override`,
+                    // and a method with it is an entry point.
+                    let owner = &self.types[overrides.slots[*definer].owner];
+                    let is_csharp = overrides.slots[*definer].language == Language::CSharp;
+                    if !is_csharp || owner.is_interface {
+                        overrides.hubs_of_slot[*definer].push(hub);
+                    }
+                }
+                if !self.is_complete(group, member) {
+                    let above = self.groups_above[group].iter();
+                    pending.extend(above.map(|other| (*other, Below::Hub(hub))));
+                }
+            }
+            match below {
+                Below::Slot(slot) => overrides.hubs[hub].slots.push(slot),
+                Below::Hub(below) => overrides.hubs[hub].hubs.push(below),
+            }
+        }
+    }
+
+    /// The hub with the methods of the member that the types of the group
+    /// define or inherit.
+    fn methods_of(&mut self, overrides: &mut Overrides, group: usize, member: usize) -> usize {
+        let mut pending = Vec::new();
+        let mut hub_for = |group: usize, overrides: &mut Overrides, pending: &mut Vec<_>| {
+            *self.given_by.entry((group, member)).or_insert_with(|| {
+                let hub = overrides.new_hub(Vec::new());
+                pending.push((group, hub));
+                hub
+            })
+        };
+        let found = hub_for(group, overrides, &mut pending);
+        let mut visited = Vec::new();
+        while let Some((group, hub)) = pending.pop() {
+            visited.push((group, hub));
+            let complete = self.types_of_group[group].len() == 1
+                && self.definers.contains_key(&(group, member));
+            if complete {
+                continue;
+            }
+            for above in &self.groups_above[group] {
+                let above = hub_for(*above, overrides, &mut pending);
+                overrides.hubs[hub].hubs.push(above);
+            }
+        }
+        for (group, hub) in visited {
+            let methods = self.definers(group, member);
+            overrides.hubs[hub].slots.extend_from_slice(methods);
+        }
+        found
+    }
+
+    /// The members that the types of two or more of the groups can define or
+    /// inherit. The result can have a member of only one group.
+    ///
+    /// The search reads the groups above each start in turn. It stops when
+    /// one start is left, because each shared member is then in the result.
+    /// Thus a large hierarchy with a small mixin has the cost of the mixin.
+    fn shared_members(&self, overrides: &Overrides, starts: &[usize]) -> Vec<usize> {
+        let mut searches: Vec<(Vec<usize>, HashSet<usize>)> = starts
+            .iter()
+            .map(|group| (vec![*group], HashSet::from([*group])))
+            .collect();
+        let mut members = BTreeSet::new();
+        while searches.len() > 1 {
+            for (pending, seen) in &mut searches {
+                let Some(group) = pending.pop() else {
+                    continue;
+                };
+                for slot in self.types_of_group[group]
+                    .iter()
+                    .flat_map(|found| &self.types[*found].slots)
+                {
+                    let member = overrides.slots[*slot].member;
+                    if self.definers.contains_key(&(group, member)) {
+                        members.insert(member);
+                    }
+                }
+                let above = self.groups_above[group].iter().copied();
+                pending.extend(above.filter(|other| seen.insert(*other)));
+            }
+            searches.retain(|(pending, _)| !pending.is_empty());
+        }
+        members.into_iter().collect()
     }
 }
 
@@ -1230,6 +1471,185 @@ mod tests {
         ]);
     }
 
+    /// The body of a class can name a nested type that the class inherits.
+    #[test]
+    fn test_a_method_of_a_subtype_of_an_inherited_nested_type_is_alive() {
+        check(&[
+            (
+                &[(
+                    "A.java",
+                    "class Base { static class Handler { void hook() {} void idle() {} } static void drive(Handler h) { h.hook(); } }\nclass Sub extends Base {\n  static class Mine extends Handler { void hook() {} void idle() {} }\n  static class Qual extends Base.Handler { void hook() {} }\n  public static void main(String[] a) { drive(new Mine()); drive(new Qual()); }\n}\n",
+                )],
+                &["idle", "idle"],
+            ),
+            (
+                &[(
+                    "a.cs",
+                    "class Base { public interface Handler { void Hook(); } public static void Drive(Handler h) { h.Hook(); } }\nclass Sub : Base {\n  class Mine : Handler { void Hook() {} void Idle() {} }\n  static void Main(string[] a) { Drive(new Mine()); }\n}\n",
+                )],
+                &["Idle"],
+            ),
+        ]);
+    }
+
+    /// The nested type with the name of the base is not in scope at the base
+    /// clause, and the import is.
+    #[test]
+    fn test_a_nested_type_that_is_not_in_scope_is_not_the_base() {
+        check(&[
+            (
+                &[
+                    (
+                        "a.py",
+                        "from base import Config\nclass App(Config):\n    def _read(self): return _parse()\ndef _parse(): return 1\nclass Model:\n    class Config:\n        pass\nApp().load()\n",
+                    ),
+                    (
+                        "base.py",
+                        "class Config:\n    def load(self): return self._read()\n    def _read(self): return 0\n    def _idle(self): return 0\n",
+                    ),
+                ],
+                &["_idle"],
+            ),
+            (
+                &[
+                    (
+                        "x/Builder.java",
+                        "package x;\npublic class Builder { public void go() { build(); } protected void build() {} void idle() {} }\n",
+                    ),
+                    (
+                        "y/K.java",
+                        "package y;\nimport x.Builder;\nclass K extends Builder { protected void build() { hid(); } private void hid() {} public static void main(String[] a) { new K().go(); } }\nclass Other { static class Builder {} }\n",
+                    ),
+                ],
+                &["idle"],
+            ),
+            (
+                &[
+                    (
+                        "a.ts",
+                        "import { Base } from './b';\nclass K extends Base { protected step() { hid(); } }\nfunction hid() {}\nnamespace N { class Base {} }\nnew K().run();\n",
+                    ),
+                    (
+                        "b.ts",
+                        "export class Base { run() { this.step(); } protected step() {} private idle() {} }\n",
+                    ),
+                ],
+                &["idle"],
+            ),
+        ]);
+    }
+
+    /// Two supertypes of one type have no relation. The method of one of them
+    /// runs for a call of the method of the other one.
+    #[test]
+    fn test_a_mixin_or_a_trait_gives_the_method_of_a_base() {
+        let python = |bases: &str| {
+            format!("class Base:\n    def _step(self): raise NotImplementedError\n    def run(self): self._step()\n    def _idle(self): pass\nclass Low(Base):\n    pass\nclass Root:\n    def _step(self): return self._deep()\n    def _deep(self): pass\n    def _idle(self): pass\nclass Mixin(Root):\n    pass\nclass C({bases}):\n    pass\nC().run()\n")
+        };
+        let mixin_first = python("Mixin, Low");
+        let base_first = python("Low, Mixin");
+        check(&[
+            (&[("a.py", &mixin_first)], &["_idle", "_idle"]),
+            // The method of the base comes first, thus the mixin has no use.
+            (
+                &[("a.py", &base_first)],
+                &["_deep", "_idle", "_idle", "_step"],
+            ),
+            // The class has its own method.
+            (
+                &[(
+                    "a.py",
+                    "class Base:\n    def _step(self): pass\n    def run(self): self._step()\nclass Mixin:\n    def _step(self): pass\nclass C(Mixin, Base):\n    def _step(self): pass\nC().run()\n",
+                )],
+                &["_step"],
+            ),
+            // No type has both supertypes.
+            (
+                &[(
+                    "a.py",
+                    "class Base:\n    def _step(self): pass\n    def run(self): self._step()\nclass Mixin:\n    def _step(self): pass\nclass C(Base): pass\nclass D(Mixin): pass\nC().run()\nD()\n",
+                )],
+                &["_step"],
+            ),
+            (
+                &[(
+                    "a.php",
+                    "<?php\nabstract class Base { public function run() { return $this->step(); } abstract protected function step(); protected function idle() {} }\ntrait Steps { protected function step() { return $this->deep(); } private function deep() {} protected function idle() {} }\nclass A extends Base { use Steps; }\n(new A())->run();\n",
+                )],
+                &["idle", "idle"],
+            ),
+            // The trait has the call, and the base class has the method.
+            (
+                &[(
+                    "a.php",
+                    "<?php\ntrait Runs { public function run() { return $this->step(); } abstract protected function step(); }\nclass Base { protected function step() {} protected function idle() {} }\nclass A extends Base { use Runs; }\n(new A())->run();\n",
+                )],
+                &["idle"],
+            ),
+            // The method of a base class implements the method of an interface.
+            (
+                &[(
+                    "A.java",
+                    "interface Step { void step(); }\nclass Base { public void step() { deep(); } void deep() {} public void idle() {} }\nclass C extends Base implements Step {}\nclass M { public static void main(String[] a) { Step s = new C(); s.step(); } }\n",
+                )],
+                &["idle"],
+            ),
+            (
+                &[(
+                    "a.ts",
+                    "interface Step { step(): void }\nclass Base { step() { this.deep(); } deep() {} idle() {} }\nclass C extends Base implements Step {}\nconst s: Step = new C();\ns.step();\n",
+                )],
+                &["idle"],
+            ),
+            (
+                &[(
+                    "A.cs",
+                    "interface IStep { void Step(); }\nclass Base { public void Step() { Deep(); } void Deep() {} void Idle() {} }\nclass C : Base, IStep {}\nclass M { static void Main() { IStep s = new C(); s.Step(); } }\n",
+                )],
+                &["Idle"],
+            ),
+            (
+                &[(
+                    "a.rb",
+                    "module Steps\n  private\n\n  def step\n    deep\n  end\n  def deep; end\nend\nclass Base\n  def run\n    step\n  end\n\n  private\n\n  def step; end\nend\nclass A < Base\n  prepend Steps\nend\nA.new.run\n",
+                )],
+                &[],
+            ),
+        ]);
+    }
+
+    /// The override of a virtual function needs no keyword, and the outside
+    /// base can have a virtual function with each name.
+    #[test]
+    fn test_a_cpp_function_without_a_keyword_can_override_an_outside_function() {
+        check(&[
+            (
+                &[(
+                    "w.cpp",
+                    "#include <QWidget>\nclass W : public QWidget {\n  void hid() {}\npublic:\n  W() {}\n  static void make() {}\nprotected:\n  void paintEvent(int *e) { draw(); }\n  void sizeEvent(int e);\nprivate:\n  void draw() {}\n  void rest() {}\n};\nvoid W::sizeEvent(int e) {}\nint main() { W w; }\n",
+                )],
+                &["hid", "make", "rest"],
+            ),
+            // The function of the repository is not virtual, thus the function
+            // of the subclass is a different function.
+            (
+                &[(
+                    "w.cpp",
+                    "struct Own { int area() { return 1; } };\nstruct W : Own, QWidget { int area() { return 2; } int size() { return 3; } };\nint main() { W w; Own o; return o.area(); }\n",
+                )],
+                &["area"],
+            ),
+            // A class without an outside base.
+            (
+                &[(
+                    "w.cpp",
+                    "class Own {};\nclass W : public Own { public: void paintEvent(int *e) {} };\nint main() { W w; }\n",
+                )],
+                &["paintEvent"],
+            ),
+        ]);
+    }
+
     /// The short names of a bundle make a cycle: each `t` can be the base of
     /// each `e`, and each `e` can be the base of each `t`.
     #[test]
@@ -1255,13 +1675,44 @@ mod tests {
             format!("class C0 {{ a() {{ this.b(); }} b() {{}} }}\n{types}new C{size}().a();\n")
         };
         let bundle = |size: usize| module.repeat(size);
-        let cases: [(&str, &(dyn Fn(usize) -> String + Sync)); 2] =
-            [("bundle", &bundle), ("chain", &chain)];
-        for (label, source) in cases {
+        // Each class of the chain has the same small interface.
+        let siblings = |size: usize| -> String {
+            let next = |at: usize| format!("class C{} extends C{at} implements I {{}}\n", at + 1);
+            let types: String = (0..size).map(next).collect();
+            format!("interface I {{ a(): void; b(): void }}\nclass C0 {{ a() {{}} b() {{}} }}\n{types}new C{size}().a();\n")
+        };
+        // Each scope has its own base with the same name.
+        let scopes = |size: usize| -> String {
+            let next = |at: usize| {
+                format!(
+                    "namespace n{at} {{ class t {{ void a() {{}} }}; class e : public t {{}}; }}\n"
+                )
+            };
+            (0..size).map(next).collect()
+        };
+        // Each class of the chain inherits the nested type of the class before it.
+        let nested = |size: usize| -> String {
+            let next = |at: usize| {
+                format!("class C{} extends C{at} {{ static class H{} extends H{at} {{ void a() {{}} }} static class L{at} extends Low {{}} }}\n", at + 1, at + 1)
+            };
+            let types: String = (0..size).map(next).collect();
+            format!(
+                "class C0 {{ static class Low {{}} static class H0 {{ void a() {{}} }} }}\n{types}"
+            )
+        };
+        type Source<'a> = &'a (dyn Fn(usize) -> String + Sync);
+        let cases: [(&str, &str, Source<'_>); 5] = [
+            ("bundle", "a.js", &bundle),
+            ("chain", "a.js", &chain),
+            ("siblings", "a.ts", &siblings),
+            ("scopes", "a.cpp", &scopes),
+            ("nested", "A.java", &nested),
+        ];
+        for (label, file, source) in cases {
             crate::index::timing::assert_scales_linearly(label, 1_000, |size| {
                 let text = source(size);
                 let started = crate::index::timing::Stopwatch::start();
-                dead_names(&[("a.js", &text)]);
+                dead_names(&[(file, &text)]);
                 started.elapsed()
             });
         }

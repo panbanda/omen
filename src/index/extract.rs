@@ -161,6 +161,10 @@ pub struct Draft<'tree> {
     /// A C# type declaration with `partial`. The other declarations with
     /// `partial` are parts of the same type.
     pub partial: bool,
+    /// A C++ member function that its class declares as `public` or
+    /// `protected`, without `static`. A definition outside the class does not
+    /// have this fact.
+    pub open_member: bool,
 }
 
 /// The method to which Ruby `alias` or PHP `use Trait { name as other; }`
@@ -241,6 +245,8 @@ pub struct LinkFacts {
     pub singleton: bool,
     /// See `Draft::partial`.
     pub partial: bool,
+    /// See `Draft::open_member`.
+    pub open_member: bool,
 }
 
 /// Facts of a reference that only the resolver uses.
@@ -281,6 +287,8 @@ pub struct ReferenceFacts {
     /// A function reference whose name is a variable. Only a function value
     /// that the variable holds is its candidate.
     pub variable: bool,
+    /// A C++ name that starts at the global scope, as `::close` does.
+    pub global: bool,
     /// What the call runs when its name is a Bash alias. The resolver
     /// resolves the name of the alias value in place of the name of the reference.
     pub alias: Option<crate::index::lang::bash::Alias>,
@@ -1211,6 +1219,8 @@ struct ValueSite {
     arrow: bool,
     via_closure: bool,
     variable: bool,
+    /// See `ReferenceFacts::global`.
+    global: bool,
 }
 
 /// The uses of a name as a value in one file, before the resolution.
@@ -1329,6 +1339,7 @@ impl ValueSites {
             arrow: site.arrow,
             nullable_target: false,
             variable: site.variable,
+            global: site.global,
             alias: None,
         };
         (reference, facts)
@@ -1637,6 +1648,7 @@ impl<'tree> Extractor<'_, 'tree> {
             self_wrapper: None,
             singleton: false,
             partial: false,
+            open_member: false,
             generated: None,
             alias_of: None,
         }
@@ -2716,6 +2728,7 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
             export_aliases,
             singleton: draft.singleton,
             partial: draft.partial,
+            open_member: draft.open_member,
         });
     }
     if parsed.language == Language::Rust {
@@ -2834,6 +2847,11 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
             }),
             nullable_target,
             variable: false,
+            global: parsed.language == Language::Cpp
+                && parsed
+                    .source
+                    .get(start_byte..)
+                    .is_some_and(|text| text.starts_with(b"::")),
             alias,
         });
     }
@@ -2965,6 +2983,11 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
             }),
             via_closure,
             variable: used.variable,
+            global: parsed.language == Language::Cpp
+                && parsed.source.get(start..).is_some_and(|text| {
+                    let name = text.strip_prefix(b"&").unwrap_or(text);
+                    name.trim_ascii_start().starts_with(b"::")
+                }),
         });
     }
     value_sites.sites.shrink_to_fit();

@@ -163,7 +163,12 @@ impl<'a> Resolver<'a> {
             if self.is_external_binding(binding) {
                 return Base::External(external_name(binding, &path, rest));
             }
-            return match self.types(name, qualifier.as_deref(), file).as_slice() {
+            let types = match &qualifier {
+                None => self.types_of_import(name, file),
+                Some(_) => None,
+            };
+            let types = types.unwrap_or_else(|| self.types(name, qualifier.as_deref(), file));
+            return match types.as_slice() {
                 [only] if self.symbol(*only).kind == SymbolKind::Class => Base::Repository(*only),
                 _ => Base::Unknown,
             };

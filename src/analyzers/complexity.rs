@@ -4193,6 +4193,11 @@ mod rule_tests {
                 &["f 1/1/0", "m 1/1/0"],
             ),
             (
+                "b.cpp",
+                "void f() { ::f(); }\nnamespace n { void k() { ::n::k(); } }\n",
+                &["f 1/1/0", "k 1/1/0"],
+            ),
+            (
                 "A.cs",
                 "class A { int F(int n) { return F(n); } void M() { this.M(); } }",
                 &["F 1/1/0", "M 1/1/0"],
@@ -4260,6 +4265,27 @@ mod rule_tests {
                 "a.php",
                 "<?php\nclass A extends B { function m() { parent::m(); } function n($o) { $o->n(); } }\n",
                 &["m 1/0/0", "n 1/0/0"],
+            ),
+            // An import, a declaration, or a path gives a different function.
+            (
+                "a.cpp",
+                "struct F { int fd; void close() { ::close(fd); } };\nstruct P { int a; void swap(P& o) { using std::swap; swap(a, o.a); } };\nnamespace n { void g() { ::g(); } }\nstruct Q { void go() { ::m::go(); } };\nnamespace w { struct E { void m() { if (a) { using ::m; m(); } } }; }\n",
+                &["close 1/0/0", "swap 1/0/0", "g 1/0/0", "go 1/0/0", "m 2/1/1"],
+            ),
+            (
+                "a.py",
+                "from app.cli import main\ndef main():\n    from app.cli import main\n    return main()\ndef m7():\n    import m7\n    return m7()\ndef m6():\n    from a import b as m6\n    return m6()\n",
+                &["main 1/0/0", "m7 1/0/0", "m6 1/0/0"],
+            ),
+            (
+                "a.rs",
+                "fn main2() { use other::main2; main2(); }\nfn main3() { use other::x as main3; main3(); }\n",
+                &["main2 1/0/0", "main3 1/0/0"],
+            ),
+            (
+                "a.js",
+                "function main4() { const { main4 } = require('x'); main4(); }\nasync function main5() { const { main5 } = await import('x'); main5(); }\n",
+                &["main4 1/0/0", "main5 1/0/0"],
             ),
             // The name in a comment, in a string, or as a value.
             (

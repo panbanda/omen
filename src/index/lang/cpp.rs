@@ -162,7 +162,7 @@ fn has_c_linkage(context: &Context<'_, '_>) -> bool {
 /// `a::B::run` gives `["a", "B"]` and the node of `run`.
 fn split_qualified_name<'tree>(
     mut name: Node<'tree>,
-    context: &Context<'_, 'tree>,
+    context: &Context<'_, '_>,
 ) -> (Vec<String>, Node<'tree>) {
     let mut scopes = Vec::new();
     while name.kind() == QUALIFIED_IDENTIFIER {
@@ -181,6 +181,34 @@ fn split_qualified_name<'tree>(
     (scopes, name)
 }
 
+/// The name that `using scope::name;` declares in a block of a function. It
+/// hides the name in the scopes around the block, also the members of the
+/// class. A declaration in a namespace or in a class does not.
+fn block_using(
+    declaration: Node<'_>,
+    target: Node<'_>,
+    context: &Context<'_, '_>,
+) -> Option<LocalName> {
+    if target.kind() != QUALIFIED_IDENTIFIER {
+        return None;
+    }
+    let block = context
+        .ancestors
+        .iter()
+        .rev()
+        .find(|found| {
+            let kind = found.kind();
+            kind == FIELD_DECLARATION_LIST || ALIAS_BLOCKS.contains(&kind)
+        })
+        .filter(|block| block.kind() == COMPOUND_STATEMENT)?;
+    let (scopes, name) = split_qualified_name(target, context);
+    Some(LocalName {
+        visible: Some(declaration.start_byte()..block.end_byte()),
+        using_scope: Some(scopes.join("::")),
+        ..LocalName::untyped(context.text(name))
+    })
+}
+
 /// The child of a class body that contains `node`.
 fn class_member<'tree>(
     node: Node<'tree>,
@@ -195,13 +223,23 @@ fn class_member<'tree>(
     Some(member)
 }
 
-/// The start byte and the visibility of each access specifier in a class body.
-struct AccessSections(Vec<(usize, bool)>);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Public,
+    Protected,
+    Private,
+}
+
+/// The start byte and the access of each access specifier in a class body.
+struct AccessSections(Vec<(usize, Access)>);
 
 /// The members of a `class` are private until an access specifier. The
 /// members of a `struct` or a `union` are public.
-fn is_public_member(member: Node<'_>, class: Node<'_>, context: &Context<'_, '_>) -> bool {
-    let default = class.kind() != CLASS_SPECIFIER;
+fn member_access(member: Node<'_>, class: Node<'_>, context: &Context<'_, '_>) -> Access {
+    let default = match class.kind() {
+        CLASS_SPECIFIER => Access::Private,
+        _ => Access::Public,
+    };
     let Some(body) = class.child_by_field_name("body") else {
         return default;
     };
@@ -211,14 +249,19 @@ fn is_public_member(member: Node<'_>, class: Node<'_>, context: &Context<'_, '_>
         Some(sections) => sections,
         None => {
             let mut cursor = body.walk();
-            let found: Vec<(usize, bool)> = body
+            let found: Vec<(usize, Access)> = body
                 .children(&mut cursor)
                 .filter(|child| child.kind() == ACCESS_SPECIFIER)
                 .map(|child| {
-                    (
-                        child.start_byte(),
-                        context.text(child).starts_with("public"),
-                    )
+                    let text = context.text(child);
+                    let access = if text.starts_with("public") {
+                        Access::Public
+                    } else if text.starts_with("protected") {
+                        Access::Protected
+                    } else {
+                        Access::Private
+                    };
+                    (child.start_byte(), access)
                 })
                 .collect();
             let sections = Rc::new(AccessSections(found));
@@ -707,8 +750,10 @@ impl LanguageSpec for Cpp {
             }
             USING_DECLARATION => {
                 let directive = context.text(node).starts_with("using namespace");
-                if let (true, Some(target)) = (directive, node.named_child(0)) {
-                    out.push(namespace("*".to_string(), target));
+                match node.named_child(0) {
+                    Some(target) if directive => out.push(namespace("*".to_string(), target)),
+                    Some(target) => out.extend(block_using(node, target, context)),
+                    None => {}
                 }
             }
             FOR_RANGE_LOOP => {
@@ -931,6 +976,18 @@ impl LanguageSpec for Cpp {
                 draft.kind = SymbolKind::Constructor;
             }
         }
+        if let Some(class) = context
+            .scopes
+            .last()
+            .filter(|scope| scope.role == ScopeRole::Type)
+        {
+            let holder = c::function_holder(node, context);
+            let member = class_member(holder, class.node, context);
+            draft.open_member = !c::has_storage_class(holder, "static", context)
+                && member.is_some_and(|member| {
+                    member_access(member, class.node, context) != Access::Private
+                });
+        }
         if draft.name_node.kind() == OPERATOR_CAST {
             match cast_name(draft.name_node, context) {
                 Some(name) => draft.name = name,
@@ -965,8 +1022,9 @@ impl LanguageSpec for Cpp {
         };
         match context.scopes.last() {
             Some(scope) if scope.role == ScopeRole::Type => {
-                let public = class_member(holder, scope.node, context)
-                    .is_some_and(|member| is_public_member(member, scope.node, context));
+                let public = class_member(holder, scope.node, context).is_some_and(|member| {
+                    member_access(member, scope.node, context) == Access::Public
+                });
                 if public {
                     scope.exported.clone()
                 } else {
