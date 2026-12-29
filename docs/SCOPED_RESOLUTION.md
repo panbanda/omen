@@ -311,6 +311,9 @@ The name of a base type gives a type in this order:
 4. The other types that the file can see: the package or the namespace, the
    wildcard imports, and the global usings of a C# project.
 
+A Python, JavaScript, or TypeScript class with the name of its base extends the
+class with that name before it, and not itself.
+
 When these rules give no type, a language without namespaces uses the types
 with the name.
 
