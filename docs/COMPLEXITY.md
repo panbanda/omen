@@ -39,11 +39,11 @@ The value is 1, and 1 more for each decision point:
   `if`, `unless`, `while`, `until`, and `rescue` are the same as the blocks.
 - Each loop, also the C++ range `for` and the Bash `for ((...))`. In Python,
   each `for` and each `if` of a comprehension.
-- Each `case` of a `switch` or a `match`, but not the default case. The guard of
-  a case adds nothing.
+- Each `case` of a `switch` or a `match`, but not the default case, which is also
+  the Java `case null, default`. The guard of a case adds nothing.
 - Each `catch`, `except`, and `rescue`.
-- Each `&&` and `||`, and each `and` and `or` where the language has them. In
-  Rust, this includes the `&&` of `if let ... && ...`. In Bash, it includes the
+- Each `&&` and `||`, and each `and` and `or` where the language has them, also
+  in a C# pattern such as `a is > 2 and < 4`. In Rust, this includes the `&&` of `if let ... && ...`. In Bash, it includes the
   `&&` and the `||` between two commands.
 
 ## Cognitive complexity

@@ -290,11 +290,16 @@ pub fn run(
 
     // The gate fails if the mutation score is below `--min-score`.
     let gate = resolve_gate_mode(args.gate.mode, config.mutation.gate);
-    let has_no_change = args.incremental
-        && !args.dry_run
-        && result.summary.total_mutants + result.summary.uncovered == 0;
-    if gate != GateMode::Off && has_no_change {
-        eprintln!("The gate does not apply: the changed files have no mutant.");
+    let summary = &result.summary;
+    let reason = if args.dry_run {
+        Some("a dry run tests no mutant".to_string())
+    } else if args.incremental && summary.total_mutants + summary.uncovered == 0 {
+        Some("the changed files have no mutant".to_string())
+    } else {
+        summary.reason_without_result()
+    };
+    if let Some(reason) = reason.filter(|_| gate != GateMode::Off) {
+        eprintln!("The gate does not apply: {reason}.");
     } else if gate != GateMode::Off && result.summary.mutation_score < args.min_score {
         let message = format!(
             "Mutation score {:.1}% is below minimum threshold {:.1}%",

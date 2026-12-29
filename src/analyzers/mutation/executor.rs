@@ -4,7 +4,7 @@
 //! are killed or survived. Supports both synchronous and async execution
 //! with parallel worker pools.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,6 +18,7 @@ use tokio::time::timeout;
 use crate::core::{Error, Result};
 
 use super::mutant::{MutantStatus, MutationResult};
+use super::python_imports::{list, python_path, PythonImports};
 use super::safety::MutationGuard;
 use super::worker::{FileLockManager, ProgressUpdate, WorkItem, WorkQueue};
 use super::Mutant;
@@ -81,6 +82,11 @@ pub struct ExecutorConfig {
     pub capture_output: bool,
     /// Number of parallel workers (0 = num_cpus).
     pub jobs: usize,
+    /// The trace of the files that the tests of a Python project import.
+    pub(super) python_imports: Option<Arc<PythonImports>>,
+    /// The directories that are first in `PYTHONPATH`, relative to the working
+    /// directory.
+    python_path: Vec<PathBuf>,
     /// The mutation run that owns the guards. A failed restore is reported to this run.
     pub run_id: u64,
     /// Progress callback (optional).
@@ -113,6 +119,8 @@ impl Default for ExecutorConfig {
             working_dirs: Vec::new(),
             capture_output: false,
             jobs: 0,
+            python_imports: None,
+            python_path: Vec::new(),
             run_id: 0,
             progress_callback: None,
         }
@@ -316,6 +324,8 @@ pub struct AsyncMutantExecutor {
     file_locks: Arc<FileLockManager>,
     /// Shutdown flag for graceful termination.
     shutdown: Arc<AtomicBool>,
+    /// The Python files that the tests did not import from the copy.
+    not_imported: BTreeSet<PathBuf>,
 }
 
 impl AsyncMutantExecutor {
@@ -325,25 +335,40 @@ impl AsyncMutantExecutor {
             config,
             file_locks: Arc::new(FileLockManager::new()),
             shutdown: Arc::new(AtomicBool::new(false)),
+            not_imported: BTreeSet::new(),
         }
     }
 
     /// Run the build command and the test command in each working directory,
     /// without a mutant and without a time limit. If a command fails there, it
     /// also fails for each mutant, and the results have no meaning: an error.
+    ///
+    /// The run also makes sure that Python tests import the files with a mutant
+    /// from the working directory. If they import them from the checkout, the
+    /// working directory gets the first place in `PYTHONPATH`. If that has no
+    /// effect, the result is an error.
     pub async fn check_clean_code(mut self) -> Result<Self> {
-        let mut handles = Vec::new();
-        for worker in self.config.workers() {
-            handles.push(tokio::spawn(async move { clean_run(&worker).await }));
-        }
-        let mut longest_build = Duration::ZERO;
-        let mut longest_test = Duration::ZERO;
-        for handle in handles {
-            let (build, test) = handle
-                .await
-                .map_err(|error| Error::analysis(format!("The clean run stopped: {error}")))??;
-            longest_build = longest_build.max(build);
-            longest_test = longest_test.max(test);
+        let (mut longest_build, mut longest_test) = self.clean_runs().await?;
+        if let Some(imports) = self.config.python_imports.clone() {
+            let copy = self.config.workers()[0].working_dir.clone();
+            let copy = copy.unwrap_or_else(|| PathBuf::from("."));
+            let mut imported = imports.take(&copy)?;
+            if !imported.from_checkout.is_empty() {
+                self.config.python_path = imports.search_path(&imported);
+                if self.config.python_path.is_empty() {
+                    return Err(imports.error(&imported));
+                }
+                eprintln!(
+                    "Note: The tests import {} from the checkout. Omen puts the directories of the copy first in PYTHONPATH.",
+                    list(imported.from_checkout.keys())
+                );
+                (longest_build, longest_test) = self.clean_runs().await?;
+                imported = imports.take(&copy)?;
+                if !imported.from_checkout.is_empty() {
+                    return Err(imports.error(&imported));
+                }
+            }
+            self.not_imported = imports.files_without_import(&imported);
         }
 
         let limit = Duration::from_secs(self.config.timeout_secs);
@@ -365,6 +390,35 @@ impl AsyncMutantExecutor {
         // The clean run compiles all the code. A mutant cannot need much more.
         self.config.build_timeout = Some(limit.max(longest_build * 2));
         Ok(self)
+    }
+
+    /// Run the two commands one time in each working directory. The first one
+    /// records the Python imports. The result is the longest time of each command.
+    async fn clean_runs(&self) -> Result<(Duration, Duration)> {
+        let mut handles = Vec::new();
+        for (number, worker) in self.config.workers().into_iter().enumerate() {
+            let imports = worker.python_imports.clone().filter(|_| number == 0);
+            handles.push(tokio::spawn(async move {
+                clean_run(&worker, imports.as_deref()).await
+            }));
+        }
+        let mut longest_build = Duration::ZERO;
+        let mut longest_test = Duration::ZERO;
+        for handle in handles {
+            let (build, test) = handle
+                .await
+                .map_err(|error| Error::analysis(format!("The clean run stopped: {error}")))??;
+            longest_build = longest_build.max(build);
+            longest_test = longest_test.max(test);
+        }
+        Ok((longest_build, longest_test))
+    }
+
+    /// The Python files that have a mutant and that the tests did not import
+    /// from the copy, as far as Python told. An interpreter that ignores
+    /// `PYTHONPATH` gives no information.
+    pub(super) fn not_imported(&self) -> &BTreeSet<PathBuf> {
+        &self.not_imported
     }
 
     /// Execute tests against multiple mutants in parallel.
@@ -396,6 +450,7 @@ impl AsyncMutantExecutor {
             let progress = Arc::clone(&progress);
 
             let handle = tokio::spawn(async move {
+                let mut unread = None;
                 while !shutdown.load(Ordering::Relaxed) {
                     // Try to steal work
                     let item = match queue.steal() {
@@ -404,7 +459,9 @@ impl AsyncMutantExecutor {
                     };
 
                     // Execute the mutant
-                    let result = execute_mutant_async(&item.mutant, &item.source, &config).await;
+                    let result =
+                        execute_mutant_async(&item.mutant, &item.source, &config, &mut unread)
+                            .await;
 
                     // Update progress
                     {
@@ -447,7 +504,7 @@ impl AsyncMutantExecutor {
             .await
             .map_err(|_| crate::core::Error::analysis("Failed to acquire file lock"))?;
 
-        Ok(execute_mutant_async(mutant, source, &self.config).await)
+        Ok(execute_mutant_async(mutant, source, &self.config, &mut None).await)
     }
 
     /// Signal graceful shutdown.
@@ -467,10 +524,14 @@ impl AsyncMutantExecutor {
 }
 
 /// Execute a single mutant asynchronously.
+///
+/// `unread` is the file that the last mutant of this working directory restored.
+/// No command ran after that restore.
 async fn execute_mutant_async(
     mutant: &Mutant,
     source: &[u8],
     config: &ExecutorConfig,
+    unread: &mut Option<PathBuf>,
 ) -> MutationResult {
     let start = Instant::now();
 
@@ -490,7 +551,8 @@ async fn execute_mutant_async(
 
     // Apply the mutation
     let mutated_content = mutant.apply(source);
-    let mut guard = guard;
+    let is_unread = unread.take().is_some_and(|last| last == file);
+    let mut guard = guard.after_unread_restore(is_unread);
     if guard.apply(&mutated_content).is_err() {
         return MutationResult::new(mutant.clone(), MutantStatus::BuildError, 0);
     }
@@ -506,20 +568,37 @@ async fn execute_mutant_async(
 
     // Restore original file
     drop(guard);
+    *unread = Some(file);
 
     MutationResult::new(mutant.clone(), status, duration_ms)
 }
 
 /// Run the build command and the test command on the code without a mutant.
-/// The result is the time of each one.
-async fn clean_run(config: &ExecutorConfig) -> Result<(Duration, Duration)> {
+/// The result is the time of each one. The test command also writes `imports`.
+async fn clean_run(
+    config: &ExecutorConfig,
+    imports: Option<&PythonImports>,
+) -> Result<(Duration, Duration)> {
     let mut times = [Duration::ZERO; 2];
-    let commands = [config.build_command.as_ref(), Some(&config.test_command)];
-    for (command, time) in commands.into_iter().zip(&mut times) {
+    let commands = [
+        (config.build_command.as_ref(), None),
+        (Some(&config.test_command), imports),
+    ];
+    for ((command, imports), time) in commands.into_iter().zip(&mut times) {
         let Some(command) = command else { continue };
-        let output = tempfile::NamedTempFile::new().map_err(Error::Io)?;
-        let start = Instant::now();
-        let status = run_command_async(command, config, None, Some(output.as_file())).await;
+        let mut output = tempfile::NamedTempFile::new().map_err(Error::Io)?;
+        let mut start = Instant::now();
+        let trace = imports.map(PythonImports::directory);
+        let mut status =
+            run_command_async(command, config, None, Some(output.as_file()), trace).await;
+        // Without the trace, the command has the environment of a mutant. A test
+        // that does not accept the trace must not stop the run.
+        if status != ExecutionResult::Success && imports.is_some_and(PythonImports::has_interpreter)
+        {
+            output = tempfile::NamedTempFile::new().map_err(Error::Io)?;
+            start = Instant::now();
+            status = run_command_async(command, config, None, Some(output.as_file()), None).await;
+        }
         *time = start.elapsed();
         if status != ExecutionResult::Success {
             let text = fs::read(output.path()).unwrap_or_default();
@@ -545,13 +624,14 @@ async fn run_build_async(config: &ExecutorConfig) -> bool {
     let Some(command) = &config.build_command else {
         return true;
     };
-    run_command_async(command, config, config.build_timeout, None).await == ExecutionResult::Success
+    run_command_async(command, config, config.build_timeout, None, None).await
+        == ExecutionResult::Success
 }
 
 /// Run tests asynchronously with timeout.
 async fn run_tests_async(config: &ExecutorConfig) -> MutantStatus {
     let limit = Duration::from_secs(config.timeout_secs);
-    match run_command_async(&config.test_command, config, Some(limit), None).await {
+    match run_command_async(&config.test_command, config, Some(limit), None, None).await {
         ExecutionResult::Success => MutantStatus::Survived,
         ExecutionResult::Failed => MutantStatus::Killed,
         ExecutionResult::Timeout => MutantStatus::Timeout,
@@ -559,12 +639,14 @@ async fn run_tests_async(config: &ExecutorConfig) -> MutantStatus {
     }
 }
 
-/// Run a shell command in the working directory. `output` gets its output.
+/// Run a shell command in the working directory. `output` gets its output, and
+/// `trace` is the directory of the module that records the Python imports.
 async fn run_command_async(
     command: &str,
     config: &ExecutorConfig,
     limit: Option<Duration>,
     output: Option<&fs::File>,
+    trace: Option<&Path>,
 ) -> ExecutionResult {
     let mut cmd = if cfg!(windows) {
         let mut c = AsyncCommand::new("cmd");
@@ -578,6 +660,14 @@ async fn run_command_async(
 
     if let Some(dir) = &config.working_dir {
         cmd.current_dir(dir);
+    }
+
+    match python_path(trace, &config.python_path, config.working_dir.as_deref()) {
+        Ok(Some(value)) => {
+            cmd.env("PYTHONPATH", value);
+        }
+        Ok(None) => {}
+        Err(_) => return ExecutionResult::Error,
     }
 
     let stream = || output.and_then(|file| file.try_clone().ok());

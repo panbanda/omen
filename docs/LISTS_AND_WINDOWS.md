@@ -87,8 +87,8 @@ Omen does not read a vendored, minified, or generated file. The file set
 ignores the directories `node_modules`, `vendor`, `target`, `dist`, `build`,
 `coverage`, `.next`, `_next`, `.turbo`, and `.cache`, and a script with `.min`,
 `.bundle`, or `.chunk` before its extension. `include_generated = true` in the
-configuration keeps these files. Use `exclude_patterns` for a vendored file
-that has a different name.
+configuration keeps these files. Use `exclude` for a vendored file that has a
+different name.
 
 ## History windows
 

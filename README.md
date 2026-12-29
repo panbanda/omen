@@ -773,7 +773,7 @@ Mutation testing measures how well your test suite catches bugs by introducing s
 
 1. Omen copies the checkout into the temporary directory, one copy for each worker. It does not write to your checkout. The copy has the files that git ignores, for example `node_modules`, but not the cache directories with a `CACHEDIR.TAG` file, for example `target`. Thus the first build in each copy is a full build.
 2. Omen runs the build command and the test command in each copy, without a mutant. If one fails, the run stops with an error.
-3. Each worker puts one mutant at a time in its copy, runs the two commands, and restores the file.
+3. Each worker puts one mutant at a time in its copy, runs the two commands, and restores the file. Each content of the file has a modification time in a different second, thus a cache or a build tool that compares times and sizes sees each change. When the tests are fast, this time can be in the future.
 
 A mutant is `killed` if the test command fails and `survived` if it passes. A mutant that the build command does not accept is a build error (`error`). Code in tests, for example a `#[cfg(test)]` module, does not get mutants.
 
@@ -783,7 +783,9 @@ A mutant is `killed` if the test command fails and `survived` if it passes. A mu
 - **Incremental mode** - `--incremental` keeps only the mutants in files that changed since the merge base of `HEAD` and the default branch. `--base-ref REF` replaces the default branch. The report has the number of the other mutants in `unchanged`. If git finds no merge base, for example in a shallow clone, the run stops with an error.
 - **Equivalent mutants** - `--skip-equivalent` does not test the mutants in log calls, in print calls, and in code that does not run. This is an estimate: a test can kill such a mutant. Thus the option is off by default. The report has the number in `equivalent`.
 
-The tests must read the code relative to their working directory. If they read it from an absolute path, for example from an editable Python installation, they do not see the mutants, and omen gives a warning when no mutant is killed.
+The tests must read the code relative to their working directory. If they read it from an absolute path, they do not see the mutants, and omen gives a warning when no mutant is killed. For example, a configured CMake build directory has absolute paths.
+
+For Python, omen records which files the tests import in the run without a mutant. If they import a file with a mutant from your checkout, for example through an editable installation (`pip install -e`, `uv sync`), omen puts the directories of the copy first in `PYTHONPATH` and runs the tests again. If they still import the file from your checkout, the run stops with an error and gives no score. If omen does not see an import of a file and no mutant in the file is killed, it gives a warning that names the file: the file has no test, or the tests read an installed package, or they run Python with `-I` or `-E`.
 
 **Usage:**
 
@@ -872,6 +874,10 @@ omen mutation --incremental --skip-predicted 0.95
 
 > [!NOTE]
 > The `.omen/` directory is gitignored by default. If you want to share the trained model across your team, remove `.omen/mutation-model.json` from your `.gitignore`.
+
+**Gate:**
+
+`--gate error` fails when the mutation score is below `--min-score`. The gate does not apply when no mutant ran because of the options: a `--dry-run`, an `--incremental` run without mutants, or a run in which `--skip-predicted` and `--skip-equivalent` removed each mutant. Omen writes the reason to stderr. The gate fails when each mutant is a build error or a timeout, or has no coverage.
 
 **Mutation Score:**
 
@@ -1062,7 +1068,7 @@ Automatic configuration discovery loads TOML from `omen.toml` and then `.omen/om
 
 The accepted top-level keys are `exclude`, `include_generated`, `exclude_tests`, `languages`, `complexity`, `score`, `stubs`, `mutation`, `churn`, `hotspot`, `defect`, `changes`, `satd`, `duplicates`, `feature_flags`, and `security`. Each gated command has a table with a `gate` key. The value is `off`, `warn`, or `error`, and the `--gate` flag overrides it. Each history window is a `since` duration, such as `90d`, `6m`, or `1y`, in the table of the command. Copy [`omen.example.toml`](omen.example.toml) to `omen.toml` or `.omen/omen.toml` and customize it. The file shows each key with its default value. Configuration structs reject unknown keys, including unknown nested keys, so misspellings produce an error instead of being silently ignored. A key that 5.0 removed gives an error that names the new key.
 
-C and C++ share the extension `.h`. A `.h` file that is correct C is C. Each other `.h` file is C++ when it has a construct that C does not have, such as a class, a namespace, a template, or a reference, outside `#ifdef __cplusplus`. Code in `#ifdef __cplusplus` counts only when the file has no other code. If the file has no such construct, it is C. To set the language for each `.h` file, use `h = "c"` or `h = "cpp"` in the `[languages]` table. The default is `h = "auto"`.
+C and C++ share the extension `.h`. A `.h` file that is correct C is C. Each other `.h` file is C++ when it has a construct that C does not have, such as a class, a namespace, a template, a reference, a lambda, a range `for`, or a `static_cast`, outside `#ifdef __cplusplus`. Code in `#ifdef __cplusplus` counts only when the file has no other code. If the file has no such construct, it is C. A file whose only constructs of C++ are `noexcept`, a trailing return type, or a structured binding also stays C. To set the language for each `.h` file, use `h = "c"` or `h = "cpp"` in the `[languages]` table. The default is `h = "auto"`.
 
 See the [migration guide](docs/MIGRATING-5.0.md) for the changes from 4.x to 5.0.
 

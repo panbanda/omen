@@ -8,12 +8,13 @@
 //! - Each other file is C++ when the tree of the C++ grammar has a construct
 //!   that C does not have, such as a namespace, a reference, or a method with a
 //!   body, and one of these conditions is true: C++ finds fewer errors than C,
-//!   or C uses a keyword of C++ as the name of a type.
+//!   or C uses a keyword of C++ as the name of a type or of a value.
 //! - All the other files are C. The macros of a C header are errors in the two
 //!   grammars, thus the number of errors alone does not show C++.
 //!
 //! The C grammar reads `namespace a { ... }` as a function whose return type is
-//! `namespace`, and it finds no error there. Such a type is not correct C.
+//! `namespace`, and it finds no error there. Such a type is not correct C. The
+//! same applies to `delete p;` and to `static_cast<int>(a)`.
 //!
 //! The code in `#ifdef __cplusplus` is not evidence, because a C compiler does
 //! not read it. When a file has no other code, a C compiler reads nothing from
@@ -31,31 +32,56 @@ use tree_sitter::{Node, Tree};
 use super::{walk_preorder, Walk};
 use crate::core::{is_dot_h, HeaderLanguage, Language, Result};
 
-/// The keywords of C++ that the C grammar reads as the name of a type.
-const CPP_KEYWORDS: [&str; 5] = ["class", "namespace", "template", "typename", "using"];
+/// The keywords of C++ that the C grammar reads as the name of a type. It reads
+/// `delete p;` as the declaration of `p`.
+const CPP_KEYWORDS: [&str; 6] = [
+    "class",
+    "delete",
+    "namespace",
+    "template",
+    "typename",
+    "using",
+];
+
+/// The casts of C++. The C grammar reads `static_cast<int>(a)` as two
+/// comparisons, without an error.
+const CPP_CASTS: [&str; 4] = [
+    "const_cast",
+    "dynamic_cast",
+    "reinterpret_cast",
+    "static_cast",
+];
 
 /// The node kinds of the C++ grammar for the constructs that C does not have.
 /// The grammar also gives a kind such as `condition_clause` for code that is
-/// correct C. Such a kind is not in the list.
+/// correct C, and `trailing_return_type` for the cast in `(int32_t) r->c`. Such
+/// a kind is not in the list.
 pub(super) const CPP_CONSTRUCTS: &[&str] = &[
     "abstract_reference_declarator",
     "access_specifier",
     "alias_declaration",
     "base_class_clause",
+    "catch_clause",
     "class_specifier",
     "default_method_clause",
+    "delete_expression",
     "delete_method_clause",
     "destructor_name",
     "explicit_function_specifier",
     "field_initializer_list",
+    "for_range_loop",
     "friend_declaration",
+    "lambda_expression",
     "namespace_definition",
+    "new_expression",
     "operator_name",
     "optional_parameter_declaration",
     "qualified_identifier",
     "reference_declarator",
     "template_declaration",
     "template_type",
+    "throw_statement",
+    "try_statement",
     "using_declaration",
 ];
 
@@ -80,13 +106,13 @@ pub(super) fn select(
     if !is_dot_h(path) || setting != HeaderLanguage::Auto {
         return Ok((as_c, Language::C));
     }
-    let has_keyword_type = has_keyword_type(&as_c, source);
-    if !as_c.root_node().has_error() && !has_keyword_type {
+    let has_keyword_name = has_keyword_name(&as_c, source);
+    if !as_c.root_node().has_error() && !has_keyword_name {
         return Ok((as_c, Language::C));
     }
     let as_cpp = parse_cpp()?;
     if has_cpp_construct(&as_cpp, source)
-        && (has_keyword_type || error_count(&as_cpp) < error_count(&as_c))
+        && (has_keyword_name || error_count(&as_cpp) < error_count(&as_c))
     {
         Ok((as_cpp, Language::Cpp))
     } else {
@@ -110,13 +136,14 @@ fn error_count(tree: &Tree) -> usize {
     count
 }
 
-/// Whether the C grammar reads a keyword of C++ as the name of a type. The tag
-/// of `struct class` is not such a name. A C file can also define the name with
-/// `typedef struct class class;`.
-fn has_keyword_type(as_c: &Tree, source: &[u8]) -> bool {
+/// Whether the C grammar reads a keyword of C++ as the name of a type, or a cast
+/// of C++ as a comparison. The tag of `struct class` is not such a name. A C
+/// file can also define the name with `typedef struct class class;`.
+fn has_keyword_name(as_c: &Tree, source: &[u8]) -> bool {
     // A search of the text is much cheaper than a walk of the tree.
     static KEYWORD: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(&format!(r"\b(?:{})\b", CPP_KEYWORDS.join("|"))).expect("valid regex")
+        let names = [&CPP_KEYWORDS[..], &CPP_CASTS[..]].concat().join("|");
+        Regex::new(&format!(r"\b(?:{names})\b")).expect("valid regex")
     });
     if !KEYWORD.is_match(source) {
         return false;
@@ -124,12 +151,20 @@ fn has_keyword_type(as_c: &Tree, source: &[u8]) -> bool {
     let cpp_only = ranges_without_evidence(source);
     let (mut is_used, mut is_defined) = (false, false);
     walk_preorder(as_c.root_node(), |node| {
-        let is_keyword = node.kind() == "type_identifier"
-            && node
-                .utf8_text(source)
-                .is_ok_and(|name| CPP_KEYWORDS.contains(&name));
-        if let Some(parent) = node.parent().filter(|_| is_keyword) {
+        let names = match node.kind() {
+            "type_identifier" => &CPP_KEYWORDS[..],
+            "identifier" => &CPP_CASTS[..],
+            _ => return Walk::Children,
+        };
+        let is_keyword = node
+            .utf8_text(source)
+            .is_ok_and(|name| names.contains(&name));
+        // The search for the parent starts at the root, thus only a keyword has one.
+        if let Some(parent) = is_keyword.then(|| node.parent()).flatten() {
             match parent.kind() {
+                kind if node.kind() == "identifier" => {
+                    is_used |= kind == "binary_expression" && !is_in(&cpp_only, node);
+                }
                 "struct_specifier" | "union_specifier" | "enum_specifier" => {}
                 "type_definition" if parent.child_by_field_name("type") != Some(node) => {
                     is_defined = true;
@@ -163,6 +198,13 @@ fn has_cpp_construct(as_cpp: &Tree, source: &[u8]) -> bool {
                 && node
                     .child(1)
                     .is_some_and(|child| matches!(child.kind(), "class" | "struct"))
+            // `static_cast<int>(a)`. The grammar can also read the two
+            // comparisons of `a < b && c > (d)` as such a node.
+            || kind == "template_function"
+                && node
+                    .child_by_field_name("name")
+                    .and_then(|name| name.utf8_text(source).ok())
+                    .is_some_and(|name| CPP_CASTS.contains(&name))
             // A method with a body in a structure.
             || kind == "function_definition"
                 && in_fields.last().is_some_and(|(_, in_fields)| *in_fields);
@@ -290,6 +332,32 @@ mod tests {
             ("struct A { explicit A(int x) : y(x) {} int y; };\n", Language::Cpp),
             ("int f(const std::string& x = \"\");\n", Language::Cpp),
             ("", Language::C),
+            // One construct of C++, in the body of a function.
+            ("inline int f(int* a) { for (auto x : a) { if (x) return 1; } return 0; }\n", Language::Cpp),
+            ("inline int f() { auto g = [](int a) { return a ? 1 : 2; }; return g(1); }\n", Language::Cpp),
+            ("inline int f() { try { g(); } catch (int e) { } return 0; }\n", Language::Cpp),
+            ("inline int f(int a) { if (a) { throw 1; } return 0; }\n", Language::Cpp),
+            ("inline int *f() { return new int(1); }\n", Language::Cpp),
+            ("inline void f(int *p) { delete p; }\n", Language::Cpp),
+            ("inline void f(int *p) { delete[] p; }\n", Language::Cpp),
+            ("inline int f(double d) { return static_cast<int>(d); }\n", Language::Cpp),
+            ("inline int *f(void *p) { return reinterpret_cast<int *>(p); }\n", Language::Cpp),
+            // The C++ grammar reads the cast as a function with a trailing return
+            // type, and the C grammar cannot read the macro.
+            (
+                "int f(struct p *r)\n__contract__(\n  requires(forall(k, 0, N, (int32_t) r->c[k] <= MAX))\n);\n",
+                Language::C,
+            ),
+            // These names are correct in C.
+            (
+                "struct ops { int (*delete)(int new); int try; int catch; };\nint f(int a, int b, int c) { return a < b > (c); }\n",
+                Language::C,
+            ),
+            ("typedef struct delete delete;\ndelete *f(delete *p) API_ATTR(1);\n", Language::C),
+            (
+                "int f(int a) { return a +; }\n#ifdef __cplusplus\ninline int g(double d) { return static_cast<int>(d); }\n#endif\n",
+                Language::C,
+            ),
             // The guards of a C header that C++ also reads.
             (
                 "#ifdef __cplusplus\nextern \"C\" {\n#endif\nint f(int a);\n#ifdef __cplusplus\n}\n#endif\n",

@@ -1690,10 +1690,9 @@ fn test_score_default_gate_off_exits_zero_on_violation() {
 }
 
 #[cfg(feature = "mutation")]
-/// `--dry-run` only generates mutants (no test execution), so the mutation
-/// score is always 0.0 (0 killed / 0 scored) -- reliably below the default
-/// `--min-score` of 0.8. This lets the gate be exercised deterministically
-/// without running real tests.
+/// The test command `exit 0` kills no mutant, thus the mutation score is always
+/// 0.0 -- reliably below the default `--min-score` of 0.8. This lets the gate be
+/// exercised deterministically without running real tests.
 fn write_mutation_gate_fixture() -> TempDir {
     let temp = TempDir::new().unwrap();
     std::fs::write(
@@ -1722,7 +1721,8 @@ fn test_mutation_gate_error_exits_two_and_emits_report_before_failing() {
             "-f",
             "json",
             "mutation",
-            "--dry-run",
+            "--test-command",
+            "exit 0",
             "--gate",
             "error",
         ])
@@ -1739,7 +1739,7 @@ fn test_mutation_gate_error_exits_two_and_emits_report_before_failing() {
     );
     assert_eq!(
         parsed["summary"]["mutation_score"], 0.0,
-        "dry-run mutation score should be 0.0: {parsed:#?}"
+        "the score should be 0.0, because each mutant survives: {parsed:#?}"
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -1750,7 +1750,7 @@ fn test_mutation_gate_error_exits_two_and_emits_report_before_failing() {
 
 #[cfg(feature = "mutation")]
 #[test]
-fn test_mutation_gate_warn_exits_zero_on_dry_run() {
+fn test_mutation_gate_warn_exits_zero_on_a_low_score() {
     let temp = write_mutation_gate_fixture();
 
     omen()
@@ -1758,7 +1758,8 @@ fn test_mutation_gate_warn_exits_zero_on_dry_run() {
             "-p",
             temp.path().to_str().unwrap(),
             "mutation",
-            "--dry-run",
+            "--test-command",
+            "exit 0",
             "--gate",
             "warn",
         ])
@@ -3073,7 +3074,7 @@ const GATE_CASES: &[GateCase] = &[
     #[cfg(feature = "mutation")]
     GateCase {
         command: "mutation",
-        arguments: &["mutation", "--dry-run"],
+        arguments: &["mutation", "--test-command", "exit 0"],
         thresholds: "",
         source: "pub fn is_positive(x: i32) -> bool { x > 0 }\n",
     },

@@ -40,24 +40,12 @@ impl Workspace {
     /// `CACHEDIR.TAG`, for example `target` of Cargo.
     pub fn copy_of(project: &Path) -> Result<Self> {
         let project = project.canonicalize().map_err(Error::Io)?;
-        let tree = crate::git::GitRepo::open(&project)
-            .ok()
-            .and_then(|repository| repository.root().canonicalize().ok())
-            .filter(|tree| project.starts_with(tree))
-            .unwrap_or_else(|| project.clone());
-
-        let directory = tempfile::Builder::new()
-            .prefix("omen-mutation-tree-")
-            .tempdir()
-            .map_err(Error::Io)?;
-        let top = directory.path().canonicalize().map_err(Error::Io)?;
-        ACTIVE_WORKSPACES.lock().insert(top.clone());
-        let root = match project.strip_prefix(&tree) {
-            Ok(below) => top.join(below),
-            Err(_) => top.clone(),
-        };
-        // From here, the drop of the value removes the directory.
-        let workspace = Self { directory, root };
+        let tree = work_tree(&project);
+        let mut workspace = Self::empty()?;
+        let top = workspace.root.clone();
+        if let Ok(below) = project.strip_prefix(&tree) {
+            workspace.root = top.join(below);
+        }
         copy_directory(&tree, &tree, &top).map_err(|error| {
             Error::analysis(format!(
                 "Failed to copy {} to {}: {error}",
@@ -68,10 +56,32 @@ impl Workspace {
         Ok(workspace)
     }
 
+    /// An empty private directory. The drop of the value removes it, and also
+    /// the interrupt gate.
+    pub fn empty() -> Result<Self> {
+        let directory = tempfile::Builder::new()
+            .prefix("omen-mutation-tree-")
+            .tempdir()
+            .map_err(Error::Io)?;
+        let root = directory.path().canonicalize().map_err(Error::Io)?;
+        ACTIVE_WORKSPACES.lock().insert(root.clone());
+        Ok(Self { directory, root })
+    }
+
     /// The directory of the copy that has the files of the project.
     pub fn root(&self) -> &Path {
         &self.root
     }
+}
+
+/// The directory that a copy has: the top of the git work tree that contains
+/// `project`, or `project` without git. `project` is a canonical path.
+pub(super) fn work_tree(project: &Path) -> PathBuf {
+    crate::git::GitRepo::open(project)
+        .ok()
+        .and_then(|repository| repository.root().canonicalize().ok())
+        .filter(|tree| project.starts_with(tree))
+        .unwrap_or_else(|| project.to_path_buf())
 }
 
 impl Drop for Workspace {
@@ -268,7 +278,7 @@ fn copy_symlink(tree: &Path, from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// The path without `.` and `..`, from the text of the path only.
-fn without_dots(path: &Path) -> PathBuf {
+pub(super) fn without_dots(path: &Path) -> PathBuf {
     let mut result = PathBuf::new();
     for component in path.components() {
         match component {

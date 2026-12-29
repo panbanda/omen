@@ -31,7 +31,7 @@ pub struct Cli {
     #[arg(short, long, global = true)]
     pub verbose: bool,
 
-    /// Number of parallel workers (default: number of CPUs)
+    /// Number of parallel workers (default: number of CPUs; 1 for `mutation`)
     #[arg(short = 'j', long, global = true)]
     pub jobs: Option<usize>,
 
@@ -768,8 +768,7 @@ pub struct MutationArgs {
     #[command(flatten)]
     pub common: AnalyzerArgs,
 
-    /// Test command to run (auto-detected if omitted). The global option
-    /// --jobs gives the number of parallel workers. The default is 1
+    /// Test command to run (auto-detected if omitted)
     #[arg(long)]
     pub test_command: Option<String>,
 
@@ -1976,6 +1975,22 @@ mod tests {
             parse_mutation_args(&["omen", "mutation", "--operators", "CRR,ROR"]).operators,
             ["CRR", "ROR"]
         );
+    }
+
+    /// One text gives the default of `--jobs`.
+    #[cfg(feature = "mutation")]
+    #[test]
+    fn test_the_help_of_mutation_gives_one_default_for_jobs() {
+        let error = Cli::try_parse_from(["omen", "mutation", "--help"])
+            .err()
+            .unwrap();
+        let help = error.to_string();
+        let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            words.contains("workers (default: number of CPUs; 1 for `mutation`)"),
+            "{help}"
+        );
+        assert_eq!(words.matches("parallel workers").count(), 1, "{help}");
     }
 
     #[cfg(feature = "mutation")]
