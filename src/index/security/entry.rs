@@ -6393,7 +6393,7 @@ func routes() {
     }
 
     #[test]
-    fn a_caller_that_registers_on_the_result_of_a_factory_has_no_known_order_with_it() {
+    fn a_caller_that_registers_on_the_result_of_a_factory_comes_after_it() {
         let chi = go_source(
             &[CHI],
             r#"func newAPI() *chi.Mux { r := chi.NewRouter(); r.Get("/x", show); return r }
@@ -6405,12 +6405,9 @@ func main() {
 }
 "#,
         );
-        // chi keeps the last registration of a key. The walk reads `newAPI` where the file
-        // declares it, and the order of two bodies is not known, so both routes stay.
-        assert_eq!(
-            go_routes(&[("main.go", &chi)]),
-            ["chi GET /x [] show", "chi GET /x [] list"]
-        );
+        // chi keeps the last registration of a key, and `newAPI` returns before `main` has the
+        // router.
+        assert_eq!(go_routes(&[("main.go", &chi)]), ["chi GET /x [] list"]);
         let api = go_source(
             &[CHI],
             "func newAPI() *chi.Mux { r := chi.NewRouter(); r.Get(\"/x\", show); return r }\n",
@@ -6434,11 +6431,10 @@ func main() {
 }
 "#,
         );
-        // gorilla/mux takes the first route that matches, and the order of two bodies is not
-        // known.
+        // gorilla/mux takes the first route that matches.
         assert_eq!(
             go_routes(&[("main.go", &mux)]),
-            ["gorilla/mux ANY /x [] show", "gorilla/mux ANY /x [] list"]
+            ["gorilla/mux ANY /x [] show"]
         );
         let echo = go_source(
             &[ECHO],
@@ -6454,7 +6450,6 @@ func main() {
         assert_eq!(
             go_routes(&[("main.go", &echo)]),
             [
-                "echo GET /x [] show",
                 "echo GET /keep [] show",
                 "echo GET /x [] list",
                 "echo GET /other [] list"
