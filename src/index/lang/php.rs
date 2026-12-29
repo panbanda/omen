@@ -222,6 +222,10 @@ fn typed_properties(class: Node<'_>, context: &Context<'_, '_>) -> HashSet<Strin
 }
 
 impl LanguageSpec for Php {
+    fn lambda_kinds(&self) -> &'static [&'static str] {
+        &["anonymous_function", "arrow_function"]
+    }
+
     fn call_syntax(&self) -> CallSyntax {
         CALL_SYNTAX
     }
@@ -263,7 +267,7 @@ impl LanguageSpec for Php {
     /// of a qualified name, as `A\b()`, has the namespace as its qualifier.
     fn call<'tree>(&self, node: Node<'tree>, context: &Context<'_, 'tree>) -> Option<Call<'tree>> {
         let count = |arguments: Option<Node<'_>>| {
-            vec![Argument::Other; arguments.map_or(0, |arguments| arguments.named_child_count())]
+            vec![Argument::Other; arguments.map_or(0, crate::index::extract::item_count)]
         };
         if node.kind() == OBJECT_CREATION_EXPRESSION {
             let mut cursor = node.walk();

@@ -10,7 +10,7 @@ use crate::index::model::{ImportBinding, ImportKind, ImportTarget};
 pub(crate) const PREPROC_INCLUDE: &str = "preproc_include";
 pub(crate) const SYSTEM_LIB_STRING: &str = "system_lib_string";
 
-use crate::index::calls::{CallSyntax, LocalName};
+use crate::index::calls::{value_range, CallSyntax, LocalName};
 
 pub(crate) const PARAMETER_DECLARATION: &str = "parameter_declaration";
 const INIT_DECLARATOR: &str = "init_declarator";
@@ -323,6 +323,76 @@ pub(crate) fn include_binding(
 ///
 /// A declaration of a function outside a function body is a prototype. It
 /// is not a local name.
+/// The declared type of a name with the marks of its declarator: `int*` for
+/// `int *name`, and `int*` for `int name[3]`, which an argument and a parameter
+/// have as a pointer. `const` of the value itself does not change the type that
+/// a call selects, thus only a type with a mark keeps it.
+pub(crate) fn full_type(
+    declaration: Node<'_>,
+    declarator: Option<Node<'_>>,
+    source: &[u8],
+) -> String {
+    let bytes = |range: std::ops::Range<usize>| -> String {
+        String::from_utf8_lossy(&source[range])
+            .split_whitespace()
+            .collect()
+    };
+    let base = declaration
+        .child_by_field_name("type")
+        .map(|node| bytes(node.byte_range()))
+        .unwrap_or_default();
+    let Some(declarator) = declarator else {
+        return base;
+    };
+    // An abstract declarator has no name.
+    let is_part = |node: &Node<'_>| {
+        node.kind().ends_with("declarator")
+            || [IDENTIFIER, "field_identifier"].contains(&node.kind())
+    };
+    let mut name = Some(declarator);
+    while let Some(inner) = name.filter(|inner| inner.kind().ends_with("declarator")) {
+        let mut cursor = inner.walk();
+        name = inner
+            .child_by_field_name("declarator")
+            .or_else(|| inner.named_children(&mut cursor).find(is_part));
+    }
+    let (before, after) = match name {
+        Some(name) => (
+            bytes(declarator.start_byte()..name.start_byte()),
+            bytes(name.end_byte()..declarator.end_byte()),
+        ),
+        None => match bytes(declarator.byte_range()) {
+            text if text.starts_with('[') => (String::new(), text),
+            text => (text, String::new()),
+        },
+    };
+    let mut before = before.as_str();
+    for word in [
+        "__restrict__",
+        "__restrict",
+        "restrict",
+        "volatile",
+        "const",
+    ] {
+        before = before.trim_end_matches(word);
+    }
+    let after = match after.split_once(']') {
+        Some((size, rest)) if size.starts_with('[') => format!("*{rest}"),
+        _ => after,
+    };
+    let marks = format!("{before}{after}");
+    let mut cursor = declaration.walk();
+    let constant = declaration
+        .children(&mut cursor)
+        .any(|child| child.kind() == "type_qualifier" && bytes(child.byte_range()) == "const");
+    match constant && !marks.is_empty() {
+        true => format!("const {base}{marks}"),
+        false => format!("{base}{marks}"),
+    }
+}
+
+pub(crate) const STRUCTURED_BINDING: &str = "structured_binding_declarator";
+
 pub(crate) fn declared_names(node: Node<'_>, context: &Context<'_, '_>, out: &mut Vec<LocalName>) {
     let type_name = node
         .child_by_field_name("type")
@@ -336,6 +406,18 @@ pub(crate) fn declared_names(node: Node<'_>, context: &Context<'_, '_>, out: &mu
             ),
             _ => (Some(declarator), None),
         };
+        let mut binding = current;
+        while let Some(inner) = binding.filter(|inner| inner.kind() != STRUCTURED_BINDING) {
+            binding = match inner.kind() {
+                kind if WRAPPER_DECLARATORS.contains(&kind) => inner_declarator(inner),
+                _ => None,
+            };
+        }
+        // C++ `auto [a, b] = value` binds each name to a part of the value.
+        if let Some(binding) = binding {
+            structured_names(binding, context, out);
+            continue;
+        }
         let mut function = false;
         while let Some(inner) = current.filter(|inner| inner.kind() != IDENTIFIER) {
             function |= inner.kind() == FUNCTION_DECLARATOR;
@@ -347,16 +429,34 @@ pub(crate) fn declared_names(node: Node<'_>, context: &Context<'_, '_>, out: &mu
         if function && !context.in_function() && node.kind() == DECLARATION {
             continue;
         }
-        out.push(LocalName {
-            name: context.text(name),
+        let declarator = match declarator.kind() {
+            INIT_DECLARATOR => declarator.child_by_field_name("declarator"),
+            _ => Some(declarator),
+        };
+        let local = LocalName {
+            full_type: Some(full_type(node, declarator, context.source)),
             type_name: type_name.clone(),
-            value_start: value.map(|value| value.start_byte()),
+            value: value.map(value_range),
             is_parameter: node.kind() != DECLARATION,
-            element: false,
-            result_index: None,
-            visible: None,
-        });
+            ..LocalName::untyped(context.text(name))
+        };
+        out.push(local.with_cast(value, context));
     }
+}
+
+/// The names of C++ `[a, b]` in a declaration or in a range `for`.
+pub(crate) fn structured_names(
+    binding: Node<'_>,
+    context: &Context<'_, '_>,
+    out: &mut Vec<LocalName>,
+) {
+    let mut cursor = binding.walk();
+    out.extend(
+        binding
+            .named_children(&mut cursor)
+            .filter(|name| name.kind() == IDENTIFIER)
+            .map(|name| LocalName::untyped(context.text(name))),
+    );
 }
 
 #[cfg(test)]

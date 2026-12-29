@@ -16,7 +16,7 @@ impl<'a> Resolver<'a> {
     fn re_export(&self, file: usize, binding: &ImportBinding) -> Option<ReExport> {
         let python = self.family(file) == Family::Python;
         if binding.kind == ImportKind::ReExportNamed
-            || (python && binding.kind == ImportKind::Named)
+            || (python && binding.kind == ImportKind::Named && !binding.names_module)
         {
             Some(ReExport::Named)
         } else if binding.kind == ImportKind::ReExportWildcard

@@ -116,7 +116,7 @@ fn promisified_names<'a>(file: &'a FileSymbols, source: &[u8]) -> HashSet<&'a st
     file.locals
         .iter()
         .filter(|local| {
-            local.name.value_start.is_some_and(|start| {
+            local.name.value_start().is_some_and(|start| {
                 let end = source.len().min(start + LONGEST_CALLEE);
                 let text = source.get(start..end).unwrap_or_default();
                 text.iter()
@@ -397,7 +397,7 @@ impl FileContext<'_> {
     fn find_local(&self, name: &str, chain: &[usize], at: usize) -> Option<&Local> {
         let visible = |local: &&Local| {
             local.name.name == name
-                && local.name.value_start.is_none_or(|value| value < at)
+                && local.name.value_start().is_none_or(|value| value < at)
                 && local.block.as_ref().is_none_or(|block| block.contains(&at))
         };
         let candidates = self.locals.get(name).map_or(&[][..], Vec::as_slice);
@@ -859,7 +859,7 @@ impl FileContext<'_> {
             return None;
         }
         let local = self.find_local(&reference.name, chain, at)?;
-        let start = local.name.value_start?;
+        let start = local.name.value_start()?;
         let mut node = self
             .parsed
             .root_node()

@@ -22,6 +22,13 @@ use crate::core::Language;
 const GO_TEST_SUFFIX: &str = "_test.go";
 
 /// The facts of the repository that the module maps use.
+/// The names that the `__init__` file of a Python package binds.
+#[derive(Default)]
+struct PackageNames<'a> {
+    imports: HashMap<&'a str, Vec<usize>>,
+    assigned: HashSet<&'a str>,
+}
+
 struct Repository<'a> {
     files: &'a [FileSymbols],
     paths: BTreeSet<&'a str>,
@@ -58,6 +65,9 @@ struct Repository<'a> {
     /// The options of each TypeScript project file after `extends`.
     project_options: RwLock<HashMap<String, std::sync::Arc<typescript::ProjectOptions>>>,
     inherited_options: typescript::InheritedMemo,
+    /// For each `__init__` file of Python, by its position: the positions of
+    /// the imports that bind each name, and the names that it assigns.
+    python_packages: std::sync::OnceLock<HashMap<usize, PackageNames<'a>>>,
     /// The symbol table of each file that an import asked for.
     symbol_tables: std::sync::OnceLock<crate::index::export_tables::Tables<'a, &'a str>>,
 }
@@ -160,6 +170,7 @@ impl<'a> Repository<'a> {
             rust_parents: RwLock::new(HashMap::new()),
             project_options: RwLock::new(HashMap::new()),
             inherited_options: RwLock::new(HashMap::new()),
+            python_packages: std::sync::OnceLock::new(),
             symbol_tables: std::sync::OnceLock::new(),
         };
         repository.read_rust_packages();
@@ -974,23 +985,99 @@ impl Repository<'_> {
         }
     }
 
-    fn python(&self, binding: &ImportBinding) -> ImportTarget {
+    /// The directory from which a relative import starts, and the names of its
+    /// module path. `None` means that the dots go above the root.
+    fn python_path<'b>(
+        &self,
+        binding: &'b ImportBinding,
+    ) -> Option<(Option<String>, Vec<&'b str>)> {
         let path = binding.module_path.as_str();
         let dots = path.len() - path.trim_start_matches('.').len();
-        let mut segments: Vec<&str> = path[dots..].split('.').filter(|s| !s.is_empty()).collect();
-        let base = if dots == 0 {
-            None
-        } else {
-            let up = "../".repeat(dots - 1);
-            match join(directory(&binding.file), &up) {
-                Some(base) => Some(base),
-                None => return ImportTarget::Unresolved,
-            }
+        let segments: Vec<&str> = path[dots..].split('.').filter(|s| !s.is_empty()).collect();
+        if dots == 0 {
+            return Some((None, segments));
+        }
+        let up = "../".repeat(dots - 1);
+        Some((Some(join(directory(&binding.file), &up)?), segments))
+    }
+
+    fn python_packages(&self) -> &HashMap<usize, PackageNames<'_>> {
+        self.python_packages.get_or_init(|| {
+            let packages = self.files.iter().enumerate().filter(|(_, facts)| {
+                facts.language == Language::Python
+                    && file_name(&facts.file).starts_with("__init__.")
+            });
+            packages
+                .map(|(position, facts)| {
+                    let mut names = PackageNames::default();
+                    for (inner, binding) in facts.imports.iter().enumerate() {
+                        if let Some(local) = binding.local_name.as_deref() {
+                            names.imports.entry(local).or_default().push(inner);
+                        }
+                    }
+                    let module = facts.locals.iter().filter(|local| local.owner.is_none());
+                    names
+                        .assigned
+                        .extend(module.map(|local| local.name.name.as_str()));
+                    (position, names)
+                })
+                .collect()
+        })
+    }
+
+    /// Tells if `from package import name` binds the module `package.name`.
+    /// Python imports the module only when the package has no such name. A
+    /// package that imports the module itself has the module as the name.
+    fn is_python_submodule(&self, binding: &ImportBinding) -> bool {
+        let (ImportKind::Named, ImportTarget::Resolved(target), Some(name)) = (
+            binding.kind,
+            &binding.target_file,
+            binding.imported_name.as_deref(),
+        ) else {
+            return false;
         };
-        let not_found = if dots == 0 {
-            ImportTarget::External
-        } else {
+        let Some((base, mut segments)) = self.python_path(binding) else {
+            return false;
+        };
+        let packages = self.python_module(base.as_deref(), &segments);
+        segments.push(name);
+        if !self
+            .python_module(base.as_deref(), &segments)
+            .contains(target)
+        {
+            return false;
+        }
+        packages.iter().all(|package| {
+            let position = self.by_path[package.as_str()];
+            let facts = &self.files[position];
+            // The statement `from . import name` in the package itself.
+            let imports_module = |inner: &ImportBinding| {
+                inner.kind == ImportKind::Named
+                    && inner.imported_name.as_deref() == Some(name)
+                    && inner.target_file == binding.target_file
+                    && self.python_path(inner).is_some_and(|(base, segments)| {
+                        self.python_module(base.as_deref(), &segments)
+                            .contains(package)
+                    })
+            };
+            let names = &self.python_packages()[&position];
+            if let Some(imports) = names.imports.get(name) {
+                return imports
+                    .iter()
+                    .all(|inner| imports_module(&facts.imports[*inner]));
+            }
+            !names.assigned.contains(name) && self.symbol_tables().get(position, name).is_none()
+        })
+    }
+
+    fn python(&self, binding: &ImportBinding) -> ImportTarget {
+        let not_found = if binding.module_path.starts_with('.') {
             ImportTarget::Unresolved
+        } else {
+            ImportTarget::External
+        };
+        let Some((base, mut segments)) = self.python_path(binding) else {
+            return ImportTarget::Unresolved;
         };
         // `from package import name` refers to the module `package.name` if that module exists.
         let from_import = matches!(binding.kind, ImportKind::Named);
@@ -1013,9 +1100,15 @@ impl Repository<'_> {
         // A directory without `__init__.py` is a namespace package. Python
         // uses it only when no regular module or package of the name is on
         // the search path. The standard library is always on the search path,
-        // and the other modules outside the repository are not known.
+        // and the other modules outside the repository are not known. A
+        // package of the repository with the name of a standard module can
+        // come before it on the search path.
         let files: Vec<String> = directories.into_iter().flatten().collect();
-        if files.is_empty() || PYTHON_STANDARD_MODULES.binary_search(&segments[0]).is_ok() {
+        let is_standard = || {
+            PYTHON_STANDARD_MODULES.binary_search(&segments[0]).is_ok()
+                && self.python_module(None, &segments[..1]).is_empty()
+        };
+        if files.is_empty() || is_standard() {
             not_found
         } else {
             ImportTarget::Ambiguous(files)
@@ -1630,7 +1723,7 @@ fn go_package_names(files: &mut [FileSymbols]) {
 pub fn resolve_imports(files: &mut [FileSymbols], manifests: &Manifests) {
     // The results of each binding, and the files whose symbol tables keep
     // only their own names.
-    type Results = (Vec<Vec<(ImportTarget, Option<String>)>>, Vec<usize>);
+    type Results = (Vec<Vec<(ImportTarget, Option<String>, bool)>>, Vec<usize>);
     let resolve = |files: &[FileSymbols], symbols: bool| -> Results {
         let repository = Repository::new(files, manifests);
         let results = files
@@ -1640,17 +1733,19 @@ pub fn resolve_imports(files: &mut [FileSymbols], manifests: &Manifests) {
                     .iter()
                     .map(|binding| {
                         if !symbols {
-                            return (repository.resolve(binding, file.language), None);
+                            return (repository.resolve(binding, file.language), None, false);
                         }
                         let named =
                             matches!(binding.kind, ImportKind::Named | ImportKind::ReExportNamed);
+                        let module = file.language == Language::Python
+                            && repository.is_python_submodule(binding);
                         let symbol = match (&binding.target_file, &binding.imported_name) {
-                            (ImportTarget::Resolved(target), Some(name)) if named => {
+                            (ImportTarget::Resolved(target), Some(name)) if named && !module => {
                                 repository.symbol_of(target, name)
                             }
                             _ => None,
                         };
-                        (binding.target_file.clone(), symbol)
+                        (binding.target_file.clone(), symbol, module)
                     })
                     .collect()
             })
@@ -1671,7 +1766,10 @@ pub fn resolve_imports(files: &mut [FileSymbols], manifests: &Manifests) {
                     .references
                     .iter()
                     .filter(|_| file.language == Language::Rust)
-                    .filter_map(|reference| reference.qualifier.as_deref())
+                    .zip(&file.reference_facts)
+                    .filter_map(|(reference, facts)| {
+                        facts.path.as_deref().or(reference.qualifier.as_deref())
+                    })
                     .chain(
                         file.value_sites
                             .qualifiers()
@@ -1730,9 +1828,10 @@ pub fn resolve_imports(files: &mut [FileSymbols], manifests: &Manifests) {
             files[position].barrel_not_resolved = true;
         }
         for (file, results) in files.iter_mut().zip(results) {
-            for (binding, (target, symbol)) in file.imports.iter_mut().zip(results) {
+            for (binding, (target, symbol, module)) in file.imports.iter_mut().zip(results) {
                 binding.target_file = target;
                 binding.target_symbol = symbol;
+                binding.names_module = module;
             }
         }
     }

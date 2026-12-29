@@ -15,12 +15,16 @@ use crate::index::model::{ImportBinding, ImportKind, ImportTarget};
 const STRING: &str = "string";
 const STRING_CONTENT: &str = "string_content";
 
-use crate::index::calls::{Call, CallSyntax, Callee, LocalName};
+use crate::index::calls::{value_range, Call, CallSyntax, Callee, LocalName};
 use crate::index::model::{Receiver, ReferenceKind};
 
 const SUPER: &str = "super";
 const OPERATOR_ASSIGNMENT: &str = "operator_assignment";
 const CONSTANT: &str = "constant";
+const RESCUE: &str = "rescue";
+const FOR: &str = "for";
+const LEFT_ASSIGNMENT_LIST: &str = "left_assignment_list";
+const DESTRUCTURED_PARAMETER: &str = "destructured_parameter";
 const PARAMETER_LISTS: &[&str] = &["method_parameters", "block_parameters", "lambda_parameters"];
 const NAMED_PARAMETERS: &[&str] = &[
     "optional_parameter",
@@ -112,13 +116,7 @@ fn in_singleton_class<'tree>(node: Node<'tree>, context: &Context<'_, 'tree>) ->
 /// An instance variable without a known value: its name, and no type.
 fn unknown_instance_variable(name: String) -> LocalName {
     LocalName {
-        name,
-        type_name: None,
-        value_start: None,
-        is_parameter: false,
-        element: false,
-        result_index: None,
-        visible: None,
+        ..LocalName::untyped(name)
     }
 }
 
@@ -131,9 +129,7 @@ fn instance_variable_writes(node: Node<'_>, context: &Context<'_, '_>, out: &mut
     };
     if left.kind() == INSTANCE_VARIABLE {
         let mut local = unknown_instance_variable(context.text(left));
-        local.value_start = node
-            .child_by_field_name("right")
-            .map(|value| value.start_byte());
+        local.value = node.child_by_field_name("right").map(value_range);
         out.push(local);
         return;
     }
@@ -145,6 +141,68 @@ fn instance_variable_writes(node: Node<'_>, context: &Context<'_, '_>, out: &mut
         }
         let mut cursor = target.walk();
         pending.extend(target.named_children(&mut cursor));
+    }
+}
+
+/// Adds each local variable that a list of targets binds, as
+/// `a, (b, *c)` does. An instance variable and a member are not local variables.
+fn target_names(target: Node<'_>, context: &Context<'_, '_>, out: &mut Vec<LocalName>) {
+    let mut pending = vec![target];
+    while let Some(node) = pending.pop() {
+        match node.kind() {
+            IDENTIFIER => out.push(LocalName::untyped(context.text(node))),
+            LEFT_ASSIGNMENT_LIST
+            | DESTRUCTURED_PARAMETER
+            | "destructured_left_assignment"
+            | "rest_assignment"
+            | "splat_parameter" => {
+                let mut cursor = node.walk();
+                let parts: Vec<Node<'_>> = node.named_children(&mut cursor).collect();
+                pending.extend(parts.into_iter().rev());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The names of `a, b = c, d`. Each name has the value at its position. With
+/// a different number of values, or with `*name`, no name has a known value.
+fn assigned_names(
+    left: Node<'_>,
+    right: Option<Node<'_>>,
+    context: &Context<'_, '_>,
+    out: &mut Vec<LocalName>,
+) {
+    let items = |list: Node<'_>| -> Vec<std::ops::Range<usize>> {
+        let mut cursor = list.walk();
+        list.named_children(&mut cursor)
+            .filter(|item| !item.is_extra())
+            .map(value_range)
+            .collect()
+    };
+    let mut cursor = left.walk();
+    let targets: Vec<Node<'_>> = left
+        .named_children(&mut cursor)
+        .filter(|target| !target.is_extra())
+        .collect();
+    let values = right
+        .filter(|right| right.kind() == "right_assignment_list")
+        .map(items)
+        .filter(|values| {
+            values.len() == targets.len()
+                && !targets
+                    .iter()
+                    .any(|target| target.kind() == "rest_assignment")
+        });
+    for (position, target) in targets.into_iter().enumerate() {
+        let value = values.as_ref().map(|values| values[position].clone());
+        match value.filter(|_| target.kind() == IDENTIFIER) {
+            Some(value) => out.push(LocalName {
+                value: Some(value),
+                ..LocalName::untyped(context.text(target))
+            }),
+            None => target_names(target, context, out),
+        }
     }
 }
 
@@ -373,15 +431,26 @@ impl LanguageSpec for Ruby {
     fn local_kinds(&self) -> Vec<&'static str> {
         let mut kinds = self.call_syntax().local_kinds();
         kinds.extend(PARAMETER_LISTS);
-        kinds.push(CALL);
+        kinds.extend([CALL, RESCUE, FOR]);
         kinds
+    }
+
+    fn lambda_kinds(&self) -> &'static [&'static str] {
+        &["block", "do_block", LAMBDA]
     }
 
     fn call_hook_kinds(&self) -> Vec<&'static str> {
         [
             PARAMETER_LISTS,
             NAMED_PARAMETERS,
-            &[SUPER, OPERATOR_ASSIGNMENT],
+            &[
+                SUPER,
+                OPERATOR_ASSIGNMENT,
+                RESCUE,
+                FOR,
+                LEFT_ASSIGNMENT_LIST,
+                DESTRUCTURED_PARAMETER,
+            ],
         ]
         .concat()
     }
@@ -449,8 +518,37 @@ impl LanguageSpec for Ruby {
             instance_variable_writers(node, context, out);
             return;
         }
+        if node.kind() == RESCUE {
+            // `rescue Type => name` binds an object of the type.
+            let name = node
+                .child_by_field_name("variable")
+                .and_then(|variable| variable.named_child(0))
+                .filter(|name| name.kind() == IDENTIFIER);
+            let types = node
+                .child_by_field_name("exceptions")
+                .filter(|types| types.named_child_count() == 1)
+                .and_then(|types| types.named_child(0));
+            if let Some(name) = name {
+                out.push(LocalName {
+                    type_name: types.map(|name| context.text(name)),
+                    ..LocalName::untyped(context.text(name))
+                });
+            }
+            return;
+        }
+        if node.kind() == FOR {
+            if let Some(pattern) = node.child_by_field_name("pattern") {
+                target_names(pattern, context, out);
+            }
+            return;
+        }
         if !PARAMETER_LISTS.contains(&node.kind()) {
             instance_variable_writes(node, context, out);
+            let left = node.child_by_field_name("left");
+            if let Some(left) = left.filter(|left| left.kind() == LEFT_ASSIGNMENT_LIST) {
+                assigned_names(left, node.child_by_field_name("right"), context, out);
+                return;
+            }
             let before = out.len();
             self.call_syntax().locals(node, context, out);
             // `Alias = Name` gives a second name to a class or a module.
@@ -459,12 +557,20 @@ impl LanguageSpec for Ruby {
                 .filter(|right| right.kind() == CONSTANT);
             if let (Some(named), Some(local)) = (named, out.get_mut(before)) {
                 local.type_name = Some(context.text(named));
-                local.value_start = None;
+                local.value = None;
             }
             return;
         }
         let mut cursor = node.walk();
         for parameter in node.named_children(&mut cursor) {
+            if parameter.kind() == DESTRUCTURED_PARAMETER {
+                let first = out.len();
+                target_names(parameter, context, out);
+                for local in &mut out[first..] {
+                    local.is_parameter = true;
+                }
+                continue;
+            }
             let name = match parameter.kind() {
                 IDENTIFIER => Some(parameter),
                 kind if NAMED_PARAMETERS.contains(&kind) => parameter.child_by_field_name("name"),
@@ -472,13 +578,8 @@ impl LanguageSpec for Ruby {
             };
             if let Some(name) = name {
                 out.push(LocalName {
-                    name: context.text(name),
-                    type_name: None,
-                    value_start: None,
                     is_parameter: true,
-                    element: false,
-                    result_index: None,
-                    visible: None,
+                    ..LocalName::untyped(context.text(name))
                 });
             }
         }

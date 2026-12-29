@@ -179,6 +179,12 @@ impl LocalBlocks {
                 .is_some_and(|entry| self.lowest_value_key[entry] < at_key)
     }
 
+    /// The rule of `has_binding_in_scope` for the bindings with a block only.
+    pub(super) fn has_block_in_scope(&self, at: usize) -> bool {
+        let entry = self.nearest_entry(at);
+        entry.is_some_and(|entry| self.lowest_value_key[entry] < at as i64)
+    }
+
     #[cfg(test)]
     fn entries(&self) -> usize {
         self.starts.len()
