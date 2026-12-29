@@ -603,6 +603,24 @@ impl<'a> Resolver<'a> {
         found
     }
 
+    /// The functions `name` of the C++ namespace with the full path `path`.
+    pub(super) fn functions_of_namespace(
+        &self,
+        path: &[&str],
+        name: &str,
+        arity: usize,
+    ) -> Vec<Id> {
+        let holders = self.holders(Family::C, MemberKind::Callable, name);
+        let (Some(holders), Some(last)) = (holders, path.last().copied()) else {
+            return Vec::new();
+        };
+        let last = self.by_name.get_key_value(last).map(|(name, _)| *name);
+        let found = last.and_then(|last| holders.members.get(&Place::AnyFile(last)));
+        let found = found.into_iter().flatten().copied();
+        let complete = |id: &Id| self.facts(*id).container_path.is(path);
+        self.preferred(found.filter(complete).collect(), arity)
+    }
+
     /// The search of `members` from the node `start`.
     fn inherited_members(&self, holders: &Holders<'a>, start: usize, arity: usize) -> Vec<Id> {
         struct Step {

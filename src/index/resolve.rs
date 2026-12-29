@@ -13,6 +13,7 @@ pub mod external;
 mod function_references;
 #[cfg(test)]
 mod go_calls;
+mod inherited_types;
 mod local_blocks;
 mod python_bases;
 mod supertypes;
@@ -449,6 +450,11 @@ struct Resolver<'a> {
     /// resolution of one call asks for the same facts many times.
     /// See `supertypes`.
     placed_types: OnceLock<supertypes::PlacedTypes<'a>>,
+    supertypes_by_nesting: OnceLock<supertypes::SupertypeLists>,
+    scoped_types: OnceLock<supertypes::ScopedTypes<'a>>,
+    cpp_types: RwLock<supertypes::CppTypes<'a>>,
+    /// The results of `types_outside_shared`, by the file and the name.
+    outside_types: RwLock<supertypes::OutsideTypes>,
     imported_types: RwLock<HashMap<supertypes::ImportedName, Arc<Vec<Id>>>>,
     interned_types: RwLock<HashSet<Arc<Vec<Id>>>>,
     key_lists: RwLock<supertypes::KeyLists>,
@@ -857,6 +863,10 @@ impl<'a> Resolver<'a> {
             implementations_cache: RwLock::new(HashMap::new()),
             types_cache: RwLock::new(HashMap::new()),
             placed_types: OnceLock::new(),
+            supertypes_by_nesting: OnceLock::new(),
+            scoped_types: OnceLock::new(),
+            cpp_types: RwLock::default(),
+            outside_types: RwLock::default(),
             imported_types: RwLock::new(HashMap::new()),
             interned_types: RwLock::new(HashSet::new()),
             key_lists: RwLock::new(HashMap::new()),
@@ -1544,26 +1554,7 @@ impl<'a> Resolver<'a> {
     /// known.
     fn types_near(&self, name: &str, qualifier: Option<&str>, file: usize) -> Option<Vec<Id>> {
         let is_type = |id: &Id| self.is_type(*id);
-        // The search reads the shorter list, the files or the types.
-        let in_files = |files: &[usize]| -> Vec<Id> {
-            let all = self.by_name.get(name).map_or(0, Vec::len);
-            if all < files.len() {
-                let files: HashSet<usize> = files.iter().copied().collect();
-                let types = self.types_named(name, file);
-                return types
-                    .iter()
-                    .filter(|id| files.contains(&id.0))
-                    .copied()
-                    .collect();
-            }
-            let files: BTreeSet<usize> = files.iter().copied().collect();
-            files
-                .into_iter()
-                .filter(|other| self.family(*other) == self.family(file))
-                .flat_map(|other| self.named_in(name, other))
-                .filter(is_type)
-                .collect()
-        };
+        let in_files = |files: &[usize]| self.types_in_files(name, file, files);
         if let Some(qualifier) = qualifier {
             let last = segments(qualifier).last().copied().unwrap_or(qualifier);
             let mut bindings = self.imports_named(file, last).peekable();
@@ -1599,6 +1590,37 @@ impl<'a> Resolver<'a> {
         if !found.is_empty() {
             return Some(found);
         }
+        self.types_outside(name, qualifier, file)
+    }
+
+    /// The types `name` of the language family of `file` that the files
+    /// `files` define, in the order of the files.
+    fn types_in_files(&self, name: &str, file: usize, files: &[usize]) -> Vec<Id> {
+        // The search reads the shorter list, the files or the types.
+        let all = self.by_name.get(name).map_or(0, Vec::len);
+        if all < files.len() {
+            let files: HashSet<usize> = files.iter().copied().collect();
+            let types = self.types_named(name, file);
+            return types
+                .iter()
+                .filter(|id| files.contains(&id.0))
+                .copied()
+                .collect();
+        }
+        let files: BTreeSet<usize> = files.iter().copied().collect();
+        files
+            .into_iter()
+            .filter(|other| self.family(*other) == self.family(file))
+            .flat_map(|other| self.named_in(name, other))
+            .filter(|id| self.is_type(*id))
+            .collect()
+    }
+
+    /// The types that `types_near` gives when it does not look at the types
+    /// of the file.
+    fn types_outside(&self, name: &str, qualifier: Option<&str>, file: usize) -> Option<Vec<Id>> {
+        let is_type = |id: &Id| self.is_type(*id);
+        let in_files = |files: &[usize]| self.types_in_files(name, file, files);
         let mut found = Vec::new();
         let mut outside = false;
         // An import of a name does not apply to a name with a qualifier.
@@ -1825,17 +1847,15 @@ impl<'a> Resolver<'a> {
             let traits = self.rust_traits().get(&owner).into_iter().flatten();
             return traits.map(|id| Arc::new(vec![*id])).collect();
         }
-        self.parts(owner)
-            .into_iter()
-            .flat_map(|part| {
-                let parents = self.symbol(part).supertypes.iter();
-                parents.map(move |parent| (part.0, parent))
-            })
-            .map(|(file, parent)| {
+        if self.family(owner.0) == Family::Go {
+            let named = |parent: &String| {
                 let (qualifier, name) = split_type(parent);
-                self.types(&name, qualifier.as_deref(), file)
-            })
-            .collect()
+                self.types(&name, qualifier.as_deref(), owner.0)
+            };
+            return supertypes.iter().map(named).collect();
+        }
+        let parts = self.parts(owner).into_iter();
+        parts.flat_map(|part| self.supertypes(part)).collect()
     }
 
     /// The types that the superclass of a Ruby class can be. The extractor
@@ -2188,8 +2208,13 @@ impl<'a> Resolver<'a> {
             let known = self.external_bases.read().get(&id).copied();
             let mut external = known == Some(true);
             for part in known.map_or_else(|| self.parts(id), |_| Vec::new()) {
+                let texts = &self.symbol(part).supertypes;
+                let lists = self.supertypes(part);
                 for base in &self.facts(part).bases {
-                    let found = self.types(base, None, part.0);
+                    let named = texts.iter().position(|text| split_type(text).1 == *base);
+                    let found = named
+                        .and_then(|position| lists.get(position).cloned())
+                        .unwrap_or_else(|| self.types(base, None, part.0));
                     external |= found.is_empty();
                     for parent in found.iter() {
                         from.entry(*parent).or_insert_with(|| {
@@ -3509,8 +3534,9 @@ impl<'a> Resolver<'a> {
         reference: &Reference,
         qualifier: &str,
         chain: &[Id],
-        start: usize,
+        site: &ReferenceFacts,
     ) -> Outcome {
+        let start = site.start_byte;
         let name = reference.name.as_str();
         // A C++ namespace alias can be the qualifier, or its first name.
         let mut expanded = None;
@@ -3532,6 +3558,24 @@ impl<'a> Resolver<'a> {
         }
         let qualifier = expanded.as_deref().unwrap_or(qualifier);
         let path = segments(qualifier);
+        // The path of `::a::b` is complete.
+        if let (true, Some((last, before))) = (site.global, path.split_last()) {
+            let found = self.functions_of_namespace(&path, name, reference.arity);
+            let found = self.definitions(found, file, reference.arity);
+            if let Some(outcome) = Outcome::of(Basis::QualifiedPath, found) {
+                return outcome;
+            }
+            let before = before.join(".");
+            let before = (!before.is_empty()).then_some(before.as_str());
+            let complete = |id: &Id| self.member_path(*id).is(&path);
+            let near = self.types(last, before, file);
+            let mut types: Vec<Id> = near.iter().copied().filter(complete).collect();
+            if types.is_empty() {
+                let all = self.types_named(last, file);
+                types.extend(all.iter().copied().filter(complete));
+            }
+            return self.on_types(&types, name, reference.arity, Basis::QualifiedPath, file);
+        }
         let facts = &self.files[file];
         // The nearest and then the first import whose local name is the
         // qualifier, or whose module path is the path, or whose local name is
@@ -3721,16 +3765,74 @@ impl<'a> Resolver<'a> {
         self.imported(file, binding, imported, arity)
     }
 
-    /// Resolves a call of a bare name. `start` is the start byte of the call.
-    /// `applied` tells if the name has an argument list or an argument.
+    /// The callee of a call of the bare name `name` for which a C++
+    /// `using scope::name;` in a block around the call is in scope. `None`
+    /// when no such declaration is in scope.
+    ///
+    /// The declaration hides the name in the scopes around the block. The
+    /// syntax does not give the functions that the types of the arguments
+    /// add. When the declared function is not in the repository, the free
+    /// functions with the name are candidates without an edge.
+    fn block_using(
+        &self,
+        file: usize,
+        reference: &Reference,
+        chain: &[Id],
+        site: &ReferenceFacts,
+    ) -> Option<Outcome> {
+        let name = reference.name.as_str();
+        let start = site.start_byte;
+        let declared = self
+            .locals_named(file, name)
+            .filter(|local| local.name.using_scope.is_some())
+            .filter(|local| {
+                let visible = local.name.visible.as_ref();
+                visible.is_some_and(|visible| visible.contains(&start))
+            })
+            .max_by_key(|local| local.name.visible.as_ref().map(|visible| visible.start))?;
+        let scope = declared.name.using_scope.as_deref()?;
+        if scope.is_empty() {
+            let site = ReferenceFacts {
+                global: true,
+                ..site.clone()
+            };
+            return Some(self.bare(file, reference, chain, &site));
+        }
+        let types = self.types(name, Some(scope), file);
+        if let Some(outcome) = Outcome::of(Basis::QualifiedPath, types.to_vec()) {
+            return Some(outcome);
+        }
+        let outcome = self.with_qualifier(file, reference, scope, chain, site);
+        if !outcome.candidates.is_empty() {
+            return Some(outcome);
+        }
+        // A function of a namespace has the namespace as its parent.
+        let is_free = |id: &Id| {
+            let symbol = self.symbol(*id);
+            let in_namespace = |container: &str| {
+                let parent = self.facts(*id).parent;
+                let parent = parent.map(|parent| self.symbol((id.0, parent)));
+                parent.is_some_and(|parent| {
+                    parent.kind == SymbolKind::Module && parent.name == container
+                })
+            };
+            is_callable(symbol) && symbol.container.as_deref().is_none_or(in_namespace)
+        };
+        let free = self.named(name, file).filter(is_free);
+        Some(Outcome::offered(Basis::NameOnly, free.collect()))
+    }
+
+    /// Resolves a call of a bare name.
     fn bare(
         &self,
         file: usize,
         reference: &Reference,
         chain: &[Id],
-        start: usize,
-        applied: bool,
+        site: &ReferenceFacts,
     ) -> Outcome {
+        let start = site.start_byte;
+        // The name has an argument list or an argument.
+        let applied = site.end_byte != reference.name_range.end_byte;
         let name = reference.name.as_str();
         let arity = reference.arity;
         let family = self.family(file);
@@ -3766,9 +3868,19 @@ impl<'a> Resolver<'a> {
                     .unwrap_or_else(|| Outcome::none(Status::Unresolved));
             }
         }
+        if family == Family::C && !site.global {
+            if let Some(outcome) = self.block_using(file, reference, chain, site) {
+                return outcome;
+            }
+        }
+        // The functions of the namespaces around a C++ type.
+        let mut around = Vec::new();
         // Java cannot call a local variable with the syntax of a function
-        // call. A local variable as a value can hold a lambda.
-        if family != Family::Java || reference.kind == ReferenceKind::FunctionReference {
+        // call. A local variable as a value can hold a lambda. C++ `::name`
+        // starts at the global scope.
+        if !site.global
+            && (family != Family::Java || reference.kind == ReferenceKind::FunctionReference)
+        {
             // A function of an enclosing function or module is in scope. A
             // method of an enclosing type is not.
             let in_scope =
@@ -3806,6 +3918,17 @@ impl<'a> Resolver<'a> {
                     return self.bare_import(file, binding, name, arity);
                 }
             }
+            // A member of a C++ type and a local name hide them.
+            let in_namespace = |id: &Id| {
+                let parent = self.facts(*id).parent;
+                parent.is_some_and(|parent| self.symbol((file, parent)).kind == SymbolKind::Module)
+            };
+            if family == Family::C
+                && self.enclosing_type(chain).is_some()
+                && lexical.iter().all(in_namespace)
+            {
+                around = std::mem::take(&mut lexical);
+            }
             if let Some(outcome) = Outcome::of(Basis::LexicalScope, lexical) {
                 return outcome;
             }
@@ -3814,10 +3937,12 @@ impl<'a> Resolver<'a> {
                 return Outcome::none(Status::Unresolved);
             }
         }
-        if matches!(
-            family,
-            Family::Java | Family::CSharp | Family::C | Family::Ruby
-        ) {
+        if !site.global
+            && matches!(
+                family,
+                Family::Java | Family::CSharp | Family::C | Family::Ruby
+            )
+        {
             // A parent class outside the repository can have a member with
             // the name, and that member hides the member of an outer type.
             let mut hidden = false;
@@ -3846,6 +3971,9 @@ impl<'a> Resolver<'a> {
                 next = self.outer_type(owner);
                 hidden |= next.is_some() && self.has_external_base(owner);
             }
+        }
+        if let Some(outcome) = Outcome::of(Basis::LexicalScope, around) {
+            return outcome;
         }
         let mut same_file = self.preferred(
             self.top_level(name, &[file])
@@ -5161,17 +5289,10 @@ impl<'a> Resolver<'a> {
                                 ),
                             }
                         }
-                        None => {
-                            self.with_qualifier(file, reference, qualifier, &chain, site.start_byte)
-                        }
+                        None => self.with_qualifier(file, reference, qualifier, &chain, site),
                     }
                 }
-                None => {
-                    let start = site.start_byte;
-                    // A call with an argument list or an argument.
-                    let applied = site.end_byte != reference.name_range.end_byte;
-                    self.bare(file, reference, &chain, start, applied)
-                }
+                None => self.bare(file, reference, &chain, site),
             },
         }
     }

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use omen::analyzers::cohesion::{Analysis, Analyzer, ClassMetrics};
 use omen::core::Language;
-use omen::index::build::CodeIndex;
+use omen::index::build::{is_manifest, CodeIndex};
 use omen::index::members::{class_model, ClassModel};
 
 fn analyze(sources: &[(&str, &str)]) -> Analysis {
@@ -23,11 +23,17 @@ fn analyze(sources: &[(&str, &str)]) -> Analysis {
             .map(|(_, text)| text.as_bytes().to_vec())
             .ok_or_else(|| omen::core::Error::git("no such file".to_string()))
     };
-    let list = |_: &Path| -> Vec<PathBuf> { Vec::new() };
-    let files: Vec<PathBuf> = sources
+    // The project files are not source files. The index lists them.
+    let (projects, files): (Vec<PathBuf>, Vec<PathBuf>) = sources
         .iter()
         .map(|(name, _)| PathBuf::from(name))
-        .collect();
+        .partition(|path| is_manifest(path));
+    let list = |directory: &Path| -> Vec<PathBuf> {
+        let directory = directory.strip_prefix(".").unwrap_or(directory);
+        let mut found = projects.clone();
+        found.retain(|path| path.parent() == Some(directory));
+        found
+    };
     let index = CodeIndex::build(Path::new("."), &files, &read, &list);
     Analyzer::new().analyze_index(&index, &HashSet::new())
 }
@@ -1603,4 +1609,263 @@ fn test_the_declarations_of_a_typescript_interface_are_one_base() {
     let analysis = analyze(&[("a.ts", source)]);
     let saw = hierarchy_of(&analysis, "Saw");
     assert_eq!(saw, [(1, 0)]);
+}
+
+/// The body of a class can name a nested type that the class inherits. The
+/// inherited type hides a type of the package or of the namespace.
+#[test]
+fn test_a_base_can_be_an_inherited_nested_type() {
+    let hierarchy = |sources: &[(&str, &str)], names: &[&str]| -> Vec<(u32, u32)> {
+        let analysis = analyze(sources);
+        let of = |name: &&str| {
+            let found = class(&analysis, name);
+            (found.dit, found.noc)
+        };
+        names.iter().map(of).collect()
+    };
+    let java = "class Root {}\nclass Mid extends Root {}\nclass Base { static class Handler extends Mid {} }\nclass Sub extends Base { static class Mine extends Handler {} static class Qual extends Base.Handler {} }\n";
+    assert_eq!(
+        hierarchy(&[("A.java", java)], &["Handler", "Mine", "Qual"]),
+        [(2, 2), (3, 0), (3, 0)]
+    );
+    let csharp = "class R {}\nclass Bas { public class Hand : R {} }\nclass Su : Bas { class Min : Hand {} class Qua : Bas.Hand {} }\n";
+    assert_eq!(
+        hierarchy(&[("a.cs", csharp)], &["Hand", "Min", "Qua"]),
+        [(1, 2), (2, 0), (2, 0)]
+    );
+
+    // A qualifier can be a subclass, and a subclass can be far from the base.
+    let java = "class Root {}\nclass Base { static class Handler extends Root {} }\nclass Sub extends Base {}\nclass Low extends Sub { class Deep { class Mine extends Handler {} } }\nclass Other extends Sub.Handler {}\n";
+    assert_eq!(
+        hierarchy(&[("A.java", java)], &["Handler", "Mine", "Other"]),
+        [(1, 2), (2, 0), (2, 0)]
+    );
+    let csharp = "class R {}\nclass Bas<T> { public class Hand : R {} public class Hand<U> {} }\nclass Su : Bas<int> {}\nclass Low : Su { class Deep { class Min : Hand {} } }\nclass Oth : Su.Hand {}\nclass Gen : Bas<int>.Hand {}\n";
+    assert_eq!(
+        hierarchy(&[("a.cs", csharp)], &["Min", "Oth", "Gen"]),
+        [(2, 0), (2, 0), (2, 0)]
+    );
+
+    // An inherited type comes before a type of the package, and an import of
+    // the class and a full name give the class.
+    let base = "package p;\npublic class Base { public static class Handler { } private static class Hidden { } static class Near { } }\n";
+    for (file, text) in [
+        ("q/Sub.java", "package q;\nimport p.Base;\nclass Sub extends Base { static class Mine extends Handler {} }\n"),
+        ("q/Sub.java", "package q;\nimport p.*;\nclass Sub extends Base { static class Mine extends Sub.Handler {} }\n"),
+        ("q/Sub.java", "package q;\nclass Sub extends p.Base { static class Mine extends q.Sub.Handler {} }\n"),
+        ("q/Sub.java", "package q;\nimport x.Handler;\nclass Sub extends p.Base { static class Mine extends Handler {} }\n"),
+    ] {
+        let top = ("q/Handler.java", "package q;\nclass Handler {}\n");
+        let analysis = analyze(&[("p/Base.java", base), top, (file, text)]);
+        assert_eq!(depth_and_children(&analysis, "p/Base.java", "Handler"), (0, 1), "{text}");
+        assert_eq!(depth_and_children(&analysis, "q/Handler.java", "Handler"), (0, 0), "{text}");
+    }
+    let base = "namespace P;\npublic class Base { public class Handler { } class Hidden { } }\n";
+    for text in [
+        "using P;\nnamespace Q;\nclass Sub : Base { class Mine : Handler {} }\n",
+        "namespace Q;\nclass Sub : P.Base { class Mine : Q.Sub.Handler {} }\n",
+        "namespace Q;\nclass Sub : global::P.Base { class Mine : global::Q.Sub.Handler {} }\n",
+    ] {
+        let top = ("h.cs", "namespace Q;\nclass Handler {}\n");
+        let analysis = analyze(&[("b.cs", base), top, ("s.cs", text)]);
+        assert_eq!(
+            depth_and_children(&analysis, "b.cs", "Handler"),
+            (0, 1),
+            "{text}"
+        );
+        assert_eq!(
+            depth_and_children(&analysis, "h.cs", "Handler"),
+            (0, 0),
+            "{text}"
+        );
+    }
+
+    // A subclass does not inherit a type that it cannot use.
+    let base = "package p;\npublic class Base { public static class Handler { } private static class Hidden { } static class Near { } }\n";
+    for name in ["Hidden", "Near"] {
+        let text = format!("package q;\nclass Sub extends p.Base {{ static class Mine extends {name} {{}} }}\nclass {name} {{}}\n");
+        let analysis = analyze(&[("p/Base.java", base), ("q/Sub.java", &text)]);
+        assert_eq!(depth_and_children(&analysis, "p/Base.java", name), (0, 0));
+        assert_eq!(depth_and_children(&analysis, "q/Sub.java", name), (0, 1));
+    }
+    let text = "class Base { class Hidden {} }\nclass Hidden {}\nclass Sub : Base { class Mine : Hidden {} }\n";
+    let analysis = analyze(&[("a.cs", text)]);
+    assert_eq!(hierarchy_of(&analysis, "Hidden"), [(0, 0), (0, 1)]);
+}
+
+/// Invalid source can make a cycle of types. The search ends.
+#[test]
+fn test_a_cycle_of_inherited_nested_types_ends() {
+    let java = "class A extends B.In { static class In extends C {} }\nclass B extends A.In { static class In extends C {} }\nclass C extends A { static class Out extends In {} static class In extends Out {} }\n";
+    assert_eq!(analyze(&[("A.java", java)]).classes.len(), 7);
+    let csharp = "class A : B.In { public class In : C {} }\nclass B : A.In { public class In : C {} }\nclass C : A { public class Out : In {} public class In : Out {} }\n";
+    assert_eq!(analyze(&[("a.cs", csharp)]).classes.len(), 7);
+}
+
+/// The SDK makes a `global using` directive from each `Using` item of the
+/// project, also from an item of the nearest `Directory.Build.props` file.
+#[test]
+fn test_a_using_item_of_a_csharp_project_gives_a_base() {
+    let core = "namespace My.Core;\npublic class Root {}\npublic class Entity : Root {}\n";
+    let app = "namespace My.App;\nclass Order : Entity {}\n";
+    let item = |attributes: &str| {
+        format!("<Project><ItemGroup><Using {attributes} /></ItemGroup></Project>")
+    };
+    let using = item("Include=\"My.Core\"");
+    const EMPTY: &str = "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>";
+    // A base that is not found is a root, thus the depth is 1.
+    let depth = |projects: &[(&str, &str)]| {
+        let mut sources = vec![("Core/e.cs", core), ("App/o.cs", app)];
+        sources.extend(projects);
+        let analysis = analyze(&sources);
+        let order = depth_and_children(&analysis, "App/o.cs", "Order").0;
+        let entity = depth_and_children(&analysis, "Core/e.cs", "Entity").1;
+        (order, entity)
+    };
+    fn own(text: &str) -> [(&str, &str); 2] {
+        [("Core/Core.csproj", EMPTY), ("App/App.csproj", text)]
+    }
+    assert_eq!(depth(&own(&using)), (2, 1));
+    for attributes in [
+        "Include=\"My.Core\" Static=\"true\"",
+        "Include=\"My.Core\" Alias=\"Core\"",
+        "Include=\"My.Core\" Condition=\"true\"",
+    ] {
+        let text = item(attributes);
+        assert_eq!(depth(&own(&text)), (1, 0), "{attributes}");
+    }
+    // The item of a different project does not apply.
+    let other = [
+        ("Core/Core.csproj", using.as_str()),
+        ("App/App.csproj", EMPTY),
+    ];
+    assert_eq!(depth(&other), (1, 0));
+    // The nearest properties file applies to each project below it.
+    let inherited = [
+        ("Directory.Build.props", using.as_str()),
+        ("App/App.csproj", EMPTY),
+    ];
+    assert_eq!(depth(&inherited), (2, 1));
+    let nearer = [
+        ("Directory.Build.props", using.as_str()),
+        ("App/Directory.Build.props", EMPTY),
+        ("App/App.csproj", EMPTY),
+    ];
+    assert_eq!(depth(&nearer), (1, 0));
+    let removed = item("Remove=\"My.Core\"");
+    let removed = [
+        ("Directory.Build.props", using.as_str()),
+        ("App/App.csproj", &removed),
+    ];
+    assert_eq!(depth(&removed), (1, 0));
+}
+
+/// A nested type is not in scope at the base clause of a class outside its
+/// container. The import, or the type of the module, is the base.
+#[test]
+fn test_a_nested_type_that_is_not_in_scope_is_not_a_base() {
+    let children = |sources: &[(&str, &str)], name: &str| {
+        let analysis = analyze(sources);
+        let of = |file: &str| {
+            let mut found: Vec<u32> = analysis
+                .classes
+                .iter()
+                .filter(|class| class.file == file && class.class_name == name)
+                .map(|class| class.noc)
+                .collect();
+            found.sort_unstable();
+            found
+        };
+        sources.iter().map(|(file, _)| of(file)).collect::<Vec<_>>()
+    };
+    let none: Vec<u32> = Vec::new();
+    // The other file has the base.
+    for (user, base) in [
+        (
+            ("a.py", "from base import Config\nclass App(Config):\n    pass\nclass Model:\n    class Config:\n        pass\n"),
+            ("base.py", "class Config:\n    pass\n"),
+        ),
+        (
+            ("y/K.java", "package y;\nimport x.Config;\nclass K extends Config {}\nclass Other { static class Config {} }\n"),
+            ("x/Config.java", "package x;\npublic class Config {}\n"),
+        ),
+        (
+            ("a.ts", "import { Config } from \"./b\";\nclass K extends Config {}\nnamespace N { export class Config {} }\n"),
+            ("b.ts", "export class Config {}\n"),
+        ),
+        (
+            ("a.tsx", "import { Config } from \"./b\";\nclass K extends Config {}\nnamespace N { export class Config {} }\n"),
+            ("b.ts", "export class Config {}\n"),
+        ),
+        (
+            ("a.js", "import { Config } from \"./b.js\";\nclass K extends Config {}\nfunction make() { class Config {} return Config; }\n"),
+            ("b.js", "export class Config {}\n"),
+        ),
+        (
+            ("a.cpp", "#include \"b.h\"\nclass K : public Config {};\nstruct Model { struct Config {}; };\n"),
+            ("b.h", "class Config {};\n"),
+        ),
+        (
+            ("a.cs", "using Config = Lib.Config;\nclass K : Config {}\nclass Other { public class Config {} }\n"),
+            ("b.cs", "namespace Lib { public class Config {} }\n"),
+        ),
+    ] {
+        assert_eq!(children(&[user, base], "Config"), [[0], [1]], "{}", user.0);
+    }
+    // One file has both types.
+    for (file, text) in [
+        ("a.py", "class Config:\n    pass\nclass App(Config):\n    pass\nclass Model:\n    class Config:\n        pass\n"),
+        ("a.ts", "class Config {}\nclass K extends Config {}\nnamespace N { export class Config {} }\n"),
+        ("a.cpp", "class Config {};\nclass K : public Config {};\nstruct Model { struct Config {}; };\n"),
+        ("A.java", "class Config {}\nclass K extends Config {}\nclass Other { static class Config {} }\n"),
+        ("a.cs", "class Config {}\nclass K : Config {}\nclass Other { public class Config {} }\n"),
+    ] {
+        assert_eq!(children(&[(file, text)], "Config"), [[0, 1]], "{file}");
+    }
+    // The innermost scope gives the type. Python does not look in the class
+    // around a class.
+    for (file, text, expected) in [
+        ("a.py", "class Config:\n    pass\nclass Model:\n    class Config:\n        pass\n    class Meta(Config):\n        pass\n", vec![0, 1]),
+        ("b.py", "class Config:\n    pass\nclass Model:\n    class Config:\n        pass\n    class Meta:\n        class Low(Config):\n            pass\n", vec![0, 1]),
+        ("a.ts", "class Config {}\nnamespace N { class Config {} namespace M { class K extends Config {} } }\n", vec![0, 1]),
+        ("a.cpp", "class Config {};\nnamespace n { class Config {}; }\nnamespace n { class K : public Config {}; }\n", vec![0, 1]),
+    ] {
+        assert_eq!(children(&[(file, text)], "Config"), [expected], "{file}");
+    }
+    let hidden = "class Config:\n    pass\nclass Model:\n    class Config:\n        pass\n    class Meta:\n        class Low(Config):\n            pass\n";
+    let analysis = analyze(&[("a.py", hidden)]);
+    assert_eq!(hierarchy_of(&analysis, "Config")[0], (0, 1));
+    // A class with the name of its imported base.
+    let same = [
+        (
+            "a.py",
+            "from base import Config\nclass Config(Config):\n    pass\n",
+        ),
+        ("base.py", "class Config:\n    pass\n"),
+    ];
+    assert_eq!(children(&same, "Config"), [[0], [1]]);
+    // A later class with the same name extends the class before it.
+    for (file, text) in [
+        (
+            "a.py",
+            "class Config:\n    pass\nclass Config(Config):\n    pass\nclass Config(Config):\n    pass\n",
+        ),
+        (
+            "a.ts",
+            "function make() {\n  let Config = Outside;\n  Config = class {}\n  Config = class extends Config {}\n  Config = class extends Config {}\n}\n",
+        ),
+    ] {
+        let analysis = analyze(&[(file, text)]);
+        assert_eq!(
+            hierarchy_of(&analysis, "Config"),
+            [(0, 1), (1, 1), (2, 0)],
+            "{file}"
+        );
+    }
+    // The import is from outside the repository.
+    let outside = "from lib import Config\nclass App(Config):\n    pass\nclass Model:\n    class Config:\n        pass\n";
+    assert_eq!(
+        children(&[("a.py", outside), ("b.py", "")], "Config"),
+        [vec![0], none]
+    );
 }

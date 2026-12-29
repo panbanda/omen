@@ -252,6 +252,8 @@ impl CallSyntax {
             };
             let qualifier = match qualifier {
                 Some(first) if !inner.is_empty() => Some(format!("{first}::{}", inner.join("::"))),
+                // C++ `::a::b` starts at the global scope.
+                None if scope.is_none() && !inner.is_empty() => Some(inner.join("::")),
                 other => other,
             };
             return Some(Callee {
@@ -643,6 +645,9 @@ pub struct LocalName {
     /// The bytes where the name is visible, when this is not the block that
     /// contains the declaration.
     pub visible: Option<std::ops::Range<usize>>,
+    /// The scope that a C++ `using scope::name;` in a function names. It is
+    /// empty for `using ::name;`. The name is not a variable.
+    pub using_scope: Option<String>,
 }
 
 impl LocalName {
@@ -658,6 +663,7 @@ impl LocalName {
             entered: false,
             result_index: None,
             visible: None,
+            using_scope: None,
         }
     }
 
