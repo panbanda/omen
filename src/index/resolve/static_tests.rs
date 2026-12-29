@@ -142,3 +142,167 @@ int hidden(int (*code)(int value), int value) {
         assert_eq!(edges(&[(file, source)], file), expected);
     }
 }
+
+#[test]
+fn test_rust_use_binds_its_name_in_its_block_only() {
+    let source = r#"
+mod near {
+    pub fn helper() {}
+    pub fn other() {}
+}
+mod unix;
+mod unix_impl {
+    pub fn run() {}
+}
+mod win;
+mod win_impl {
+    pub fn run() {}
+}
+fn helper() {}
+pub fn block() {
+    helper();
+    {
+        helper();
+        use near::helper;
+        helper();
+        fn inner() {
+            helper();
+        }
+        inner();
+        {
+            let helper = near::other;
+            helper();
+        }
+    }
+    helper();
+}
+pub fn siblings(unix: bool) {
+    if unix {
+        use unix_impl::run;
+        run();
+    } else {
+        use win_impl::run;
+        run();
+    }
+    match unix {
+        true => {
+            use unix::Start;
+            Start::go();
+        }
+        false => {
+            use win::Start;
+            Start::go();
+        }
+    }
+}
+"#;
+    let module = "pub struct Start;\nimpl Start {\n    pub fn go() {}\n}\n";
+    let files = [
+        ("src/lib.rs", source),
+        ("src/unix.rs", module),
+        ("src/win.rs", module),
+    ];
+    assert_eq!(
+        edges(&files, "src/lib.rs"),
+        [
+            "16 helper -> src/lib.rs#helper",
+            "18 helper -> src/lib.rs#near.helper",
+            "20 helper -> src/lib.rs#near.helper",
+            "22 helper -> src/lib.rs#near.helper",
+            "24 inner -> src/lib.rs#block.inner",
+            "27 helper Unresolved",
+            "30 helper -> src/lib.rs#helper",
+            "35 run -> src/lib.rs#unix_impl.run",
+            "38 run -> src/lib.rs#win_impl.run",
+            "43 Start::go -> src/unix.rs#Start.go",
+            "47 Start::go -> src/win.rs#Start.go",
+        ]
+    );
+}
+
+/// `const` and `let` end with their block, and `var` does not.
+#[test]
+fn test_ecma_require_binds_its_name_in_its_block_only() {
+    let source = r#"
+function helper() {}
+function block(first) {
+  helper();
+  if (first) {
+    const { helper } = require("./near");
+    helper();
+    const other = require("./near");
+    other.helper();
+  } else {
+    const other = require("./far");
+    other.helper();
+  }
+  helper();
+}
+function hoisted(first) {
+  if (first) {
+    var { helper } = require("./near");
+  }
+  helper();
+}
+async function later(first) {
+  if (first) {
+    const { helper } = await import("./far");
+    helper();
+  }
+  helper();
+}
+if (process.argv) {
+  const { helper } = require("./near");
+  helper();
+}
+helper();
+"#;
+    let module = "exports.helper = function helper() {};\n";
+    for extension in ["js", "ts"] {
+        let main = format!("main.{extension}");
+        let files = [
+            (main.as_str(), source),
+            ("near.js", module),
+            ("far.js", module),
+        ];
+        assert_eq!(
+            edges(&files, &main)
+                .into_iter()
+                .filter(|edge| edge.contains("helper"))
+                .collect::<Vec<_>>(),
+            [
+                format!("4 helper -> {main}#helper"),
+                "7 helper -> near.js#helper".into(),
+                "9 other.helper -> near.js#helper".into(),
+                "12 other.helper -> far.js#helper".into(),
+                format!("14 helper -> {main}#helper"),
+                "20 helper -> near.js#helper".into(),
+                "25 helper -> far.js#helper".into(),
+                format!("27 helper -> {main}#helper"),
+                "31 helper -> near.js#helper".into(),
+                format!("33 helper -> {main}#helper"),
+            ]
+        );
+    }
+}
+
+/// A Python function has no block, thus an import in it binds the full function.
+/// The other function has no name `helper`.
+#[test]
+fn test_python_import_binds_its_name_in_the_function() {
+    let main = r#"
+def run(first):
+    if first:
+        from near import helper
+    helper()
+
+
+def other():
+    helper()
+"#;
+    let files = [("main.py", main), ("near.py", "def helper():\n    pass\n")];
+    assert_eq!(
+        edges(&files, "main.py"),
+        ["5 helper -> near.py#helper", "9 helper Ambiguous"]
+    );
+}

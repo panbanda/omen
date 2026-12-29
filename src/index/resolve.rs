@@ -909,12 +909,35 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// The import of `name` that a reference in `chain` sees: the one in the
-    /// nearest definition, and the first one there.
-    fn import_in_scope(&self, file: usize, name: &str, chain: &[Id]) -> Option<&'a ImportBinding> {
+    /// The place of an import for a reference at the byte `at` in `chain`: the
+    /// depth of `import_depth` and the size of the block that contains the
+    /// import. The nearest import has the smallest place. `None` when the
+    /// name of the import is not visible at the byte, as after its block.
+    fn import_place(
+        &self,
+        binding: &ImportBinding,
+        chain: &[Id],
+        at: usize,
+    ) -> Option<(usize, usize)> {
+        let size = match &binding.block {
+            Some(block) => block.contains(&at).then(|| block.len())?,
+            None => usize::MAX,
+        };
+        Some((self.import_depth(binding, chain)?, size))
+    }
+
+    /// The import of `name` that a reference at the byte `at` in `chain` sees:
+    /// the one in the nearest definition and block, and the first one there.
+    fn import_in_scope(
+        &self,
+        file: usize,
+        name: &str,
+        chain: &[Id],
+        at: usize,
+    ) -> Option<&'a ImportBinding> {
         self.imports_named(file, name)
-            .filter_map(|binding| Some((self.import_depth(binding, chain)?, binding)))
-            .min_by_key(|(depth, _)| *depth)
+            .filter_map(|binding| Some((self.import_place(binding, chain, at)?, binding)))
+            .min_by_key(|(place, _)| *place)
             .map(|(_, binding)| binding)
     }
 
@@ -3395,7 +3418,7 @@ impl<'a> Resolver<'a> {
             return Outcome::of(Basis::LexicalScope, vec![closure])
                 .unwrap_or_else(|| Outcome::none(Status::Unresolved));
         }
-        let binding = self.import_in_scope(file, x, chain);
+        let binding = self.import_in_scope(file, x, chain, at);
         // `const a = require('b')` is an import and a local name of the same
         // scope. The import gives the files. A local name of a definition in
         // that scope hides the import.
@@ -3561,8 +3584,8 @@ impl<'a> Resolver<'a> {
         .flatten()
         .flatten()
         .filter_map(|position| {
-            let depth = self.import_depth(&facts.imports[*position], chain)?;
-            Some((depth, *position))
+            let place = self.import_place(&facts.imports[*position], chain, start)?;
+            Some((place, *position))
         })
         .min()
         .map(|(_, position)| &facts.imports[position]);
@@ -3604,6 +3627,8 @@ impl<'a> Resolver<'a> {
             let import = self.imports_named(file, name).find(|binding| {
                 let owner = binding.owner.map(|owner| self.member_path((file, owner)));
                 match owner {
+                    // The import of a block is not an item of the module.
+                    _ if binding.block.is_some() => false,
                     None => modules.is_empty(),
                     Some(owner) => owner.is(modules),
                 }
@@ -3807,8 +3832,8 @@ impl<'a> Resolver<'a> {
             // An import in a function hides a definition and a local name of
             // the scopes around that function, and of the file.
             let import = self
-                .import_in_scope(file, name, chain)
-                .filter(|binding| binding.owner.is_some());
+                .import_in_scope(file, name, chain, start)
+                .filter(|binding| binding.owner.is_some() || binding.block.is_some());
             if let Some(binding) = import {
                 let depth = self.import_depth(binding, chain).unwrap_or(chain.len());
                 let nearer = &chain[..depth];
@@ -3817,7 +3842,20 @@ impl<'a> Resolver<'a> {
                     .first()
                     .and_then(|id| self.facts(*id).parent)
                     .is_some_and(|parent| nearer.iter().any(|id| id.1 == parent));
-                if !hidden && !self.binds_value(owners, file, name, start) {
+                // So does a local name in the block of the import.
+                let in_block = binding.block.as_ref().is_some_and(|block| {
+                    let local = self.local(&chain[depth..], file, name, Some(start));
+                    local.is_some_and(|local| {
+                        let inner = local.block.as_ref();
+                        let inner = inner.is_some_and(|inner| {
+                            block.start <= inner.start && inner.end <= block.end
+                        });
+                        let value = local.name.value_start();
+                        let import = binding.range.start_byte..binding.range.end_byte;
+                        inner && value.is_none_or(|at| at < start && !import.contains(&at))
+                    })
+                });
+                if !hidden && !in_block && !self.binds_value(owners, file, name, start) {
                     return self.bare_import(file, binding, name, arity);
                 }
             }
@@ -3910,7 +3948,7 @@ impl<'a> Resolver<'a> {
         }
         let binding = self
             .imports_named(file, name)
-            .filter(|binding| self.import_depth(binding, chain).is_some())
+            .filter(|binding| self.import_place(binding, chain, start).is_some())
             .find(|binding| matches!(binding.kind, ImportKind::Named | ImportKind::ReExportNamed));
         if let Some(binding) = binding {
             return self.bare_import(file, binding, name, arity);

@@ -1177,7 +1177,7 @@ impl<'a> Resolver<'a> {
 
     /// The import of `name` that the call of the scope sees.
     fn binding_in_scope(&self, scope: Scope<'_>, name: &str) -> Option<&'a ImportBinding> {
-        self.import_in_scope(scope.file, name, scope.chain)
+        self.import_in_scope(scope.file, name, scope.chain, scope.start)
     }
 
     fn local_in_scope(&self, scope: Scope<'_>, name: &str) -> Option<&'a Local> {

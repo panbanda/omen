@@ -266,7 +266,9 @@ interface of the repository that has the name of the method.
   `switch` pattern, a Go type switch, a range and a `select` case, and a C++
   structured binding. The name is visible only in its block.
 - An import in a function binds the name in that function. The nearest binding
-  of a name gives the target.
+  of a name gives the target. A Rust `use`, and a JavaScript or TypeScript
+  `const` or `let` with `require()` or `await import()`, bind the name only in
+  their block. A `var` binds it in the full function.
 - Python `import a.b` binds the name `a`, the package. `a.run()` calls a function
   of `a/__init__.py`, and `a.b.run()` calls a function of the module. A module is
   not a function.

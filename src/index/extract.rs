@@ -845,6 +845,7 @@ impl<'tree> Context<'_, 'tree> {
             target_symbol: None,
             type_only: false,
             names_module: false,
+            block: None,
             owner: None,
         }
     }
@@ -1739,8 +1740,13 @@ impl<'tree> Extractor<'_, 'tree> {
                 node_memo: &self.node_memo,
             };
             if imports {
+                let before = self.imports.len();
                 self.spec.imports(node, &context, &mut self.imports);
                 let owner = self.owner();
+                let block = self.import_block();
+                for binding in &mut self.imports[before..] {
+                    binding.block = block.clone();
+                }
                 self.import_owners.resize(self.imports.len(), owner);
                 self.export_aliases
                     .extend(self.spec.export_aliases(node, &context));
@@ -1876,6 +1882,23 @@ impl<'tree> Extractor<'_, 'tree> {
             return None;
         }
         self.blocks.last().map(|block| block.byte_range())
+    }
+
+    /// The bytes of the block that limits the name of an import at the walk.
+    fn import_block(&self) -> Option<std::ops::Range<usize>> {
+        let limits = match self.language {
+            Language::Rust => true,
+            Language::JavaScript | Language::Jsx | Language::TypeScript | Language::Tsx => {
+                // `const a = await require("a")` has three nodes above the call.
+                let mut above = self.ancestors.iter().rev().take(3);
+                above.all(|ancestor| self.spec.is_block_local(Some(*ancestor)))
+            }
+            _ => false,
+        };
+        self.blocks
+            .last()
+            .filter(|_| limits)
+            .map(|block| block.byte_range())
     }
 
     fn leave(&mut self, depth: usize) {
