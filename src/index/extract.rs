@@ -147,6 +147,8 @@ pub struct Draft<'tree> {
     /// A method that a call defines without a body of its own, as Ruby
     /// `attr_reader :name` does. One node can define several of them.
     pub generated: Option<GeneratedFor>,
+    /// The method to which the definition gives a second name.
+    pub alias_of: Option<AliasOf>,
     /// The wrapper type of the `self` parameter of a Rust method, as `Arc`
     /// for `self: &Arc<Self>`.
     pub self_wrapper: Option<&'static str>,
@@ -154,6 +156,18 @@ pub struct Draft<'tree> {
     /// `class << self` are. Its instance variables are those of the class
     /// object.
     pub singleton: bool,
+    /// A C# type declaration with `partial`. The other declarations with
+    /// `partial` are parts of the same type.
+    pub partial: bool,
+}
+
+/// The method to which Ruby `alias` or PHP `use Trait { name as other; }`
+/// gives a second name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AliasOf {
+    pub name: String,
+    /// The PHP trait that the clause names.
+    pub owner: Option<String>,
 }
 
 /// The objects that have a method that a call generates.
@@ -210,11 +224,15 @@ pub struct LinkFacts {
     pub self_wrapper: Option<&'static str>,
     /// See `Draft::generated`.
     pub generated: Option<GeneratedFor>,
+    /// See `Draft::alias_of`.
+    pub alias_of: Option<AliasOf>,
     /// The names, different from its own, under which the module exports
     /// this top-level symbol, as `export { a as b }` gives `b` to `a`.
     pub export_aliases: Vec<String>,
     /// See `Draft::singleton`.
     pub singleton: bool,
+    /// See `Draft::partial`.
+    pub partial: bool,
 }
 
 /// Facts of a reference that only the resolver uses.
@@ -236,6 +254,8 @@ pub struct ReferenceFacts {
     /// The type to which the receiver expression is converted, as `Type` in
     /// `(value as Type).run()`.
     pub receiver_type: Option<String>,
+    /// The call is the tag of a JSX element. A component is a function or a class.
+    pub component: bool,
     /// The qualifier of a Rust reference in an inline module, given from the
     /// file, when its text starts with `self` or `super`.
     pub path: Option<String>,
@@ -864,6 +884,15 @@ pub trait LanguageSpec: Sync {
         Vec::new()
     }
 
+    /// The method to which a node of `generated_kinds` gives a second name.
+    fn alias_of<'tree>(
+        &self,
+        _node: Node<'tree>,
+        _context: &Context<'_, 'tree>,
+    ) -> Option<AliasOf> {
+        None
+    }
+
     /// Corrects the draft that the table gave. If the result is `false`, the
     /// node is not a definition.
     fn refine<'tree>(&self, _draft: &mut Draft<'tree>, _context: &Context<'_, 'tree>) -> bool {
@@ -883,6 +912,16 @@ pub trait LanguageSpec: Sync {
         _node: Node<'tree>,
         _context: &Context<'_, 'tree>,
     ) -> Option<Scope<'tree>> {
+        None
+    }
+
+    /// The type and the trait of a block that implements the trait for the
+    /// type, for a node of `scope_kinds`.
+    fn implementation(
+        &self,
+        _node: Node<'_>,
+        _context: &Context<'_, '_>,
+    ) -> Option<(String, String)> {
         None
     }
 
@@ -1274,6 +1313,7 @@ impl ValueSites {
             receiver_path: receiver_text
                 .and_then(|text| name_path(text).or_else(|| indexed_path(text)))
                 .map(ReceiverPath::from),
+            component: false,
             receiver_type: None,
             path: site.path.map(|path| self.text_of(path).to_string()),
             receiver_indexed: receiver_text.is_some_and(|text| indexed_path(text).is_some()),
@@ -1354,6 +1394,9 @@ struct Extractor<'a, 'tree> {
     /// Each use of a name as a value, with its owner and its closure flag.
     values: Vec<(ValueUse<'tree>, Option<usize>, bool)>,
     locals: Vec<(LocalName, Option<usize>, Option<std::ops::Range<usize>>)>,
+    /// The type and the trait of each implementation block, and the node ID of
+    /// the definition that contains the block.
+    implementations: Vec<(String, String, Option<usize>)>,
     block_kinds: Vec<&'static str>,
     /// The ancestors of a kind in `block_kinds`, the nearest last.
     blocks: Vec<Node<'tree>>,
@@ -1531,6 +1574,7 @@ impl<'tree> Extractor<'_, 'tree> {
                 draft.parameter_types = None;
                 draft.return_type = None;
                 draft.generated = Some(owner);
+                draft.alias_of = self.spec.alias_of(node, &context);
                 let exported = self.spec.exported(&draft, &context);
                 (draft, exported)
             })
@@ -1580,7 +1624,9 @@ impl<'tree> Extractor<'_, 'tree> {
             condition: None,
             self_wrapper: None,
             singleton: false,
+            partial: false,
             generated: None,
+            alias_of: None,
         }
     }
 
@@ -1745,6 +1791,12 @@ impl<'tree> Extractor<'_, 'tree> {
         if generated {
             let drafts = self.generated_drafts(node);
             self.found.extend(drafts);
+        }
+        if opens_scope {
+            let implementation = self.spec.implementation(node, &self.context(node));
+            let owner = self.owner();
+            self.implementations
+                .extend(implementation.map(|(name, implemented)| (name, implemented, owner)));
         }
         let definition = rule.and_then(|rule| self.draft(node, &rule));
         let function_value =
@@ -1967,6 +2019,9 @@ pub struct FileSymbols {
     /// The directory of the nearest `.csproj` file above a C# file. `None` is the part of the
     /// repository that no project file covers.
     pub csharp_project: Option<String>,
+    /// The Rust traits that a type implements: the type and the trait of each
+    /// `impl Trait for Type`, with their paths given from the file.
+    pub implementations: Vec<(String, String)>,
 }
 
 impl FileSymbols {
@@ -2464,6 +2519,7 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
         value_kinds: spec.value_kinds(),
         values: Vec::new(),
         locals: Vec::new(),
+        implementations: Vec::new(),
         block_kinds: spec.block_kinds(),
         blocks: Vec::new(),
         export_aliases: Vec::new(),
@@ -2486,6 +2542,7 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
     let mut imports = extractor.imports;
     let import_owners = extractor.import_owners;
     let modules = extractor.modules;
+    let implementations = extractor.implementations;
     let export_aliases = extractor.export_aliases;
     let mut found = extractor.found;
     let comment_before = extractor.comment_before;
@@ -2631,13 +2688,24 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
             condition: draft.condition,
             self_wrapper: draft.self_wrapper,
             generated: draft.generated,
+            alias_of: draft.alias_of,
             export_aliases,
             singleton: draft.singleton,
+            partial: draft.partial,
         });
     }
     if parsed.language == Language::Rust {
         rust_types_from_file(&symbols, &mut link_facts, &mut locals);
     }
+    let implementations = implementations
+        .into_iter()
+        .map(|(name, implemented, owner)| {
+            let modules = inline_modules(&symbols, &link_facts, position_of(owner));
+            let from_file =
+                |text: String| lang::rust::type_from_file(&text, &modules).unwrap_or(text);
+            (from_file(name), from_file(implemented))
+        })
+        .collect();
     let path_from_file = |path: &str, owner: Option<usize>| -> Option<String> {
         let relative = path.starts_with("self") || path.starts_with("super");
         (relative && parsed.language == Language::Rust)
@@ -2717,6 +2785,13 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
             receiver,
             receiver_path,
             receiver_type,
+            // No call expression starts with this character.
+            component: call.kind == ReferenceKind::Call
+                && parsed.source.get(start_byte) == Some(&b'<')
+                && matches!(
+                    parsed.language,
+                    Language::JavaScript | Language::Jsx | Language::TypeScript | Language::Tsx
+                ),
             path,
             receiver_indexed,
             tried: parsed.source.get(end_byte) == Some(&b'?')
@@ -2894,6 +2969,7 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
         barrel_not_resolved: false,
         component: parsed.component.clone(),
         csharp_project: None,
+        implementations,
     }
 }
 

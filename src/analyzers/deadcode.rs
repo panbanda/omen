@@ -647,6 +647,10 @@ fn collect_file_data(result: &parser::ParseResult, facts: &FileSymbols) -> FileD
     let functions: Vec<&Symbol> = facts
         .symbols
         .iter()
+        .zip(&facts.link_facts)
+        // A second name of a method has no code of its own.
+        .filter(|(_, link)| link.alias_of.is_none())
+        .map(|(symbol, _)| symbol)
         .filter(|symbol| {
             symbol.is_callable()
                 && symbol.kind != SymbolKind::Constructor
@@ -4127,6 +4131,14 @@ mod index_tests {
             .collect();
         names.sort();
         names
+    }
+
+    /// A call through a second name uses the first method, and a second name
+    /// without a call is not dead code.
+    #[test]
+    fn test_a_ruby_alias_is_a_use_and_is_not_dead_code() {
+        let source = "class Store\n  def save\n    1\n  end\n  alias keep save\n  alias unused save\n\n  private\n\n  def lonely\n    2\n  end\nend\n\nStore.new.keep\n";
+        assert_eq!(dead_names(&[("a.rb", source)]), ["lonely"]);
     }
 
     #[test]

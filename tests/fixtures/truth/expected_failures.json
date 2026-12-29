@@ -40,11 +40,6 @@
     "tracking": "the Ruby index does not report the qualifier of a compact `class A::B` as the container of the class"
   },
   {
-    "id": "ruby/idioms/calls/define_method_call/no_missed_edge",
-    "reason": "no edge to main.rb:ready?:29",
-    "tracking": "the Ruby index does not read `define_method` with a literal name"
-  },
-  {
     "id": "ruby/idioms/calls/extend_mixin/no_missed_edge",
     "reason": "no edge to greeting.rb:greet:2",
     "tracking": "the Ruby resolver does not add the methods of an `extend` module to the class methods"
@@ -93,31 +88,6 @@
     "id": "ruby/idioms/imports/autoload_load_path/target",
     "reason": "'greeting' not extracted at main.rb:2; extracted there: []",
     "tracking": "the Ruby index does not read `autoload` as an import"
-  },
-  {
-    "id": "ruby/idioms/symbols/flags_ready/container",
-    "reason": "main.rb:ready?:29 was not extracted",
-    "tracking": "the Ruby index does not read `define_method` with a literal name"
-  },
-  {
-    "id": "ruby/idioms/symbols/flags_ready/exported",
-    "reason": "main.rb:ready?:29 was not extracted",
-    "tracking": "the Ruby index does not read `define_method` with a literal name"
-  },
-  {
-    "id": "ruby/idioms/symbols/flags_ready/found",
-    "reason": "main.rb:ready?:29 was not extracted",
-    "tracking": "the Ruby index does not read `define_method` with a literal name"
-  },
-  {
-    "id": "ruby/idioms/symbols/flags_ready/kind",
-    "reason": "main.rb:ready?:29 was not extracted",
-    "tracking": "the Ruby index does not read `define_method` with a literal name"
-  },
-  {
-    "id": "ruby/idioms/symbols/flags_ready/range",
-    "reason": "main.rb:ready?:29 was not extracted",
-    "tracking": "the Ruby index does not read `define_method` with a literal name"
   },
   {
     "id": "ruby/idioms/symbols/point/container",

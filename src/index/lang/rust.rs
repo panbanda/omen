@@ -40,12 +40,14 @@ const CALL_SYNTAX: CallSyntax = CallSyntax {
 };
 
 use crate::index::calls::{value_range, Call, Callee, LocalName};
-use crate::index::model::ReferenceKind;
+use crate::index::model::{Receiver, ReferenceKind};
 
 const TOKEN_TREE: &str = "token_tree";
 
 pub struct Rust;
 
+const BRACKETED_TYPE: &str = "bracketed_type";
+const QUALIFIED_TYPE: &str = "qualified_type";
 const IMPL_ITEM: &str = "impl_item";
 const TRAIT_ITEM: &str = "trait_item";
 const MOD_ITEM: &str = "mod_item";
@@ -466,6 +468,65 @@ fn tuple_names(
     }
 }
 
+/// Tells if an item around the node has the type parameter `name`.
+fn is_type_parameter(name: &str, context: &Context<'_, '_>) -> bool {
+    context.ancestors.iter().any(|item| {
+        let parameters = item.child_by_field_name("type_parameters");
+        parameters.is_some_and(|parameters| {
+            let mut cursor = parameters.walk();
+            let found = parameters.named_children(&mut cursor).any(|parameter| {
+                let declared = parameter.child_by_field_name("name").unwrap_or(parameter);
+                context.text_is(declared, name)
+            });
+            found
+        })
+    })
+}
+
+/// Reads `<Type as Trait>::name()` as a call of `name` of the type, and
+/// `<Type>::name()` in the same way. The trait has the method when the type
+/// is a type parameter or is not a named type.
+fn with_bracketed_type<'tree>(
+    mut call: Call<'tree>,
+    node: Node<'tree>,
+    context: &Context<'_, 'tree>,
+) -> Call<'tree> {
+    let named = |node: Node<'_>| -> Option<String> {
+        let named = match node.kind() {
+            GENERIC_TYPE => node.child_by_field_name("type")?,
+            _ => node,
+        };
+        [TYPE_IDENTIFIER, SCOPED_TYPE_IDENTIFIER]
+            .contains(&named.kind())
+            .then(|| context.text(named))
+    };
+    let bracketed = node
+        .child_by_field_name("function")
+        .and_then(|callee| match callee.kind() {
+            "generic_function" => callee.child_by_field_name("function"),
+            _ => Some(callee),
+        })
+        .and_then(|callee| callee.child_by_field_name("path"))
+        .filter(|path| path.kind() == BRACKETED_TYPE)
+        .and_then(|path| path.named_child(0));
+    let Some(inner) = bracketed else {
+        return call;
+    };
+    let field = |name| inner.child_by_field_name(name).and_then(named);
+    let name = match inner.kind() {
+        QUALIFIED_TYPE => field("type")
+            .filter(|name| !is_type_parameter(name, context))
+            .or_else(|| field("alias")),
+        _ => named(inner),
+    };
+    if let Some(name) = name {
+        let is_self = name == "Self";
+        call.callee.receiver = is_self.then_some(Receiver::SelfValue);
+        call.callee.qualifier = (!is_self).then_some(name);
+    }
+    call
+}
+
 /// The path `path` of an item in the inline modules `modules`, given from the
 /// file. `super` is the module around the inline module, and only a `super`
 /// above the first inline module leaves the file. Thus `super::run` in
@@ -539,6 +600,8 @@ impl LanguageSpec for Rust {
             FIELD_PATTERN,
             SHORTHAND_FIELD_IDENTIFIER,
             GENERIC_PATTERN,
+            BRACKETED_TYPE,
+            QUALIFIED_TYPE,
         ]
     }
 
@@ -666,7 +729,8 @@ impl LanguageSpec for Rust {
     /// can use its tokens as text, thus its tokens give no call.
     fn call<'tree>(&self, node: Node<'tree>, context: &Context<'_, 'tree>) -> Option<Call<'tree>> {
         if node.kind() != IDENTIFIER {
-            return self.call_syntax().call(node, context);
+            let call = self.call_syntax().call(node, context)?;
+            return Some(with_bracketed_type(call, node, context));
         }
         // The source text answers for most names without a search in the tree.
         let after = context.source.get(node.end_byte()..).unwrap_or_default();
@@ -854,6 +918,36 @@ impl LanguageSpec for Rust {
 
     fn scope_kinds(&self) -> Vec<&'static str> {
         vec![IMPL_ITEM]
+    }
+
+    /// `impl Trait for Type` gives the type the methods that the trait defines
+    /// with a body. `impl<T> Trait for T` names no type.
+    fn implementation(
+        &self,
+        node: Node<'_>,
+        context: &Context<'_, '_>,
+    ) -> Option<(String, String)> {
+        let plain = |node: Node<'_>| -> Option<String> {
+            let named = match node.kind() {
+                GENERIC_TYPE => node.child_by_field_name("type")?,
+                _ => node,
+            };
+            [TYPE_IDENTIFIER, SCOPED_TYPE_IDENTIFIER]
+                .contains(&named.kind())
+                .then(|| context.text(named))
+        };
+        let implemented = plain(node.child_by_field_name("trait")?)?;
+        let name = plain(node.child_by_field_name("type")?)?;
+        let parameters = node.child_by_field_name("type_parameters");
+        let is_parameter = parameters.is_some_and(|parameters| {
+            let mut cursor = parameters.walk();
+            let found = parameters.named_children(&mut cursor).any(|parameter| {
+                let declared = parameter.child_by_field_name("name").unwrap_or(parameter);
+                context.text_is(declared, &name)
+            });
+            found
+        });
+        (!is_parameter).then_some((name, implemented))
     }
 
     fn scope<'tree>(

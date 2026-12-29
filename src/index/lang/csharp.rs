@@ -73,6 +73,7 @@ const NAMESPACE_DECLARATION: &str = "namespace_declaration";
 const VARIABLE_DECLARATOR: &str = "variable_declarator";
 const ATTRIBUTE_LIST: &str = "attribute_list";
 const MODIFIER: &str = "modifier";
+const TYPE_PARAMETER_LIST: &str = "type_parameter_list";
 const BASE_LIST: &str = "base_list";
 const GENERIC_NAME: &str = "generic_name";
 const STRUCT_KEYWORD: &str = "struct";
@@ -551,6 +552,7 @@ impl LanguageSpec for CSharp {
             ATTRIBUTE_LIST,
             MODIFIER,
             BASE_LIST,
+            TYPE_PARAMETER_LIST,
             GENERIC_NAME,
             STRUCT_KEYWORD,
         ]
@@ -627,6 +629,17 @@ impl LanguageSpec for CSharp {
             _ => {}
         }
         if draft.kind.is_type() {
+            draft.partial = has_modifier(node, &["partial"], context);
+            let mut cursor = node.walk();
+            draft.type_parameters = node
+                .children(&mut cursor)
+                .find(|child| child.kind() == TYPE_PARAMETER_LIST)
+                .map(|list| {
+                    let mut cursor = list.walk();
+                    let parameters = list.named_children(&mut cursor);
+                    parameters.map(|name| context.text(name)).collect()
+                })
+                .unwrap_or_default();
             let mut cursor = node.walk();
             let bases = node
                 .children(&mut cursor)

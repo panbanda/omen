@@ -347,6 +347,15 @@ enum Place {
     In(usize),
 }
 
+/// The parts of the C# partial types.
+#[derive(Default)]
+struct Partials {
+    /// The first part of the type of each part.
+    first: HashMap<Id, Id>,
+    /// All the parts, by the first part.
+    parts: HashMap<Id, Vec<Id>>,
+}
+
 /// The name, the container path, and the parameter types of a C++ function.
 type ParameterKey<'a> = (&'a str, &'a NamePath, &'a [String]);
 
@@ -389,6 +398,14 @@ struct Resolver<'a> {
     /// The Ruby types and constants by their full path, in the order of the
     /// files and the positions.
     ruby_constants: OnceLock<HashMap<TypePath, Arc<Vec<Id>>>>,
+    /// The results of `has_external_base`.
+    external_bases: RwLock<HashMap<Id, bool>>,
+    /// The result of `php_spellings`.
+    php_spellings: OnceLock<HashMap<String, BTreeSet<&'a str>>>,
+    /// The traits of each Rust type. See `rust_traits`.
+    rust_traits: OnceLock<HashMap<Id, Vec<Id>>>,
+    /// The result of `partials`.
+    partials: OnceLock<Partials>,
     /// The results of `default_arities`.
     default_arities: OnceLock<HashMap<ParameterKey<'a>, usize>>,
     /// The results of `ruby_core_members`.
@@ -842,6 +859,10 @@ impl<'a> Resolver<'a> {
             alias_constructs_cache: RwLock::new(HashMap::new()),
             export_tables: std::sync::OnceLock::new(),
             packages: OnceLock::new(),
+            external_bases: RwLock::default(),
+            php_spellings: OnceLock::new(),
+            rust_traits: OnceLock::new(),
+            partials: OnceLock::new(),
             default_arities: OnceLock::new(),
             visible_cache: RwLock::new(HashMap::new()),
         }
@@ -948,6 +969,39 @@ impl<'a> Resolver<'a> {
         paths
             .iter()
             .filter_map(|path| self.by_file.get(path.as_str()).copied())
+            .collect()
+    }
+
+    /// The files of the value that the local name of the import holds. Python
+    /// `import a.b` binds the name `a`, and `a` is the package.
+    fn named_files(&self, binding: &ImportBinding) -> Vec<usize> {
+        let targets = self.target_files(binding);
+        let Some((package, rest)) = binding.module_path.split_once('.') else {
+            return targets;
+        };
+        if self
+            .by_file
+            .get(binding.file.as_str())
+            .map(|file| self.family(*file))
+            != Some(Family::Python)
+            || binding.kind != ImportKind::Module
+            || binding.imported_name.as_deref() != Some(package)
+        {
+            return targets;
+        }
+        let module = format!("/{}", rest.replace('.', "/"));
+        targets
+            .into_iter()
+            .filter_map(|target| {
+                let path = self.files[target].file.as_str();
+                let path = path.strip_suffix(".pyi").or(path.strip_suffix(".py"))?;
+                let path = path.strip_suffix("/__init__").unwrap_or(path);
+                let package = path.strip_suffix(module.as_str())?;
+                ["py", "pyi"].iter().find_map(|extension| {
+                    let init = format!("{package}/__init__.{extension}");
+                    self.by_file.get(init.as_str()).copied()
+                })
+            })
             .collect()
     }
 
@@ -1268,7 +1322,18 @@ impl<'a> Resolver<'a> {
         if let Some(found) = self.types_cache.read().get(&query) {
             return Arc::clone(found);
         }
-        let found = self.types_of_query(name, qualifier, file);
+        let mut found = self.types_of_query(name, qualifier, file);
+        if found.is_empty() && self.family(file) == Family::Php {
+            let spellings = self.php_spellings().get(&name.to_ascii_lowercase());
+            let spellings = spellings
+                .into_iter()
+                .flatten()
+                .filter(|other| **other != name);
+            let types: BTreeSet<Id> = spellings
+                .flat_map(|name| self.types_of_query(name, qualifier, file).to_vec())
+                .collect();
+            found = Arc::new(types.into_iter().collect());
+        }
         self.types_cache.write().insert(query, Arc::clone(&found));
         found
     }
@@ -1280,9 +1345,22 @@ impl<'a> Resolver<'a> {
             found.dedup();
             Arc::new(found)
         };
+        // Each part of a C# partial type stands for the full type.
+        let partial = self.family(file) == Family::CSharp && !self.partials().first.is_empty();
+        let shared = |mut found: Vec<Id>| {
+            if partial && found.len() > 1 {
+                let first = |id: &Id| self.partials().first.get(id).copied();
+                found = found.iter().map(|id| first(id).unwrap_or(*id)).collect();
+            }
+            shared(found)
+        };
         let near = self.types_near(name, qualifier, file);
         let Some(path) = qualifier.map(segments).filter(|path| !path.is_empty()) else {
-            return near.map_or_else(|| self.types_named(name, file), shared);
+            return match near {
+                Some(near) => shared(near),
+                None if partial => shared(self.types_named(name, file).to_vec()),
+                None => self.types_named(name, file),
+            };
         };
         // In these languages a qualifier that is not an import and that no
         // type of the repository has names a type outside the repository,
@@ -1481,7 +1559,7 @@ impl<'a> Resolver<'a> {
             // `pub use inner::Original as Public`.
             if bindings.peek().is_some() {
                 let imported: Vec<usize> = bindings
-                    .flat_map(|binding| self.target_files(binding))
+                    .flat_map(|binding| self.named_files(binding))
                     .collect();
                 let mut found = in_files(&imported);
                 for target in &imported {
@@ -1728,13 +1806,99 @@ impl<'a> Resolver<'a> {
                 })
                 .collect();
         }
-        supertypes
-            .iter()
-            .map(|parent| {
+        if self.family(owner.0) == Family::Rust {
+            let traits = self.rust_traits().get(&owner).into_iter().flatten();
+            return traits.map(|id| Arc::new(vec![*id])).collect();
+        }
+        self.parts(owner)
+            .into_iter()
+            .flat_map(|part| {
+                let parents = self.symbol(part).supertypes.iter();
+                parents.map(move |parent| (part.0, parent))
+            })
+            .map(|(file, parent)| {
                 let (qualifier, name) = split_type(parent);
-                self.types(&name, qualifier.as_deref(), owner.0)
+                self.types(&name, qualifier.as_deref(), file)
             })
             .collect()
+    }
+
+    /// The traits of the repository that each Rust type implements. The type
+    /// has the methods that these traits define with a body.
+    fn rust_traits(&self) -> &HashMap<Id, Vec<Id>> {
+        self.rust_traits.get_or_init(|| {
+            let mut found: HashMap<Id, Vec<Id>> = HashMap::new();
+            for (file, facts) in self.files.iter().enumerate() {
+                for (name, implemented) in &facts.implementations {
+                    let one = |text: &str| {
+                        let (qualifier, name) = split_type(text);
+                        match self.types(&name, qualifier.as_deref(), file).as_slice() {
+                            [only] => Some(*only),
+                            _ => None,
+                        }
+                    };
+                    let implemented =
+                        one(implemented).filter(|id| self.symbol(*id).kind == SymbolKind::Trait);
+                    if let (Some(implemented), Some(owner)) = (implemented, one(name)) {
+                        let traits = found.entry(owner).or_default();
+                        if !traits.contains(&implemented) {
+                            traits.push(implemented);
+                        }
+                    }
+                }
+            }
+            found
+        })
+    }
+
+    /// The parts of a C# partial type, or the type itself.
+    fn parts(&self, owner: Id) -> Vec<Id> {
+        let partials = self.partials();
+        let first = partials.first.get(&owner);
+        first.map_or_else(|| vec![owner], |first| partials.parts[first].clone())
+    }
+
+    /// The C# partial types with two or more parts. The parts of one type are
+    /// in one project, and they have the same namespace, containing types,
+    /// name, and number of type parameters.
+    fn partials(&self) -> &Partials {
+        self.partials.get_or_init(|| {
+            let mut groups: BTreeMap<_, Vec<Id>> = BTreeMap::new();
+            for (file, facts) in self.files.iter().enumerate() {
+                if !facts.link_facts.iter().any(|link| link.partial) {
+                    continue;
+                }
+                // `namespace Name;` contains each type of its file, and the
+                // path of a type does not have it.
+                let namespace = match facts.modules.as_slice() {
+                    [only] => segments(only),
+                    _ => Vec::new(),
+                };
+                let has_body = (0..facts.symbols.len())
+                    .any(|position| self.containers((file, position)).starts_with(&namespace));
+                for (position, link) in facts.link_facts.iter().enumerate() {
+                    if link.partial {
+                        let id = (file, position);
+                        let mut path = match has_body {
+                            true => Vec::new(),
+                            false => namespace.clone(),
+                        };
+                        path.extend(self.containers(id));
+                        path.push(&facts.symbols[position].name);
+                        let key = (&facts.csharp_project, path, link.type_parameters.len());
+                        groups.entry(key).or_default().push(id);
+                    }
+                }
+            }
+            let mut found = Partials::default();
+            for parts in groups.into_values().filter(|parts| parts.len() > 1) {
+                found
+                    .first
+                    .extend(parts.iter().map(|part| (*part, parts[0])));
+                found.parts.insert(parts[0], parts);
+            }
+            found
+        })
     }
 
     /// The types that the Ruby constant `text` names in the body of the type
@@ -1957,6 +2121,66 @@ impl<'a> Resolver<'a> {
         let mut types = self.enclosing_types.write();
         types.extend(passed.iter().map(|id| (*id, found)));
         found
+    }
+
+    /// Tells if a method exists when the body of its class runs the reference
+    /// at the byte `start`. Ruby runs the body from the start, thus a name in
+    /// `alias` is not a method that a later `def` gives.
+    fn is_defined(&self, method: Id, file: usize, reference: &Reference, start: usize) -> bool {
+        self.family(file) != Family::Ruby
+            || reference.via_closure
+            || method.0 != file
+            || self.symbol(method).range.start_byte < start
+    }
+
+    /// The type around a nested type, or around the function that contains a
+    /// local type.
+    fn outer_type(&self, owner: Id) -> Option<Id> {
+        let mut parent = self.facts(owner).parent;
+        while let Some(position) = parent {
+            let id = (owner.0, position);
+            if let Some(found) = self.enclosing_type(&[id]) {
+                return Some(found);
+            }
+            parent = self.facts(id).parent;
+        }
+        None
+    }
+
+    /// Tells if a parent class of the type, or of one of its parent classes,
+    /// is not in the repository.
+    fn has_external_base(&self, owner: Id) -> bool {
+        // The type from which the search came to each type.
+        let mut from: HashMap<Id, Option<Id>> = HashMap::from([(owner, None)]);
+        let mut pending = vec![owner];
+        while let Some(id) = pending.pop() {
+            let known = self.external_bases.read().get(&id).copied();
+            let mut external = known == Some(true);
+            for part in known.map_or_else(|| self.parts(id), |_| Vec::new()) {
+                for base in &self.facts(part).bases {
+                    let found = self.types(base, None, part.0);
+                    external |= found.is_empty();
+                    for parent in found.iter() {
+                        from.entry(*parent).or_insert_with(|| {
+                            pending.push(*parent);
+                            Some(id)
+                        });
+                    }
+                }
+            }
+            if external {
+                let mut bases = self.external_bases.write();
+                let mut current = Some(id);
+                while let Some(id) = current {
+                    bases.insert(id, true);
+                    current = from[&id];
+                }
+                return true;
+            }
+        }
+        let mut bases = self.external_bases.write();
+        bases.extend(from.into_keys().map(|id| (id, false)));
+        false
     }
 
     /// The type that `enclosing_type` gives for the definition without its parents.
@@ -2839,7 +3063,18 @@ impl<'a> Resolver<'a> {
     }
 
     fn imported(&self, file: usize, binding: &ImportBinding, name: &str, arity: usize) -> Outcome {
-        let targets = self.target_files(binding);
+        self.imported_from(file, binding, &self.named_files(binding), name, arity)
+    }
+
+    /// The callee `name` of the files `targets` that the import gives.
+    fn imported_from(
+        &self,
+        file: usize,
+        binding: &ImportBinding,
+        targets: &[usize],
+        name: &str,
+        arity: usize,
+    ) -> Outcome {
         if targets.is_empty() {
             return Outcome::none(match binding.target_file {
                 _ if self.is_patched_builtin(file, binding, name) => Status::Unresolved,
@@ -3298,7 +3533,13 @@ impl<'a> Resolver<'a> {
             if !aliased.is_empty() {
                 return self.on_types(&aliased, name, reference.arity, Basis::QualifiedPath, file);
             }
-            let mut outcome = self.imported(file, binding, name, reference.arity);
+            // The qualifier `a.b` is the module that `import a.b` loads.
+            let targets = if binding.module_path == qualifier {
+                self.target_files(binding)
+            } else {
+                self.named_files(binding)
+            };
+            let mut outcome = self.imported_from(file, binding, &targets, name, reference.arity);
             if outcome.status != Status::Unresolved || self.target_files(binding).is_empty() {
                 outcome.basis = outcome.basis.map(|_| Basis::QualifiedPath);
                 return outcome;
@@ -3441,7 +3682,8 @@ impl<'a> Resolver<'a> {
         arity: usize,
     ) -> Outcome {
         // Python cannot call a module.
-        if binding.names_module {
+        let is_module = binding.kind == ImportKind::Module && self.family(file) == Family::Python;
+        if binding.names_module || is_module {
             return Outcome::none(Status::Unresolved);
         }
         let imported = binding.imported_name.as_deref().unwrap_or(name);
@@ -3545,17 +3787,33 @@ impl<'a> Resolver<'a> {
             family,
             Family::Java | Family::CSharp | Family::C | Family::Ruby
         ) {
-            if let Some(owner) = self.enclosing_type(chain) {
+            // A parent class outside the repository can have a member with
+            // the name, and that member hides the member of an outer type.
+            let mut hidden = false;
+            let mut seen = HashSet::new();
+            let mut next = self.enclosing_type(chain);
+            while let Some(owner) = next.filter(|owner| seen.insert(*owner)) {
                 let mut members = self.members(owner, name, arity);
                 // In a class body `self` is the class, not an object of it.
                 if chain.first() == Some(&owner) {
                     members.retain(|member| {
                         self.facts(*member).generated != Some(GeneratedFor::Instances)
+                            && self.is_defined(*member, file, reference, start)
                     });
+                }
+                if hidden && !members.is_empty() {
+                    return Outcome::offered(Basis::EnclosingType, members);
                 }
                 if let Some(outcome) = Outcome::of(Basis::EnclosingType, members) {
                     return outcome;
                 }
+                // A nested class of Ruby does not have the methods of the
+                // class around it.
+                if family == Family::Ruby {
+                    break;
+                }
+                next = self.outer_type(owner);
+                hidden |= next.is_some() && self.has_external_base(owner);
             }
         }
         let mut same_file = self.preferred(
@@ -4308,6 +4566,10 @@ impl<'a> Resolver<'a> {
     /// exactly those types there. The rule does not use a wider type, a boxed
     /// type, or a conversion. In each other case the call stays ambiguous.
     fn overload(&self, file: usize, position: usize, candidates: &[Id]) -> Option<Id> {
+        // One candidate is no overload. A different fact makes it uncertain.
+        if candidates.len() < 2 {
+            return None;
+        }
         let facts = &self.files[file].reference_facts[position];
         let arguments = &facts.arguments;
         let chain = self.chain(file, facts.owner);
@@ -4380,6 +4642,13 @@ impl<'a> Resolver<'a> {
             None => &facts.references[position],
         };
         let mut outcome = self.resolve_site(file, reference, site, depth);
+        if self.family(file) == Family::Php
+            && outcome.status == Status::Unresolved
+            && outcome.candidates.is_empty()
+        {
+            let found = self.with_php_spellings(file, reference, site, depth);
+            outcome = found.unwrap_or(outcome);
+        }
         if outcome.status != Status::UniqueCandidate
             && self.is_call_into_external_base(file, position)
         {
@@ -4391,6 +4660,14 @@ impl<'a> Resolver<'a> {
             if let Some(external) = self.external(file, position, reference, depth) {
                 return external;
             }
+        }
+        // A call through a second name runs the method with the first name.
+        if matches!(self.family(file), Family::Ruby | Family::Php) {
+            for candidate in &mut outcome.candidates {
+                *candidate = self.alias_target(*candidate);
+            }
+            outcome.candidates.sort_unstable();
+            outcome.candidates.dedup();
         }
         // By the LEGB rule, a bare Python name that its module does not bind
         // is a builtin. A definition of the same name in a different module
@@ -4500,6 +4777,158 @@ impl<'a> Resolver<'a> {
         outcome
     }
 
+    /// The method to which the definition gives a second name, or the
+    /// definition itself when exactly one such method is not known.
+    fn alias_target(&self, id: Id) -> Id {
+        let mut current = id;
+        let mut seen = HashSet::new();
+        while let Some(alias) = &self.facts(current).alias_of {
+            let owner = self.enclosing_type(&self.chain(current.0, Some(current.1)));
+            let Some(owner) = owner.filter(|_| seen.insert(current)) else {
+                return id;
+            };
+            let mut found: Vec<Id> = if self.family(id.0) == Family::Php {
+                let is_named = |used: &Id| {
+                    let named = alias.owner.as_deref().map(|named| split_type(named).1);
+                    named.is_none_or(|named| self.symbol(*used).name.eq_ignore_ascii_case(&named))
+                };
+                self.parents(owner)
+                    .into_iter()
+                    .filter(|used| self.symbol(*used).kind == SymbolKind::Trait)
+                    .filter(is_named)
+                    .flat_map(|used| self.members(used, &alias.name, 0))
+                    .collect()
+            } else {
+                // A definition after the alias is a different method, which
+                // replaces the first one.
+                let start = self.symbol(current).range.start_byte;
+                let mut found = self.members(owner, &alias.name, 0);
+                found.retain(|method| {
+                    method.0 != current.0 || self.symbol(*method).range.start_byte < start
+                });
+                found
+            };
+            found.sort_unstable();
+            found.dedup();
+            let [target] = found[..] else {
+                return id;
+            };
+            current = target;
+        }
+        current
+    }
+
+    /// Resolves a PHP name that no definition has with the same case. PHP does
+    /// not compare the case of the names of functions, methods, and classes.
+    fn with_php_spellings(
+        &self,
+        file: usize,
+        reference: &Reference,
+        site: &ReferenceFacts,
+        depth: usize,
+    ) -> Option<Outcome> {
+        let spellings = self
+            .php_spellings()
+            .get(&reference.name.to_ascii_lowercase())?;
+        let mut found: Vec<Outcome> = spellings
+            .iter()
+            .filter(|name| **name != reference.name)
+            .map(|name| {
+                let other = Reference {
+                    name: name.to_string(),
+                    ..reference.clone()
+                };
+                self.resolve_site(file, &other, site, depth)
+            })
+            .filter(|outcome| !outcome.candidates.is_empty())
+            .collect();
+        if found.len() > 1 {
+            let candidates = found.iter().flat_map(|outcome| outcome.candidates.clone());
+            let mut candidates: Vec<Id> = candidates.collect();
+            candidates.sort_unstable();
+            candidates.dedup();
+            return Some(Outcome::offered(Basis::NameOnly, candidates));
+        }
+        found.pop()
+    }
+
+    /// The names of the PHP functions, methods, and types, by the name in
+    /// lower case.
+    fn php_spellings(&self) -> &HashMap<String, BTreeSet<&'a str>> {
+        self.php_spellings.get_or_init(|| {
+            let mut found: HashMap<String, BTreeSet<&'a str>> = HashMap::new();
+            for facts in self
+                .files
+                .iter()
+                .filter(|facts| facts.language == Language::Php)
+            {
+                for symbol in &facts.symbols {
+                    if is_callable(symbol) || is_container(symbol) {
+                        let names = found.entry(symbol.name.to_ascii_lowercase()).or_default();
+                        names.insert(&symbol.name);
+                    }
+                }
+            }
+            found
+        })
+    }
+
+    /// The component that a JSX element renders: a function, or a class that
+    /// the file defines or imports.
+    fn component(
+        &self,
+        file: usize,
+        reference: &Reference,
+        site: &ReferenceFacts,
+        depth: usize,
+    ) -> Outcome {
+        let call = ReferenceFacts {
+            component: false,
+            ..site.clone()
+        };
+        let called = self.resolve_site(file, reference, &call, depth);
+        if !called.candidates.is_empty() || called.status == Status::External {
+            return called;
+        }
+        let qualifier = match (&reference.receiver, &reference.qualifier) {
+            (None, None) => None,
+            (Some(Receiver::Name(name)), None) => Some(name.as_str()),
+            _ => return called,
+        };
+        let chain = self.chain(file, site.owner);
+        let first = qualifier.unwrap_or(&reference.name);
+        let is_import = |name: &str| self.is_import_qualifier(name, file);
+        if self.is_local_value(&chain, file, first, site.start_byte)
+            || qualifier.is_some_and(|name| !is_import(name))
+        {
+            return called;
+        }
+        let classes = self.types_near(&reference.name, qualifier, file);
+        let found: Vec<Id> = classes
+            .into_iter()
+            .flatten()
+            .filter(|id| self.symbol(*id).kind == SymbolKind::Class)
+            .flat_map(|class| self.constructors(class, reference.arity))
+            .collect();
+        Outcome::of(Basis::QualifiedPath, found).unwrap_or(called)
+    }
+
+    /// A member of the enclosing type with the name `outer`.
+    fn on_outer_object(&self, chain: &[Id], outer: &str, name: &str, arity: usize) -> Outcome {
+        let outer = segments(outer).last().copied().unwrap_or(outer);
+        let mut seen = HashSet::new();
+        let mut next = self.enclosing_type(chain);
+        while let Some(owner) = next.filter(|owner| seen.insert(*owner)) {
+            if self.symbol(owner).name == outer {
+                let members = self.members(owner, name, arity);
+                return Outcome::of(Basis::EnclosingType, members)
+                    .unwrap_or_else(|| Outcome::none(Status::Unresolved));
+            }
+            next = self.outer_type(owner);
+        }
+        Outcome::none(Status::Unresolved)
+    }
+
     /// Resolves one reference by the rules. `site` has the facts of the reference.
     fn resolve_site(
         &self,
@@ -4508,6 +4937,9 @@ impl<'a> Resolver<'a> {
         site: &ReferenceFacts,
         depth: usize,
     ) -> Outcome {
+        if site.component {
+            return self.component(file, reference, site, depth);
+        }
         let chain = self.chain(file, site.owner);
         let name = reference.name.as_str();
         let arity = reference.arity;
@@ -4561,7 +4993,10 @@ impl<'a> Resolver<'a> {
                 {
                     return Outcome::none(Status::External);
                 }
-                let members = self.members(owner, name, arity);
+                let mut members = self.members(owner, name, arity);
+                if chain.first() == Some(&owner) {
+                    members.retain(|id| self.is_defined(*id, file, reference, site.start_byte));
+                }
                 Outcome::of(Basis::EnclosingType, members).unwrap_or_else(|| {
                     Outcome::offered(Basis::NameOnly, self.methods_by_name(name, file))
                 })
@@ -4570,7 +5005,11 @@ impl<'a> Resolver<'a> {
                 let Some(owner) = self.enclosing_type(&chain) else {
                     return Outcome::none(Status::Unresolved);
                 };
-                let parents = self.parents(owner);
+                let mut parents = self.parents(owner);
+                // PHP `parent::name()` names a method of the parent class.
+                if self.family(file) == Family::Php {
+                    parents.retain(|parent| self.symbol(*parent).kind != SymbolKind::Trait);
+                }
                 let method = chain.first().map(|id| self.symbol(*id));
                 let found: Vec<Id> = if ["super", "base"].contains(&name) {
                     match method {
@@ -4658,6 +5097,14 @@ impl<'a> Resolver<'a> {
             }
             None => match site.path.as_ref().or(reference.qualifier.as_ref()) {
                 Some(qualifier) => {
+                    // Java `Type.this` is the object of the type `Type` that
+                    // contains the call.
+                    let outer = qualifier
+                        .strip_suffix(".this")
+                        .filter(|_| self.family(file) == Family::Java);
+                    if let Some(outer) = outer {
+                        return self.on_outer_object(&chain, outer, name, arity);
+                    }
                     // A chain of names that starts at a local name or at the
                     // object is a value, not a path of a module.
                     let at = Some(site.start_byte);

@@ -686,8 +686,9 @@ impl LocalName {
 }
 
 /// The type to which a value is converted: `Type` in `(Type) value`,
-/// `value as Type`, and Go `value.(Type)`. TypeScript `as const` names no type.
-pub fn cast_type(value: Node<'_>) -> Option<Node<'_>> {
+/// `value as Type`, Go `value.(Type)`, and C++ `static_cast<Type>(value)`.
+/// TypeScript `as const` names no type.
+fn cast_type<'tree>(value: Node<'tree>, context: &Context<'_, '_>) -> Option<Node<'tree>> {
     let mut value = value;
     while value.kind() == "parenthesized_expression" {
         value = value.named_child(0)?;
@@ -699,6 +700,16 @@ pub fn cast_type(value: Node<'_>) -> Option<Node<'_>> {
             .child_by_field_name("right")
             .or_else(|| value.named_child(1)),
         "type_assertion" => value.named_child(0)?.named_child(0),
+        "call_expression" => {
+            let callee = value.child_by_field_name("function")?;
+            let name = callee.child_by_field_name("name")?;
+            let is_cast = callee.kind() == "template_function"
+                && CPP_CASTS.contains(&context.text(name).as_str());
+            callee
+                .child_by_field_name("arguments")
+                .filter(|_| is_cast)?
+                .named_child(0)
+        }
         _ => None,
     }
 }
@@ -706,7 +717,7 @@ pub fn cast_type(value: Node<'_>) -> Option<Node<'_>> {
 /// The text of the type to which a value is converted. TypeScript `any` and
 /// `unknown` tell nothing about the value.
 pub fn cast_type_text(value: Node<'_>, context: &Context<'_, '_>) -> Option<String> {
-    cast_type(value)
+    cast_type(value, context)
         .map(|cast| context.text(cast))
         .filter(|text| !["any", "unknown"].contains(&text.as_str()))
 }

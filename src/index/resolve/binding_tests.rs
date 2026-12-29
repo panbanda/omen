@@ -624,3 +624,299 @@ fn test_go_type_arguments_after_a_package_function() {
         ["util::Gen -> util/util.go#Gen", "s::items"]
     );
 }
+
+/// A bare call in a nested type can call a member of each type around it. The
+/// nearest type with the name gives the member.
+#[test]
+fn test_a_bare_call_in_a_nested_type_finds_the_member_of_the_outer_type() {
+    let java = "class Outer extends Base {\n    void help() {}\n    static void make() {}\n    void both() {}\n    class In {\n        void both() {}\n        void run() {\n            help();\n            both();\n            inherited();\n            Outer.this.both();\n            Outer.this.none();\n        }\n    }\n    static class Holder extends External {\n        void run() {\n            make();\n        }\n    }\n    void local() {\n        class Local {\n            void run() {\n                help();\n            }\n        }\n    }\n}\nclass Base {\n    void inherited() {}\n}\nclass Other {\n    void run() {\n        help();\n    }\n}\n";
+    assert_eq!(
+        edges(&[("A.java", java)], "A.java"),
+        [
+            "help -> A.java#Outer.help",
+            "both -> A.java#Outer.In.both",
+            "inherited -> A.java#Base.inherited",
+            "Outer.this::both -> A.java#Outer.both",
+            "Outer.this::none",
+            "make",
+            "help -> A.java#Outer.help",
+            "help",
+        ]
+    );
+    let csharp = "class Outer {\n    static void Help() {}\n    class In {\n        class Deep {\n            void Run() {\n                Help();\n            }\n        }\n    }\n}\n";
+    assert_eq!(
+        edges(&[("a.cs", csharp)], "a.cs"),
+        ["Help -> a.cs#Outer.Help"]
+    );
+    let cpp = "class Outer {\npublic:\n  static void help() {}\n  class In {\n    void run() { help(); }\n    void later();\n  };\n};\nvoid Outer::In::later() { help(); }\n";
+    assert_eq!(
+        edges(&[("a.cpp", cpp)], "a.cpp"),
+        ["help -> a.cpp#Outer.help", "help -> a.cpp#Outer.help"]
+    );
+    let ruby = "class Outer\n  def help; end\n  class In\n    def run\n      help()\n    end\n  end\nend\n";
+    assert_eq!(edges(&[("a.rb", ruby)], "a.rb"), ["help"]);
+}
+
+/// The parts of a C# partial type are one type. A declaration without
+/// `partial`, with a different number of type parameters, or in a different
+/// namespace is a different type.
+#[test]
+fn test_the_parts_of_a_csharp_partial_type_are_one_type() {
+    let files = [
+        ("A.cs", "namespace N;\npartial class Page {\n    void Run(Page p) {\n        Helper();\n        this.Other();\n        p.Helper();\n        Inherited();\n        svc.Go();\n        new Page(1);\n        Generic();\n        Elsewhere();\n        Page.Make();\n    }\n}\nclass Svc {\n    public void Go() {}\n}\n"),
+        ("B.cs", "namespace N {\n    public partial class Page : Base {\n        Svc svc;\n        public Page(int a) {}\n        void Helper() {}\n        void Other() {}\n        static void Make() {}\n    }\n    partial class Page<T> {\n        void Generic() {}\n    }\n    class Base {\n        protected void Inherited() {}\n    }\n}\n"),
+        ("C.cs", "namespace M {\n    partial class Page {\n        void Elsewhere() {}\n    }\n}\n"),
+    ];
+    assert_eq!(
+        edges(&files, "A.cs"),
+        [
+            "Helper -> B.cs#N.Page.Helper",
+            "self.Other -> B.cs#N.Page.Other",
+            "p.Helper -> B.cs#N.Page.Helper",
+            "Inherited -> B.cs#N.Base.Inherited",
+            "svc.Go -> A.cs#Svc.Go",
+            "Page -> B.cs#N.Page.Page",
+            "Generic",
+            "Elsewhere",
+            "Page.Make -> B.cs#N.Page.Make",
+        ]
+    );
+}
+
+/// A PHP type has the methods of its traits. They hide the methods of the base
+/// class, and the methods of the type hide them.
+#[test]
+fn test_a_php_type_has_the_methods_of_its_traits() {
+    let files = [
+        ("logs.php", "<?php\nnamespace App\\Support;\ntrait Deep { function deep() {} }\ntrait Logs {\n    use Deep;\n    function log() {}\n    function own() {}\n    static function make() {}\n}\ntrait More { function log() {} }\nclass Base { function log() {} function base() {} function run() {} }\n"),
+        ("a.php", "<?php\nnamespace App;\nuse App\\Support\\Logs;\nuse App\\Support\\More;\nuse App\\Support\\Base;\nclass S extends Base {\n    use Logs;\n    function own() {}\n    function run() {\n        $this->log();\n        $this->own();\n        $this->deep();\n        $this->base();\n        self::make();\n        parent::log();\n    }\n}\nclass Two {\n    use Logs, More { Logs::log insteadof More; }\n    function run() {\n        $this->log();\n    }\n}\nfunction f(S $s) {\n    $s->log();\n}\n"),
+    ];
+    assert_eq!(
+        edges(&files, "a.php"),
+        [
+            "self.log -> logs.php#Logs.log",
+            "self.own -> a.php#S.own",
+            "self.deep -> logs.php#Deep.deep",
+            "self.base -> logs.php#Base.base",
+            "self.make -> logs.php#Logs.make",
+            "super.log -> logs.php#Base.log",
+            "self.log",
+            "$s.log -> logs.php#Logs.log",
+        ]
+    );
+}
+
+/// A JSX element renders a component: a function or a class that the file
+/// defines or imports. An element of the host gives no call.
+#[test]
+fn test_a_jsx_element_calls_its_component() {
+    for extension in ["jsx", "tsx", "js"] {
+        let (menu, app) = (format!("menu.{extension}"), format!("app.{extension}"));
+        let files = [
+            (menu.as_str(), "export function Item(props) { return null; }\nexport class Panel { render() { return null; } }\nexport default function Menu() { return null; }\nexport function div() {}\n"),
+            (app.as_str(), "import Menu, { Item as Row, Panel } from './menu';\nimport * as ui from './menu';\nimport { Button } from 'kit';\nconst Child = () => null;\nclass View { constructor(props) {} render() { return null; } }\nfunction App({ Slot }) {\n  return <Menu a={1}><Child /><Row>text</Row><Panel /><View /><ui.Item /><ui.Panel /><div /><Slot /><Button /><a:b /><></></Menu>;\n}\n"),
+        ];
+        let expected: Vec<String> = [
+            "Menu -> menu.X#Menu",
+            "Child -> app.X#Child",
+            "Row -> menu.X#Item",
+            "Panel -> menu.X#Panel",
+            "View -> app.X#View.constructor",
+            "ui.Item -> menu.X#Item",
+            "ui.Panel -> menu.X#Panel",
+            "Slot",
+            "Button",
+        ]
+        .map(|row| row.replace(".X#", &format!(".{extension}#")))
+        .to_vec();
+        assert_eq!(edges(&files, &app), expected, "{extension}");
+    }
+}
+
+/// A Java enum constant calls a constructor of the enum.
+#[test]
+fn test_a_java_enum_constant_calls_the_constructor() {
+    let source = "enum Color {\n    RED(1 /* one */) { void go() {} }, NONE, BLUE(2, 3);\n    Color() {}\n    Color(int a) {}\n    Color(int a, int b) {}\n}\nenum Plain { A, B }\n";
+    assert_eq!(
+        edges(&[("A.java", source)], "A.java"),
+        [
+            "Color -> A.java#Color.Color~2",
+            "Color -> A.java#Color.Color",
+            "Color -> A.java#Color.Color~3",
+        ]
+    );
+}
+
+/// Each name of a Go field declaration is a field.
+#[test]
+fn test_each_name_of_a_go_field_list_is_a_field() {
+    let source = "package a\n\ntype Svc struct{}\n\nfunc (s *Svc) Go() {}\n\ntype H struct {\n\ta, b, c *Svc\n\tin, out struct{ d, e *Svc }\n}\n\nfunc run(h H) {\n\th.a.Go()\n\th.b.Go()\n\th.c.Go()\n}\n";
+    assert_eq!(
+        edges(&[("a.go", source)], "a.go"),
+        [
+            "h.a::Go -> a.go#Svc.Go",
+            "h.b::Go -> a.go#Svc.Go",
+            "h.c::Go -> a.go#Svc.Go",
+        ]
+    );
+}
+
+/// PHP does not compare the case of the names of functions, methods, and types.
+#[test]
+fn test_php_names_are_not_case_sensitive() {
+    let source = "<?php\nfunction helper() {}\nclass Foo {\n    function __construct() {}\n    static function make() {}\n    function go() {}\n    function run(foo $f) {\n        HELPER();\n        self::MAKE();\n        $this->Go();\n        $f->GO();\n        new foo();\n        FOO::make();\n        StrLen('a');\n        missing();\n    }\n}\n";
+    assert_eq!(
+        edges(&[("a.php", source)], "a.php"),
+        [
+            "HELPER -> a.php#helper",
+            "self.MAKE -> a.php#Foo.make",
+            "self.Go -> a.php#Foo.go",
+            "$f.GO -> a.php#Foo.go",
+            "foo -> a.php#Foo.__construct",
+            "FOO::make -> a.php#Foo.make",
+            "StrLen",
+            "missing",
+        ]
+    );
+    // Two functions of different namespaces have names that differ in case.
+    let source = "<?php\nnamespace A { function Two() {} }\nnamespace B { function TWO() {} }\nnamespace C { function run() { two(); } }\n";
+    assert_eq!(edges(&[("a.php", source)], "a.php"), ["two"]);
+}
+
+/// A PHP class can give a method of a trait a second name. A call of that name
+/// runs the method of the trait.
+#[test]
+fn test_a_php_alias_of_a_trait_method_is_a_method() {
+    let source = "<?php\ntrait Logs { function log() {} }\nclass Base { function write() {} }\nclass S extends Base {\n    use Logs { log as write; log as protected; }\n    function run() {\n        $this->write();\n    }\n}\n";
+    assert_eq!(
+        edges(&[("a.php", source)], "a.php"),
+        ["self.log -> a.php#Logs.log", "self.write -> a.php#Logs.log"]
+    );
+}
+
+/// A Rust type has the methods that its traits define with a body.
+#[test]
+fn test_a_rust_type_has_the_default_methods_of_its_traits() {
+    let files = [
+        ("Cargo.toml", "[package]\nname = \"m\"\nversion = \"0.1.0\"\n"),
+        ("src/tr.rs", "pub trait Tr {\n    fn tr(&self) {}\n    fn own(&self) {}\n    fn make() {}\n}\npub trait Other {\n    fn other(&self) {}\n}\n"),
+        ("src/lib.rs", "mod tr;\nuse tr::{Other, Tr};\npub struct S;\nimpl Tr for S {\n    fn own(&self) { self.tr(); }\n}\npub struct T;\nimpl<T: Tr> Other for T {}\nstruct U<X>(X);\nimpl<X> Tr for U<X> {}\nfn run<P: Tr>(s: S, t: T, u: U<u8>, p: P) {\n    s.tr();\n    s.own();\n    t.other();\n    u.tr();\n    S::make();\n    <S as Tr>::tr(&s);\n    <S>::make();\n    <P as Tr>::make();\n    <Vec<u8>>::new();\n}\n"),
+    ];
+    assert_eq!(
+        edges(&files, "src/lib.rs"),
+        [
+            "self.tr -> src/tr.rs#Tr.tr",
+            "s.tr -> src/tr.rs#Tr.tr",
+            "s.own -> src/lib.rs#S.own",
+            "t.other",
+            "u.tr -> src/tr.rs#Tr.tr",
+            "S::make -> src/tr.rs#Tr.make",
+            "S::tr -> src/tr.rs#Tr.tr",
+            "S::make -> src/tr.rs#Tr.make",
+            "Tr::make",
+            "Vec::new",
+        ]
+    );
+}
+
+/// A second name of a method that replaces the method runs the replaced one.
+#[test]
+fn test_a_ruby_alias_is_not_the_method_that_a_later_definition_gives() {
+    let source = "class A < Vendor::Base\n  alias run_first run\n  def run\n    run_first()\n  end\nend\nclass B\n  def go\n    1\n  end\n  alias go_first go\n  def go\n    go_first()\n  end\nend\n";
+    assert_eq!(
+        edges(&[("a.rb", source)], "a.rb"),
+        [
+            "run",
+            "run_first -> a.rb#A.run_first",
+            "go -> a.rb#B.go",
+            "go_first -> a.rb#B.go",
+        ]
+    );
+}
+
+/// Ruby `alias`, `alias_method`, and `define_method` define methods.
+#[test]
+fn test_ruby_aliases_and_defined_methods_are_methods() {
+    let source = "class A\n  def old; end\n  alias first old\n  alias :second :old\n  alias_method :third, :old\n  define_method(:made) { |a| old }\n  define_method(\"text\", instance_method(:old))\n  define_method(name) { 1 }\n  def run\n    first()\n    second()\n    third()\n    made(1)\n    self.text\n  end\nend\n";
+    assert_eq!(
+        edges(&[("a.rb", source)], "a.rb"),
+        [
+            "old -> a.rb#A.old",
+            "alias_method",
+            "define_method",
+            "old -> a.rb#A.old",
+            "define_method",
+            "instance_method",
+            "define_method",
+            "name",
+            "first -> a.rb#A.old",
+            "second -> a.rb#A.old",
+            "third -> a.rb#A.old",
+            "made -> a.rb#A.made",
+            "self.text -> a.rb#A.text",
+        ]
+    );
+    assert_eq!(
+        super::testing::function_reference_rows(&[("a.rb", source)], "a.rb"),
+        [
+            "4 A>self.old UniqueCandidate EnclosingType [a.rb#A.old]",
+            "5 A>self.old UniqueCandidate EnclosingType [a.rb#A.old]",
+        ]
+    );
+}
+
+/// `import pkg.core` binds the name `pkg`, which is the package.
+#[test]
+fn test_python_import_of_a_dotted_module_binds_the_package() {
+    let files = [
+        ("pkg/__init__.py", "def top():\n    pass\n"),
+        (
+            "pkg/core.py",
+            "def go():\n    pass\n\n\ndef top():\n    pass\n",
+        ),
+        (
+            "app.py",
+            "import pkg.core\n\n\ndef run():\n    pkg.core.go()\n    pkg.top()\n    pkg.go()\n",
+        ),
+    ];
+    assert_eq!(
+        edges(&files, "app.py"),
+        [
+            "pkg.core::go -> pkg/core.py#go",
+            "pkg.top -> pkg/__init__.py#top",
+            "pkg.go",
+        ]
+    );
+}
+
+/// A C++ cast gives the type of its value.
+#[test]
+fn test_a_cpp_cast_gives_the_type_of_the_receiver() {
+    let source = "struct A {\n  int go() { return 1; }\n};\nstruct B {\n  int go() { return 2; }\n};\nint f(void *p) {\n  static_cast<A *>(p)->go();\n  reinterpret_cast<const B &>(*p).go();\n  auto a = static_cast<A *>(p);\n  a->go();\n  return other<A *>(p)->go();\n}\n";
+    assert_eq!(
+        edges(&[("a.cpp", source)], "a.cpp"),
+        [
+            "(..).go -> a.cpp#A.go",
+            "(..).go -> a.cpp#B.go",
+            "a.go -> a.cpp#A.go",
+            "(..).go",
+            "other",
+        ]
+    );
+}
+
+/// Python cannot call a module.
+#[test]
+fn test_a_python_module_is_not_a_function() {
+    let files = [
+        ("task.py", "def task():\n    pass\n"),
+        (
+            "app.py",
+            "import task\n\n\ndef run():\n    task()\n    task.task()\n",
+        ),
+    ];
+    assert_eq!(
+        edges(&files, "app.py"),
+        ["task", "task.task -> task.py#task"]
+    );
+}

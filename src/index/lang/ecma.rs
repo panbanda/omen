@@ -12,7 +12,7 @@ use crate::index::extract::{
 use crate::index::model::{Exported, Span, SymbolKind};
 use crate::parser::function_binding_name;
 
-use crate::index::model::{ImportBinding, ImportKind};
+use crate::index::model::{ImportBinding, ImportKind, ReferenceKind};
 
 const IMPORT_STATEMENT: &str = "import_statement";
 const IMPORT_CLAUSE: &str = "import_clause";
@@ -30,8 +30,11 @@ const STRING: &str = "string";
 const IMPORT_REQUIRE_CLAUSE: &str = "import_require_clause";
 const AWAIT_EXPRESSION: &str = "await_expression";
 
-use crate::index::calls::{value_range, CallSyntax, LocalName, ValueSyntax, ValueUse};
+use crate::index::calls::{
+    value_range, Argument, Call, CallSyntax, LocalName, ValueSyntax, ValueUse,
+};
 
+const JSX_ELEMENTS: [&str; 2] = ["jsx_opening_element", "jsx_self_closing_element"];
 const FORMAL_PARAMETERS: &str = "formal_parameters";
 
 const JAVASCRIPT_CALLS: CallSyntax = CallSyntax {
@@ -785,6 +788,37 @@ impl LanguageSpec for Ecma {
 
     fn lambda_kinds(&self) -> &'static [&'static str] {
         FUNCTION_VALUE_KINDS
+    }
+
+    fn call_kinds(&self) -> Vec<&'static str> {
+        let mut kinds = self.call_syntax().call_kinds();
+        kinds.extend(JSX_ELEMENTS);
+        kinds
+    }
+
+    /// `<Child />` renders the component `Child`: it calls the function, or it
+    /// makes an object of the class. The closing tag is not a second element.
+    /// A plain name in lower case is an element of the host, as `div`.
+    fn call<'tree>(&self, node: Node<'tree>, context: &Context<'_, 'tree>) -> Option<Call<'tree>> {
+        if !JSX_ELEMENTS.contains(&node.kind()) {
+            return self.call_syntax().call(node, context);
+        }
+        let name = node.child_by_field_name("name")?;
+        let is_component = match name.kind() {
+            IDENTIFIER => !context
+                .text(name)
+                .starts_with(|first: char| first.is_lowercase()),
+            kind => kind == MEMBER_EXPRESSION,
+        };
+        Some(Call {
+            callee: self
+                .call_syntax()
+                .callee(name, context)
+                .filter(|_| is_component)?,
+            kind: ReferenceKind::Call,
+            // The component gets one object with the properties.
+            arguments: vec![Argument::Other],
+        })
     }
 
     fn local_kinds(&self) -> Vec<&'static str> {

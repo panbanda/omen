@@ -2,10 +2,12 @@
 
 use tree_sitter::Node;
 
-use crate::index::extract::{Context, DefinitionRule, Draft, LanguageSpec, NameRule, ScopeRole};
+use crate::index::extract::{
+    item_count, Context, DefinitionRule, Draft, LanguageSpec, NameRule, ScopeRole,
+};
 use crate::index::model::{Exported, Span, SymbolKind};
 
-use crate::index::model::{ImportBinding, ImportKind};
+use crate::index::model::{ImportBinding, ImportKind, ReferenceKind};
 
 const IMPORT_DECLARATION: &str = "import_declaration";
 const PACKAGE_DECLARATION: &str = "package_declaration";
@@ -13,7 +15,15 @@ const SCOPED_IDENTIFIER: &str = "scoped_identifier";
 const IDENTIFIER: &str = "identifier";
 const ASTERISK: &str = "asterisk";
 
-use crate::index::calls::{value_range, CallSyntax, LocalName};
+use crate::index::calls::{
+    value_range, Argument, Call, CallSyntax, Callee, ConstructionTarget, LocalName,
+};
+
+const ENUM_CONSTANT: &str = "enum_constant";
+const ENUM_BODY_DECLARATIONS: &str = "enum_body_declarations";
+const CONSTRUCTOR_DECLARATION: &str = "constructor_declaration";
+/// The tag of the memo entries with the constructor of an enum.
+const CONSTRUCTORS_MEMO: u8 = 1;
 
 const LOCAL_VARIABLE_DECLARATION: &str = "local_variable_declaration";
 const FIELD_DECLARATION: &str = "field_declaration";
@@ -290,6 +300,51 @@ impl LanguageSpec for Java {
             RECORD_PATTERN_COMPONENT,
         ]);
         kinds
+    }
+
+    fn call_kinds(&self) -> Vec<&'static str> {
+        let mut kinds = self.call_syntax().call_kinds();
+        kinds.push(ENUM_CONSTANT);
+        kinds
+    }
+
+    /// The enum constant `RED(1)` calls a constructor of the enum. A constant
+    /// without arguments calls it too when the enum declares one.
+    fn call<'tree>(&self, node: Node<'tree>, context: &Context<'_, 'tree>) -> Option<Call<'tree>> {
+        if node.kind() != ENUM_CONSTANT {
+            return self.call_syntax().call(node, context);
+        }
+        let body = context.parent(node)?;
+        let name = context.parent(body)?.child_by_field_name("name")?;
+        let constructors = context.memoized_nodes((body.id(), CONSTRUCTORS_MEMO), || {
+            let children = |node: Node<'tree>, kind: &str| -> Vec<Node<'tree>> {
+                let mut cursor = node.walk();
+                node.named_children(&mut cursor)
+                    .filter(|child| child.kind() == kind)
+                    .collect()
+            };
+            children(body, ENUM_BODY_DECLARATIONS)
+                .into_iter()
+                .flat_map(|declarations| children(declarations, CONSTRUCTOR_DECLARATION))
+                .collect()
+        });
+        if constructors.is_empty() {
+            return None;
+        }
+        let arguments = node.child_by_field_name("arguments");
+        Some(Call {
+            callee: Callee {
+                name_node: node.child_by_field_name("name")?,
+                receiver: None,
+                qualifier: None,
+                target: Some(ConstructionTarget {
+                    name: context.text(name),
+                    nullable: false,
+                }),
+            },
+            kind: ReferenceKind::Construct,
+            arguments: vec![Argument::Other; arguments.map_or(0, item_count)],
+        })
     }
 
     fn call_hook_kinds(&self) -> Vec<&'static str> {

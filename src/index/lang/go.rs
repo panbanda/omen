@@ -66,6 +66,7 @@ const SHORT_VAR_DECLARATION: &str = "short_var_declaration";
 const VAR_SPEC: &str = "var_spec";
 const IDENTIFIER: &str = "identifier";
 const TYPE_IDENTIFIER: &str = "type_identifier";
+const FIELD_IDENTIFIER: &str = "field_identifier";
 const FIELD_DECLARATION: &str = "field_declaration";
 const QUALIFIED_TYPE: &str = "qualified_type";
 const GENERIC_TYPE: &str = "generic_type";
@@ -86,9 +87,11 @@ const DEFINITIONS: &[DefinitionRule] = &[
     DefinitionRule::new(TYPE_SPEC, SymbolKind::TypeAlias, NameRule::Field("name")),
     DefinitionRule::new("type_alias", SymbolKind::TypeAlias, NameRule::Field("name")),
     DefinitionRule::new(FUNCTION_LITERAL, SymbolKind::Function, NameRule::Hook),
-    // A declaration with two or more names gives the first name only. An
-    // embedded field has the name of its type.
+    // A field declaration defines its first name. An embedded field has the
+    // name of its type. Each other name of the declaration is a definition of
+    // its own.
     DefinitionRule::new(FIELD_DECLARATION, SymbolKind::Field, NameRule::Hook),
+    DefinitionRule::new(FIELD_IDENTIFIER, SymbolKind::Field, NameRule::Hook),
 ];
 
 impl LanguageSpec for Go {
@@ -332,6 +335,13 @@ impl LanguageSpec for Go {
                 .child_by_field_name("name")
                 .or_else(|| embedded_type_name(node));
         }
+        if node.kind() == FIELD_IDENTIFIER {
+            let declaration = context
+                .parent(node)
+                .filter(|parent| parent.kind() == FIELD_DECLARATION)?;
+            let first = declaration.child_by_field_name("name");
+            return (first != Some(node)).then_some(node);
+        }
         let values = context
             .parent(node)
             .filter(|list| list.kind() == EXPRESSION_LIST)?;
@@ -342,6 +352,15 @@ impl LanguageSpec for Go {
 
     fn refine<'tree>(&self, draft: &mut Draft<'tree>, context: &Context<'_, 'tree>) -> bool {
         match draft.node.kind() {
+            FIELD_IDENTIFIER => {
+                let declaration = context.parent(draft.node);
+                draft.return_type = declaration
+                    .and_then(|declaration| declaration.child_by_field_name("type"))
+                    .map(|declared| context.text(declared));
+                if let Some(declaration) = declaration {
+                    draft.span = Span::between(&draft.node, &declaration);
+                }
+            }
             METHOD_DECLARATION => {
                 let receiver = draft
                     .node

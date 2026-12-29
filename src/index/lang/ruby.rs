@@ -6,7 +6,7 @@ use std::rc::Rc;
 use tree_sitter::Node;
 
 use crate::index::extract::{
-    Context, DefinitionRule, Draft, GeneratedFor, LanguageSpec, NameRule, ScopeRole,
+    AliasOf, Context, DefinitionRule, Draft, GeneratedFor, LanguageSpec, NameRule, ScopeRole,
 };
 use crate::index::model::{Exported, Span, SymbolKind};
 
@@ -15,7 +15,7 @@ use crate::index::model::{ImportBinding, ImportKind, ImportTarget};
 const STRING: &str = "string";
 const STRING_CONTENT: &str = "string_content";
 
-use crate::index::calls::{value_range, Call, CallSyntax, Callee, LocalName};
+use crate::index::calls::{value_range, Call, CallSyntax, Callee, LocalName, ValueUse};
 use crate::index::model::{Receiver, ReferenceKind};
 
 const SUPER: &str = "super";
@@ -34,7 +34,7 @@ const NAMED_PARAMETERS: &[&str] = &[
     "block_parameter",
 ];
 
-/// A call has its receiver and its method .is_some_and(|name| keywords.contains(&name.as_str())); in the call node.
+/// A call has its receiver and its method in the call node.
 const CALL_SYNTAX: CallSyntax = CallSyntax {
     calls: &[(CALL, "", "arguments")],
     constructions: &[],
@@ -67,6 +67,8 @@ const SCOPE_RESOLUTION: &str = "scope_resolution";
 const ARGUMENT_LIST: &str = "argument_list";
 const SIMPLE_SYMBOL: &str = "simple_symbol";
 const INSTANCE_VARIABLE: &str = "instance_variable";
+
+const ALIAS: &str = "alias";
 
 const DEFINITIONS: &[DefinitionRule] = &[
     DefinitionRule::function(METHOD, NameRule::Field("name")),
@@ -286,6 +288,48 @@ fn literal_name(argument: Node<'_>, context: &Context<'_, '_>) -> Option<String>
     }
 }
 
+/// The new name and the name of the method that `alias new old` and
+/// `alias_method :new, :old` have.
+fn alias_names<'tree>(
+    node: Node<'tree>,
+    context: &Context<'_, 'tree>,
+) -> Option<(Node<'tree>, Node<'tree>)> {
+    if node.kind() == ALIAS {
+        let old = node.child_by_field_name("alias")?;
+        return Some((node.child_by_field_name("name")?, old));
+    }
+    bare_call_name(node, context).filter(|name| name == "alias_method")?;
+    let arguments = node.child_by_field_name("arguments")?;
+    let mut cursor = arguments.walk();
+    let names: Vec<Node<'_>> = arguments
+        .named_children(&mut cursor)
+        .filter(|name| !name.is_extra())
+        .collect();
+    match names[..] {
+        [new, old] => Some((new, old)),
+        _ => None,
+    }
+}
+
+/// The name of a method in an `alias` statement or in an argument.
+fn method_name(name: Node<'_>, context: &Context<'_, '_>) -> Option<String> {
+    match name.kind() {
+        IDENTIFIER | CONSTANT | "operator" | "setter" => Some(context.text(name)),
+        _ => literal_name(name, context),
+    }
+}
+
+/// The method that `define_method(:name)` defines: the node of the name and
+/// the name. A name that is not a literal gives none.
+fn defined_method<'tree>(
+    node: Node<'tree>,
+    context: &Context<'_, 'tree>,
+) -> Option<(Node<'tree>, String)> {
+    bare_call_name(node, context).filter(|name| name == "define_method")?;
+    let name = node.child_by_field_name("arguments")?.named_child(0)?;
+    Some((name, literal_name(name, context)?))
+}
+
 /// The modules that the calls of `keywords` in the body of a class or a
 /// module add, as `include` and `prepend` do. The object gets the methods of
 /// these modules.
@@ -405,7 +449,7 @@ impl LanguageSpec for Ruby {
 
     fn value_kinds(&self) -> Vec<&'static str> {
         let mut kinds = self.value_syntax().position_kinds();
-        kinds.push(super::values::RUBY_CALL);
+        kinds.extend([super::values::RUBY_CALL, ALIAS]);
         kinds
     }
 
@@ -419,6 +463,24 @@ impl LanguageSpec for Ruby {
         context: &Context<'_, 'tree>,
         out: &mut Vec<crate::index::calls::ValueUse<'tree>>,
     ) {
+        // An alias uses the method that it gives a second name to. The walk
+        // reads a plain name in an `alias` statement as a call.
+        let old = alias_names(node, context).map(|(_, old)| old);
+        if let Some(old) = old.filter(|old| old.kind() != IDENTIFIER) {
+            out.extend(method_name(old, context).map(|name| ValueUse {
+                callee: Callee {
+                    target: None,
+                    name_node: old,
+                    receiver: Some(Receiver::SelfValue),
+                    qualifier: None,
+                },
+                node: old,
+                receiver: None,
+                name: Some(name),
+                variable: false,
+            }));
+            return;
+        }
         super::values::ruby(&self.call_syntax(), node, context, out);
     }
 
@@ -625,7 +687,15 @@ impl LanguageSpec for Ruby {
     }
 
     fn generated_kinds(&self) -> Vec<&'static str> {
-        vec![CALL]
+        vec![CALL, ALIAS]
+    }
+
+    fn alias_of<'tree>(&self, node: Node<'tree>, context: &Context<'_, 'tree>) -> Option<AliasOf> {
+        let (_, old) = alias_names(node, context)?;
+        Some(AliasOf {
+            name: method_name(old, context)?,
+            owner: None,
+        })
     }
 
     /// The methods of `attr_reader :name` and its kin in the body of a class or
@@ -639,6 +709,21 @@ impl LanguageSpec for Ruby {
             .scopes
             .last()
             .is_some_and(|scope| scope.role == ScopeRole::Type);
+        // `class << self` is not a scope. Its body gives methods of the type.
+        let owner = if in_singleton_class(node, context) {
+            GeneratedFor::Type
+        } else {
+            GeneratedFor::Instances
+        };
+        if let Some((name, _)) = alias_names(node, context) {
+            let method = method_name(name, context).filter(|_| direct_member);
+            return method.map(|text| (name, text, owner)).into_iter().collect();
+        }
+        // `define_method(:name, method)` has no block.
+        let method = defined_method(node, context).filter(|_| direct_member);
+        if let Some((name, text)) = method.filter(|_| node.child_by_field_name("block").is_none()) {
+            return vec![(name, text, owner)];
+        }
         let Some((reader, writer)) = bare_call_name(node, context).and_then(|name| {
             ACCESSORS
                 .iter()
@@ -652,12 +737,6 @@ impl LanguageSpec for Ruby {
             .filter(|_| direct_member)
         else {
             return Vec::new();
-        };
-        // `class << self` is not a scope. Its body gives methods of the type.
-        let owner = if in_singleton_class(node, context) {
-            GeneratedFor::Type
-        } else {
-            GeneratedFor::Instances
         };
         let mut methods = Vec::new();
         let mut cursor = arguments.walk();
@@ -682,6 +761,9 @@ impl LanguageSpec for Ruby {
             SCOPE_RESOLUTION,
             ARGUMENT_LIST,
             SIMPLE_SYMBOL,
+            CONSTANT,
+            "operator",
+            "setter",
         ]
     }
 
@@ -698,6 +780,15 @@ impl LanguageSpec for Ruby {
     ) -> Option<Node<'tree>> {
         if node.kind() == CALL {
             let name = bare_call_name(node, context)?;
+            // `define_method(:name) { }` in a class defines the method `name`.
+            if name == "define_method" {
+                node.child_by_field_name("block")?;
+                context
+                    .scopes
+                    .last()
+                    .filter(|scope| scope.role == ScopeRole::Type)?;
+                return defined_method(node, context).map(|(name, _)| name);
+            }
             if !["lambda", "proc"].contains(&name.as_str()) {
                 return None;
             }
@@ -716,6 +807,17 @@ impl LanguageSpec for Ruby {
 
     fn refine<'tree>(&self, draft: &mut Draft<'tree>, context: &Context<'_, 'tree>) -> bool {
         let node = draft.node;
+        let defined = (node.kind() == CALL)
+            .then(|| defined_method(node, context))
+            .flatten();
+        if let Some((_, name)) = defined {
+            draft.name = name;
+            draft.kind = SymbolKind::Method;
+            draft.named_by_binding = false;
+            draft.singleton = in_singleton_class(node, context);
+            draft.body = node.child_by_field_name("block");
+            return true;
+        }
         match node.kind() {
             LAMBDA | CALL => draft.span = Span::between(&draft.name_node, &node),
             METHOD => {
@@ -759,7 +861,8 @@ impl LanguageSpec for Ruby {
     /// definition has the visibility of a definition at that level.
     fn exported<'tree>(&self, draft: &Draft<'tree>, context: &Context<'_, 'tree>) -> Exported {
         let node = draft.node;
-        if draft.generated.is_none() && [LAMBDA, CALL].contains(&node.kind()) {
+        let defined = draft.kind == SymbolKind::Method;
+        if !defined && [LAMBDA, CALL].contains(&node.kind()) {
             return Exported::NotExported;
         }
         let Some(owner) = context
@@ -775,8 +878,7 @@ impl LanguageSpec for Ruby {
             .last()
             .is_some_and(|scope| scope.role == ScopeRole::Type);
         // The node of a generated method is the call that defines it.
-        let is_method =
-            draft.generated.is_some() || [METHOD, SINGLETON_METHOD].contains(&node.kind());
+        let is_method = defined || [METHOD, SINGLETON_METHOD].contains(&node.kind());
         if is_method && direct_member && !is_public_method(node, &draft.name, context) {
             return Exported::NotExported;
         }
