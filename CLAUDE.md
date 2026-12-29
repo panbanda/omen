@@ -50,7 +50,7 @@ src/
     defect.rs     - Defect probability (PMAT)
     changes.rs    - JIT commit-level risk
     tdg.rs        - Technical Debt Gradient
-    graph.rs      - Dependency graph (Mermaid)
+    graph.rs      - Dependency graph (nodes, edges, cycles, PageRank)
     hotspot.rs    - High churn + complexity
     temporal.rs   - Temporal coupling
     ownership.rs  - Code ownership and bus factor
@@ -137,9 +137,13 @@ Top-level commands (flat structure):
 - `search` - Semantic symbol search (`index` and `query`)
 - `mcp` - Start MCP server
 
-**Global options**: `-p/--path`, `-f/--format`, `-c/--config`, `-v/--verbose`, `-j/--jobs`, `--compact`, `--ref`, and `--shallow` are clap global flags. Put them before or after the subcommand. `-p` is always the repository path. The `complexity`, `score`, `stubs`, `mutation`, and `security` commands take `--gate off|warn|error`; if the flag is absent, the `gate` key in the table of the command gives the mode. A gated command writes its report to stdout first and the gate result to stderr. `--output` is the file that receives the report on `report render`, `eval`, and `mutation`. With `--compact`, with `-f json` it emits minified single-line JSON and is ignored for other formats.
+**Global options**: `-p/--path`, `-f/--format`, `-c/--config`, `-v/--verbose`, `-j/--jobs`, `--compact`, `--ref`, and `--shallow` are clap global flags. Put them before or after the subcommand. `-p` is always the repository path. The `complexity`, `score`, `stubs`, `mutation`, and `security` commands take `--gate off|warn|error`; if the flag is absent, the `gate` key in the table of the command gives the mode. A gated command writes its report to stdout first and the gate result to stderr. A gate that read no file although its scope has source code that omen cannot read fails. `--output` is the file that receives the report on `report render`, `eval`, and `mutation`. With `--compact`, with `-f json` it emits minified single-line JSON and is ignored for other formats.
 
 **Pagination flags** (most analyzers): `--top N` (limit to N results), `--offset N` (skip first N results). Combine for pagination. Each list that these flags cut is in rank order, with the row of the most risk first. `complexity --top N` gives the N most complex functions and only their files. See `docs/LISTS_AND_WINDOWS.md`.
+
+**File filters**: `--changed-since`, `--glob`, and `--exclude` make a `Selection`. `AnalysisContext::run` applies it. An analyzer that reads each file alone gets only the selected files. An analyzer whose result for a file depends on other files implements `Analyzer::row_filter`: it reads all files, and the filter then selects its rows and computes its summary again. An analyzer that uses the result of a different one calls `analyze`, thus it has all rows. An MCP `path` that is a file is a `Selection` also. See `docs/LISTS_AND_WINDOWS.md`.
+
+**Files that omen does not analyze**: `FileSet` keeps the files of the languages in the table `UNSUPPORTED` (`src/core/language.rs`). An analyzer that parses a file calls `AnalysisContext::note_tree`, and the index records its own trees. `AnalysisContext::not_analyzed` gives the block `not_analyzed`, which is absent when it is empty. Do not parse a file again for it.
 
 **Test code**: `src/index/test_code.rs` has the one rule that tells if a definition is test code. It uses the syntax and the path of the file. Each consumer reads `Symbol::test_role` or `FileSymbols::is_test_at`. Do not add a second rule to an analyzer. Each row of a list of files or of symbols has `is_test`, and `--exclude-tests` (MCP: `exclude_tests`) removes the test rows and adds `tests_excluded`. See `docs/TEST_CODE.md`.
 

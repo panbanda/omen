@@ -51,6 +51,94 @@ A command states each cut that it makes:
 - An MCP tool gives `total_items`, `returned`, `has_more`, `next_offset`, and
   one `truncated` entry for each list that it cut. `limit` has the default 50.
 
+## The filters of the files
+
+`--changed-since REF`, `--glob PATTERN` (`-g`), and `--exclude PATTERN` (`-e`)
+select files. A filter selects the rows of the report. It does not change the
+values of a row: each row of a filtered report is in the full report, with the
+same values.
+
+- `--changed-since` selects the files that changed between `REF` and the
+  working tree. A file that git does not track and does not ignore is one of
+  these files. With `--ref`, the change ends at that commit, and the files that
+  git does not track are not in it.
+- `--glob` and `--exclude` compare the pattern with the path of the file and
+  with its name.
+- More than one filter selects the files that agree with all of them.
+
+A command that reads each file alone reads only the selected files. A command
+whose result for a file depends on other files reads all the files, and then
+the filter selects the rows. Thus a function that only an unchanged file calls
+is not dead code, and a new copy of an unchanged function is a clone.
+
+| Command | Files that it reads | Rows that stay |
+|---|---|---|
+| `complexity`, `satd`, `stubs`, `ownership`, `outline`, `mutation` | The selected files | Each row |
+| `deadcode`, `cohesion`, `repomap` | All files | The rows of the selected files |
+| `churn`, `hotspot`, `defect`, `tdg` | All files | The rows of the selected files |
+| `clones` | All files | A pair with one or two sides in a selected file. A group stays complete. |
+| `temporal` | All files | A pair with one or two selected files |
+| `graph` | All files | The selected nodes, the edges with a selected end, and the cycles with a selected member |
+| `smells` | All files | A smell with a selected component |
+| `flags` | All files | A flag with a reference in a selected file, with all its references |
+| `security` | All files | The sinks and the entry points of the selected files, and each path that starts or ends at one |
+| `changes` | All files | The commits that changed a selected file |
+| `symbol`, `impact` | All files | The filters select the definition that a name can select. Its callers and callees come from all files. |
+| `all`, `score` | As each analyzer | As each analyzer. The score is for the selected files. |
+
+The numbers of the summary agree with the rows: `total_items`, `total_clones`,
+the averages, and the counts of each kind are for the rows that stay. A number
+of what the analyzer read is for all files: `total_definitions` and
+`reachable_count` of `deadcode`, and `total_files_analyzed` of `temporal`.
+A percentile or a rank of a row is also from all files.
+
+Filters that select no source file give a note on stderr, because the empty
+report then tells nothing about the code. A gate then passes.
+
+`exclude` and `include_generated` of the configuration are different: they tell
+which files are a part of the program. No command reads an excluded file, and
+a call from it does not make a function live. Use `--exclude` to hide the rows
+of a file, and the configuration for a file that is not code of the project.
+
+An MCP tool has no filter. Its `path` can be one file: the tool then obeys the
+table, with that file as the selected file. See `docs/MCP_CONTEXT.md`.
+
+## The files that omen does not analyze
+
+A report without a finding can mean that the code is clean, or that omen did
+not read it. `not_analyzed` tells the difference. It is in the summary of each
+command that reads source files, or in the report when the report has no
+summary, and in the envelope of each MCP tool. It is absent when there is
+nothing to say.
+
+```json
+"not_analyzed": {
+  "unsupported_languages": [{"language": "Kotlin", "files": 12}],
+  "syntax_errors": {"total": 2, "files": ["src/a.py", "src/b.py"]},
+  "over_size_limit": {"total": 1, "files": ["src/table.js"]}
+}
+```
+
+| Key | Files |
+|---|---|
+| `unsupported_languages` | The files of a programming language that omen does not support, by language. The extension of the file gives the language. `F# or GLSL` is one name, because the two languages use one extension. Markup, style, query, data, and build files do not count. `Vue` is here when the analyzer does not read components. |
+| `syntax_errors` | The files that the grammar of omen cannot read in full. The analyzer read them and can miss code near the error. Only a command that parses the files has this key: `churn`, `temporal`, `ownership`, and `changes` do not. |
+| `over_size_limit` | The files that are too large for the measure of the complexity. `complexity` also has them in `summary.skipped_files`. |
+
+`files` has the first five names, and `total` has the number of all. The block
+has the files that the filters select, and no file that the configuration
+excludes. `symbol` and `impact` give the block of all files, because a caller
+can be in each of them. Each section of `all` has the block of its command,
+and the report has one block for all the sections. A command also writes one
+line on stderr.
+
+A gate that read no file does not say that the code is within the limits:
+
+- When its scope has source code that omen cannot read, the gate says that it
+  measured nothing. With `--gate error` it fails with the exit status 2.
+- When its scope has no source code, such as a change of the documentation, the
+  gate says so and passes.
+
 ## The rows that are test code
 
 Each row of a list of files or of symbols has `is_test`. `docs/TEST_CODE.md`

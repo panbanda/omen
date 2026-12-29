@@ -278,7 +278,7 @@ pub(super) static TDG: ToolSpec = ToolSpec {
 pub(super) static GRAPH: ToolSpec = ToolSpec {
     name: "graph",
     description:
-        "Gives the dependency graph of the modules, with a Mermaid diagram. \
+        "Gives the dependency graph of the modules: the nodes, the edges, and the cycles. \
         The limit applies to the members of the cycles.",
     params: &[PATH, EXCLUDE_TESTS],
     paginated: Pagination::Children("cycles"),

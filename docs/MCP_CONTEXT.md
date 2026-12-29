@@ -164,6 +164,7 @@ Each tool gives its result in the same envelope:
 | `index` | `{fingerprint, sources}` for a tool that reads the shared index, and `null` for the other tools. |
 | `result` | The data of the tool. |
 | `git_skipped_reason` | Present only when an analyzer ran without git data. |
+| `not_analyzed` | Present only when the scope has source files that the tool did not read, or that have a syntax error. See `docs/LISTS_AND_WINDOWS.md`. |
 
 `path` in `truncated` is a JSON pointer from `result`. The segment `*` means
 each element of an array, such as `/files/*/functions`.
@@ -285,8 +286,19 @@ A tool accepts each identifier and each path that a different tool gives:
   `[label] `.
 
 Each path is from the `path` argument, which has the MCP root as its default.
-`outline` gives paths in this form also. When `path` is a file, a tool reads
-that one file.
+`outline` gives paths in this form also.
+
+When `path` is a file, the result is for that file:
+
+- `outline`, `complexity`, `satd`, `stubs`, `ownership`, and `context` read only
+  that file. The paths are from its directory.
+- Each other tool needs the other files to give a correct result, such as the
+  callers of a function. It reads all files of the MCP root and gives the rows
+  of the file. The paths are from the MCP root. For a file out of the root,
+  they are from the root of its repository, or from its directory.
+
+A directory in `path` is the full program: a call from a file out of the
+directory is not in the result.
 
 A `file` with a `[label] ` is valid only in `files` of a search with the same
 `include_projects`. A label is the name of a project directory, with a number

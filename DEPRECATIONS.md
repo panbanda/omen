@@ -74,6 +74,24 @@ new behaviour, and the necessary change in a client.
 | A data file or an insight file with an incorrect form in `report validate` and `report render` | The report had no section for the file, and no command gave a message. | An error that names the file. | Correct the file. |
 | `report serve` | It gave the file `report.html` of an earlier `report render`. | It renders the data directory for each request. | None. |
 
+### The filters of the files
+
+| Area | 5.1.0 | Now | Change in a client |
+|---|---|---|---|
+| `--changed-since` and a file that git does not track | The file was not a part of the change, thus a gate passed. | The file is a part of the change when git does not ignore it. | None. |
+| `--changed-since`, `--glob`, and `--exclude` of `deadcode`, `clones`, `graph`, `smells`, `repomap`, `cohesion`, `security`, `flags`, `temporal`, `hotspot`, `defect`, `tdg`, `churn`, and `changes` | The command read only the selected files. A function that an unchanged file calls was dead, a copy of an unchanged function was not a clone, and a rank was for the selected files. | The command reads all files, and the filter selects the rows. Each row has the values of the full report. The summary is for the rows. A pair of `clones` or `temporal` stays when one side is selected. | None. |
+| `symbol` and `impact` with a filter | The callers came from the selected files. | The filter selects the definition. The callers come from all files. | None. |
+| Filters that select no source file | An empty report without a message. | An empty report, and a note on stderr. | None. |
+| `path` of an MCP tool that is a file, for a tool in the second row, `get_symbol`, `impact`, and `task_context` | The tool read only that file. The paths were from its directory. | The tool reads the program and gives the rows of the file. The paths are from the MCP root. | Read `file` as a path from the MCP root. |
+
+### The files that omen does not analyze
+
+| Area | 5.1.0 | Now | Change in a client |
+|---|---|---|---|
+| Source files of a language that omen does not support, and files with a syntax error | No message. | `not_analyzed` in the summary of the report and in the envelope of an MCP tool, and a line on stderr. It is absent when there is nothing to say. | None, unless the client rejects unknown keys. |
+| A gate whose scope has source code that omen cannot read, and no file that it can read | It passed, or `score` gave an error with the exit status 1. | It says that it measured nothing. `--gate error` fails with the exit status 2. | Exclude the files, or remove the gate. |
+| A gate whose scope has no source file | `All 0 functions within thresholds`. | `The gate measured nothing: no source file is in its scope.` It passes. | None. |
+
 ### Values that omen did not obey
 
 | Area | 5.1.0 | Now | Change in a client |
