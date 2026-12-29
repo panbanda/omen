@@ -763,6 +763,8 @@ struct Record {
     omitted: bool,
     /// The record stands for a node that `Mount` of chi registers.
     mount: bool,
+    /// A matcher that is not a path or a method, as `Headers` of gorilla/mux, can reject a request.
+    has_matcher: bool,
     /// The number of guards that the router had at the time of the registration.
     limit: usize,
     range: Span,
@@ -3752,6 +3754,7 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
             prefix_next: false,
             omit_next: false,
             mount_next: false,
+            matcher_next: false,
             factory_depth: 0,
             reading_callees: false,
             eval_memo: HashMap::new(),
@@ -3834,6 +3837,7 @@ struct Routes<'c, 'a, 't> {
     prefix_next: bool,
     omit_next: bool,
     mount_next: bool,
+    matcher_next: bool,
     /// The number of factories around the current node that a call reads.
     factory_depth: usize,
     /// The walk is in `read_callees`.
@@ -5765,6 +5769,7 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
         let mut broken = false;
         let mut name_calls: Vec<Option<String>> = Vec::new();
         let mut terminal_prefix: Option<bool> = None;
+        let mut has_matcher = false;
         let base = loop {
             let Some(function) = current
                 .child_by_field_name("function")
@@ -5780,6 +5785,7 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
             };
             let arguments = Context::arguments_of(current);
             chain.push(current.id());
+            has_matcher |= matches!(self.text(field), "Headers" | "Schemes" | "MatcherFunc");
             match self.text(field) {
                 "HandleFunc" | "Handle" if handler.is_none() => {
                     terminal_prefix.get_or_insert(false);
@@ -5951,6 +5957,7 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
         let methods = methods.unwrap_or_else(|| vec!["ANY".to_string()]);
         let methods: Vec<&str> = methods.iter().map(String::as_str).collect();
         self.prefix_next = terminal_prefix.unwrap_or(false);
+        self.matcher_next = has_matcher;
         self.register(
             router,
             &methods,
@@ -6113,6 +6120,7 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
     ) {
         let prefix = std::mem::take(&mut self.prefix_next);
         let mount = std::mem::take(&mut self.mount_next);
+        let has_matcher = std::mem::take(&mut self.matcher_next);
         let omitted = std::mem::take(&mut self.omit_next)
             || self.has_spread(guard_arguments)
             || handler.is_some_and(|node| self.has_spread(&[node]));
@@ -6143,6 +6151,7 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
                 opaque: false,
                 omitted,
                 mount,
+                has_matcher,
                 limit,
                 range,
                 symbol: symbol.clone().flatten(),
@@ -6168,6 +6177,7 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
             opaque: true,
             omitted: false,
             mount: false,
+            has_matcher: false,
             limit: 0,
             range,
             symbol: None,
@@ -6393,7 +6403,7 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
     /// framework apply to them. When that call mounts the router, and the repository has no
     /// other use of the factory, the router has the place of the mount. Otherwise the place of
     /// the routes, or their order, depends on the calls, so omen marks the routers.
-    fn place_factories(&mut self) -> HashMap<usize, usize> {
+    fn place_factories(&mut self) -> HashMap<usize, Joined> {
         let mut fresh: Vec<(usize, String)> =
             std::mem::take(&mut self.fresh_of).into_iter().collect();
         fresh.sort_unstable();
@@ -6431,7 +6441,7 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
                     _ => true,
                 }
         });
-        let mut joined: HashMap<usize, usize> = HashMap::new();
+        let mut joined: HashMap<usize, Joined> = HashMap::new();
         for name in &names {
             let one = call_of
                 .get(name.as_str())
@@ -6444,28 +6454,28 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
                 });
             let place = one.map_or(&[][..], |(call, _)| self.routers[call].links.as_slice());
             let is_mounted = in_repository.contains(name) || !place.is_empty();
+            let only_use = self
+                .functions
+                .get(name)
+                .and_then(|function| function.child_by_field_name("name"))
+                .and_then(|name| self.context.symbol_at(name))
+                .is_some_and(|key| self.context.go_use_count(&key) == Some(1));
             match (one, place) {
                 (Some((call, returned)), _) if !is_mounted => {
-                    joined.insert(call, returned);
+                    joined.insert(call, Joined { returned, only_use });
                 }
                 (Some((call, returned)), [link]) => {
                     let link = link.clone();
                     let root = &self.routers[returned];
                     let is_root = root.links.is_empty() && !root.base.given && !root.partial;
-                    let one_use = self
-                        .functions
-                        .get(name)
-                        .and_then(|function| function.child_by_field_name("name"))
-                        .and_then(|name| self.context.symbol_at(name))
-                        .is_some_and(|key| self.context.go_use_count(&key) == Some(1));
                     if is_root
-                        && one_use
+                        && only_use
                         && !closed[call]
                         && self.find(link.parent) != self.find(returned)
                     {
                         self.join(link.parent, returned);
                         self.routers[returned].links.push(link);
-                        joined.insert(call, returned);
+                        joined.insert(call, Joined { returned, only_use });
                     } else {
                         self.attached.insert(name.clone());
                     }
@@ -6499,34 +6509,34 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
     fn finish(mut self, out: &mut Vec<Draft>) {
         let joined = self.place_factories();
         let mut memo: Vec<Option<Up>> = (0..self.routers.len()).map(|_| None).collect();
-        let tree_of = self.trees();
+        let own_tree = self.trees();
         // A parent has a lower number than its child.
-        let mut root_of: Vec<usize> = Vec::with_capacity(self.routers.len());
+        let mut own_root: Vec<usize> = Vec::with_capacity(self.routers.len());
         for (id, router) in self.routers.iter().enumerate() {
             let parent = match router.links.as_slice() {
                 [link] if link.parent < id => Some(link.parent),
                 _ => None,
             };
-            root_of.push(parent.map_or(id, |parent| root_of[parent]));
+            own_root.push(parent.map_or(id, |parent| own_root[parent]));
         }
         // The router of the one call of a factory is the router that the factory returns.
         let mapping: Vec<usize> = (0..self.routers.len())
-            .map(|id| joined.get(&id).copied().unwrap_or(id))
+            .map(|id| joined.get(&id).map_or(id, |pair| pair.returned))
             .collect();
-        let root_of: Vec<usize> = root_of
+        let root_of: Vec<usize> = own_root
             .iter()
             .map(|root| {
                 joined
                     .get(root)
-                    .map_or(*root, |returned| root_of[*returned])
+                    .map_or(*root, |pair| own_root[pair.returned])
             })
             .collect();
-        let tree_of: Vec<usize> = tree_of
+        let tree_of: Vec<usize> = own_tree
             .iter()
             .map(|tree| {
                 joined
                     .get(tree)
-                    .map_or(*tree, |returned| tree_of[*returned])
+                    .map_or(*tree, |pair| own_tree[pair.returned])
             })
             .collect();
         // chi's `Mount` registers the pattern, the pattern and a slash, and the pattern and `/*`
@@ -6744,6 +6754,8 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
             &order,
             &mut kept,
         );
+        let sides = self.sides(&joined, &own_tree, &own_root, &order);
+        settle_factories(&self.records, &drafts, &sides, &mut kept);
         let chi_trees: Vec<Option<usize>> = self
             .records
             .iter()
@@ -6783,6 +6795,53 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
                 out.push(draft);
             }
         }
+    }
+
+    /// The side of each record on the router that a factory and its one call share. A factory
+    /// with another use in the repository gives no side: the other use has the routes of the
+    /// factory without the routes of the caller.
+    fn sides(
+        &self,
+        joined: &HashMap<usize, Joined>,
+        own_tree: &[usize],
+        own_root: &[usize],
+        order: &BranchOrder,
+    ) -> Vec<Option<Side>> {
+        let bodies = self.branch_tree.bodies(&self.helper_bodies);
+        // chi keeps the routes of a mounted router in a tree of its own.
+        let own = |router: usize| match self.routers[router].framework {
+            Framework::Chi => own_tree[router],
+            _ => own_root[router],
+        };
+        // The router of a call, with the router and the branch of the call. The router of a
+        // factory, with the branch of its body.
+        let mut callers: HashMap<usize, (usize, BranchId)> = HashMap::new();
+        let mut factories: HashMap<usize, BranchId> = HashMap::new();
+        for (call, pair) in joined.iter().filter(|(_, pair)| pair.only_use) {
+            let shared = own(pair.returned);
+            if let Some(body) = bodies[self.routers[pair.returned].created_in] {
+                callers.insert(*call, (shared, self.routers[*call].created_in));
+                factories.insert(shared, body);
+            }
+        }
+        self.records
+            .iter()
+            .map(|record| {
+                let router = own(record.router);
+                if let Some((router, call)) = callers.get(&router) {
+                    return Some(Side {
+                        router: *router,
+                        is_caller: true,
+                        always: order.runs_whenever(record.branch, *call),
+                    });
+                }
+                factories.get(&router).map(|body| Side {
+                    router,
+                    is_caller: false,
+                    always: record.branch == *body,
+                })
+            })
+            .collect()
     }
 
     /// Tells for each record if a later registration replaces it. chi and echo keep the last
@@ -6851,6 +6910,91 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
             }
         }
         kept
+    }
+}
+
+/// The router that the one call of a factory in its file gives, and the router that the factory
+/// returns, are one router.
+#[derive(Clone, Copy)]
+struct Joined {
+    returned: usize,
+    /// The repository has no other use of the factory.
+    only_use: bool,
+}
+
+/// The side of a registration on the router that a factory and its one call share. The factory
+/// returns before its caller has the router, so each registration of the factory comes before
+/// each registration of the caller.
+#[derive(Clone, Copy)]
+struct Side {
+    /// The router that the factory returns, or the router above it.
+    router: usize,
+    is_caller: bool,
+    /// The registration of a caller runs whenever the call runs. The registration of a factory
+    /// runs whenever the factory runs.
+    always: bool,
+}
+
+/// Clears `kept` for a route of a factory that its caller replaces, and for a route of the caller
+/// that a route of the factory hides. chi and echo keep the last registration of a method and a
+/// key. gorilla/mux gives a request to the first route that matches. The two routes have the
+/// same key, and the method of the route that stays covers the method of the other. gin panics on
+/// a second registration, so its records have no key and the two routes stay.
+fn settle_factories(
+    records: &[Record],
+    drafts: &[Option<(Draft, Duplicate)>],
+    sides: &[Option<Side>],
+    kept: &mut [bool],
+) {
+    // The key of each record with a side: the router, the pattern, and the method that covers
+    // each other method.
+    let keys: Vec<Option<(Side, String, &str)>> = drafts
+        .iter()
+        .zip(sides)
+        .map(|(draft, side)| {
+            let (draft, duplicate) = draft.as_ref()?;
+            let side = (*side)?;
+            match duplicate {
+                Duplicate::Chi(_, pattern) => Some((side, pattern.clone(), "ANY")),
+                Duplicate::Echo(_, shape) => Some((side, shape.clone(), UNREAD_METHOD)),
+                Duplicate::None if draft.framework == Framework::Mux.name() => {
+                    let path = draft.route.as_ref()?.path.as_deref()?;
+                    Some((side, mux_shape(path), "ANY"))
+                }
+                Duplicate::None => None,
+            }
+        })
+        .collect();
+    let is_mux = |index: usize| matches!(drafts[index], Some((_, Duplicate::None)));
+    // The records that decide, each with the note that it matches each path below its own.
+    let mut deciding: HashMap<(usize, &str, &str), bool> = HashMap::new();
+    for (index, key) in keys.iter().enumerate() {
+        let Some((side, pattern, _)) = key else {
+            continue;
+        };
+        let record = &records[index];
+        // A request that a matcher rejects goes to the next route.
+        if side.always && side.is_caller != is_mux(index) && !record.has_matcher {
+            let slot = (side.router, pattern.as_str(), record.method.as_str());
+            *deciding.entry(slot).or_default() |= record.prefix;
+        }
+    }
+    for (index, key) in keys.iter().enumerate() {
+        let Some((side, pattern, every)) = key else {
+            continue;
+        };
+        if side.is_caller != is_mux(index) {
+            continue;
+        }
+        let record = &records[index];
+        let decided = [record.method.as_str(), *every].iter().any(|method| {
+            deciding
+                .get(&(side.router, pattern.as_str(), *method))
+                .is_some_and(|below| *below || !record.prefix)
+        });
+        if decided {
+            kept[index] = false;
+        }
     }
 }
 
@@ -7230,6 +7374,34 @@ fn echo_shape(path: &str) -> String {
             shape.push(character);
         }
         previous = character;
+    }
+    shape
+}
+
+/// The template of a gorilla/mux route without the names of its variables. The library matches a
+/// variable by its pattern only.
+fn mux_shape(template: &str) -> String {
+    let mut shape = String::with_capacity(template.len());
+    let mut depth = 0_usize;
+    let mut in_name = false;
+    for character in template.chars() {
+        match character {
+            '{' => {
+                depth += 1;
+                in_name |= depth == 1;
+                shape.push(character);
+                continue;
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                in_name &= depth > 0;
+            }
+            ':' if depth == 1 => in_name = false,
+            _ => {}
+        }
+        if !in_name {
+            shape.push(character);
+        }
     }
     shape
 }

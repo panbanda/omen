@@ -1092,12 +1092,27 @@ index, and the other commands, do not know the symbol.
   kind. A call of a method that serves the router is not. A call that registers a route
   or makes a group on the result adds routes to the router of the factory. When the
   factory has one call, and the call is in the file of the factory, the routes of the
-  factory come first. The routes of the caller follow, and the rules of the framework for
-  the same key apply to them all. When the factory has more than one call, or a call in
-  another file registers a route, omen cannot order the routes. Then the routes of the
-  factory and of the callers are unresolved. A factory without routes of its own gives the
-  entries of the caller. This rule holds only when the factory returns the router of the
-  framework.
+  factory come first. The routes of the caller follow. When the factory has more than one
+  call, or a call in another file registers a route, omen cannot order the routes. Then the
+  routes of the factory are unresolved. The routes that a caller registers on the result
+  are unresolved too, but not when that caller mounts the result at a place that omen
+  knows: these routes have the path of the mount and the guards of the factory. A factory
+  without routes of its own gives the entries of the caller. This rule holds only when the
+  factory returns the router of the framework.
+- The one caller of a factory can register a key of the factory again. The key is the method
+  and the path, without the names of the parameters. The factory has one use in the
+  repository. Then each framework has its own rule:
+  - chi and echo keep the last registration. The route of the caller replaces the route of
+    the factory when it has all methods of that route, and when it runs whenever the call of
+    the factory runs. If the route of the caller is in a condition, a loop, or a function
+    literal, or after a statement that can leave the function, the two routes stay.
+  - gorilla/mux gives a request to the first route that matches. The route of the caller
+    gives no entry when a route of the factory has the same path and all its methods, and
+    runs whenever the factory runs. If the route of the factory has a matcher, as `Headers`,
+    or is in a condition, the two routes stay.
+  - gin panics on a second registration, so the two routes stay.
+  - The routes below a chi `Mount` of the factory stay when the caller registers the exact
+    pattern of the mount. chi still sends the longer paths to the mounted router.
 - A chi `Mount` can attach the result of a factory, as `root.Mount("/api", newAPI())`, also
   through a local variable. The routes of the factory have the path of the mount, as
   `/api/users`, and the guards of the routers above, when all of these are true:
