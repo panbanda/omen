@@ -717,6 +717,8 @@ pub struct Context<'a, 'tree> {
     pub file: &'a str,
     pub source: &'a [u8],
     pub scopes: &'a [Scope<'tree>],
+    /// The number of functions in `scopes`.
+    pub function_scopes: usize,
     /// The ancestors of the node at which the walk is, the nearest last.
     pub ancestors: &'a [Node<'tree>],
     /// The nearest ancestor whose kind is one of `LanguageSpec::return_owner_kinds`.
@@ -849,9 +851,7 @@ impl<'tree> Context<'_, 'tree> {
     }
 
     pub fn in_function(&self) -> bool {
-        self.scopes
-            .iter()
-            .any(|scope| scope.role == ScopeRole::Function)
+        self.function_scopes > 0
     }
 }
 
@@ -1368,6 +1368,8 @@ struct Extractor<'a, 'tree> {
     file: &'a str,
     source: &'a [u8],
     scopes: Vec<Scope<'tree>>,
+    /// The number of functions in `scopes`.
+    function_scopes: usize,
     scope_depths: Vec<usize>,
     found: Vec<(Draft<'tree>, Exported)>,
     import_kinds: Vec<&'static str>,
@@ -1550,6 +1552,7 @@ impl<'tree> Extractor<'_, 'tree> {
             file: self.file,
             source: self.source,
             scopes: &self.scopes,
+            function_scopes: self.function_scopes,
             ancestors: &self.ancestors,
             return_owner: self.return_owners.last().copied(),
             members: self.members.as_ref(),
@@ -1730,6 +1733,7 @@ impl<'tree> Extractor<'_, 'tree> {
                 file: self.file,
                 source: self.source,
                 scopes: &self.scopes,
+                function_scopes: self.function_scopes,
                 ancestors: &self.ancestors,
                 return_owner: self.return_owners.last().copied(),
                 members: self.members.as_ref(),
@@ -1753,6 +1757,7 @@ impl<'tree> Extractor<'_, 'tree> {
                 file: self.file,
                 source: self.source,
                 scopes: &self.scopes,
+                function_scopes: self.function_scopes,
                 ancestors: &self.ancestors,
                 return_owner: self.return_owners.last().copied(),
                 members: self.members.as_ref(),
@@ -1842,6 +1847,7 @@ impl<'tree> Extractor<'_, 'tree> {
                     file: self.file,
                     source: self.source,
                     scopes: &self.scopes,
+                    function_scopes: self.function_scopes,
                     ancestors: &self.ancestors,
                     return_owner: self.return_owners.last().copied(),
                     members: self.members.as_ref(),
@@ -1861,6 +1867,7 @@ impl<'tree> Extractor<'_, 'tree> {
                     });
                 }
             }
+            self.function_scopes += usize::from(scope.role == ScopeRole::Function);
             self.scopes.push(scope);
             self.scope_depths.push(depth);
             self.scope_owners.push(owner);
@@ -1883,7 +1890,9 @@ impl<'tree> Extractor<'_, 'tree> {
         }
         if self.scope_depths.last() == Some(&depth) {
             self.scope_depths.pop();
-            self.scopes.pop();
+            if let Some(scope) = self.scopes.pop() {
+                self.function_scopes -= usize::from(scope.role == ScopeRole::Function);
+            }
             self.scope_owners.pop();
         }
         if self.closure_depths.last() == Some(&depth) {
@@ -2508,6 +2517,7 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
         file,
         source: &parsed.source,
         scopes: Vec::new(),
+        function_scopes: 0,
         scope_depths: Vec::new(),
         found: Vec::new(),
         import_kinds: spec.import_kinds(),
@@ -2714,6 +2724,12 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
     let implementations = implementations
         .into_iter()
         .map(|(name, implemented, owner)| {
+            let relative = [&name, &implemented]
+                .iter()
+                .any(|text| text.contains("self::") || text.contains("super::"));
+            if !relative {
+                return (name, implemented);
+            }
             let modules = inline_modules(&symbols, &link_facts, position_of(owner));
             let from_file =
                 |text: String| lang::rust::type_from_file(&text, &modules).unwrap_or(text);
