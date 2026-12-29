@@ -519,6 +519,7 @@ impl LanguageSpec for CSharp {
             _ => {}
         }
         if draft.kind.is_type() {
+            draft.type_parameters = type_parameters(node, context);
             let mut cursor = node.walk();
             let bases = node
                 .children(&mut cursor)
@@ -526,11 +527,16 @@ impl LanguageSpec for CSharp {
             if let Some(bases) = bases {
                 let mut cursor = bases.walk();
                 for base in bases.named_children(&mut cursor) {
+                    // The arguments of a primary constructor and a comment are not types.
+                    if ["argument_list", "comment"].contains(&base.kind()) {
+                        continue;
+                    }
                     let name = match base.kind() {
                         GENERIC_NAME => base.named_child(0).unwrap_or(base),
                         _ => base,
                     };
                     draft.supertypes.push(context.text(name));
+                    draft.supertype_arguments.push(type_argument_count(base));
                 }
             }
         }
@@ -604,6 +610,72 @@ impl LanguageSpec for CSharp {
             path,
         })
     }
+}
+
+/// The names of the type parameters of a type declaration.
+fn type_parameters(node: Node<'_>, context: &Context<'_, '_>) -> Vec<String> {
+    let mut cursor = node.walk();
+    let list = node
+        .children(&mut cursor)
+        .find(|child| child.kind() == "type_parameter_list");
+    let Some(list) = list else {
+        return Vec::new();
+    };
+    let mut cursor = list.walk();
+    let names = list
+        .named_children(&mut cursor)
+        .filter_map(|parameter| parameter.child_by_field_name("name"))
+        .map(|name| context.text(name))
+        .collect();
+    names
+}
+
+/// The number of type arguments of the last name of a type.
+fn type_argument_count(mut node: Node<'_>) -> usize {
+    loop {
+        let inner = match node.kind() {
+            GENERIC_NAME => {
+                let mut cursor = node.walk();
+                let list = node
+                    .named_children(&mut cursor)
+                    .find(|child| child.kind() == "type_argument_list");
+                return list.map_or(0, |list| {
+                    let mut cursor = list.walk();
+                    let count = list
+                        .named_children(&mut cursor)
+                        .filter(|child| child.kind() != "comment")
+                        .count();
+                    count
+                });
+            }
+            "primary_constructor_base_type" => node.child_by_field_name("type"),
+            "qualified_name" | "alias_qualified_name" => node.child_by_field_name("name"),
+            _ => None,
+        };
+        let Some(inner) = inner else {
+            return 0;
+        };
+        node = inner;
+    }
+}
+
+/// The namespaces of the `global using` directives of a file. They come
+/// before each other declaration.
+pub fn global_usings(root: Node<'_>, source: &[u8]) -> Vec<String> {
+    let mut cursor = root.walk();
+    let found = root
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() == USING_DIRECTIVE)
+        .filter(|using| {
+            using.child(0).is_some_and(|first| first.kind() == "global")
+                && using.child_by_field_name("name").is_none()
+        })
+        .filter_map(|using| {
+            let path = using.named_child(0)?.utf8_text(source).ok()?;
+            Some(path.split_whitespace().collect())
+        })
+        .collect();
+    found
 }
 
 #[cfg(test)]

@@ -1176,7 +1176,7 @@ pub fn bases(language: Language, node: Node<'_>, source: &[u8]) -> Vec<String> {
             let mut cursor = bases.walk();
             let names = bases
                 .named_children(&mut cursor)
-                .filter(|base| base.kind() != "argument_list")
+                .filter(|base| !["argument_list", "comment"].contains(&base.kind()))
                 .map(|base| simple_type_name(text(base, source)))
                 .filter(|name| !name.is_empty())
                 .collect();

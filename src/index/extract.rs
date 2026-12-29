@@ -99,6 +99,8 @@ pub struct Draft<'tree> {
     pub container_path: Vec<String>,
     pub receiver_type: Option<String>,
     pub supertypes: Vec<String>,
+    /// For C#, the number of type arguments of each supertype.
+    pub supertype_arguments: Vec<usize>,
     pub span: Span,
     pub body: Option<Node<'tree>>,
     /// The role of the scope that this definition opens for its children.
@@ -196,9 +198,12 @@ pub struct LinkFacts {
     pub defined_type: bool,
     pub prepends: Vec<String>,
     pub bases: Vec<String>,
-    /// For each name in `bases`, the keys of the types that it can refer to.
-    /// `resolve_references` gives the value.
-    pub base_types: Vec<Vec<SharedStr>>,
+    /// See `Draft::supertype_arguments`.
+    pub supertype_arguments: Vec<usize>,
+    /// For each name in the `supertypes` of the symbol, the keys of the types
+    /// that it can refer to. Supertypes with the same keys share one list.
+    /// `resolve_references` gives the value. It is empty for Go and for Rust.
+    pub supertype_keys: Vec<std::sync::Arc<[SharedStr]>>,
     pub named_by_binding: bool,
     /// A test runner calls the definition when the file of the definition is
     /// test code. See `test_code::MarkKind::EntryInTestCode`.
@@ -1336,6 +1341,7 @@ impl<'tree> Extractor<'_, 'tree> {
             container_path: context.path(),
             receiver_type: None,
             supertypes: Vec::new(),
+            supertype_arguments: Vec::new(),
             span: Span::of(&node),
             body: node.child_by_field_name("body"),
             role: ScopeRole::Function,
@@ -1744,6 +1750,9 @@ pub struct FileSymbols {
     /// The directory of the nearest `.csproj` file above a C# file. `None` is the part of the
     /// repository that no project file covers.
     pub csharp_project: Option<String>,
+    /// The namespaces of the `global using` directives of a C# file. They
+    /// apply to each file of the project.
+    pub global_usings: Vec<String>,
 }
 
 impl FileSymbols {
@@ -2425,7 +2434,8 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
             test_role,
         });
         link_facts.push(LinkFacts {
-            base_types: Vec::new(),
+            supertype_arguments: draft.supertype_arguments,
+            supertype_keys: Vec::new(),
             container_path: draft.container_path,
             parameter_count: draft.parameter_count,
             parameter_types: draft.parameter_types,
@@ -2697,6 +2707,11 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
         barrel_not_resolved: false,
         component: parsed.component.clone(),
         csharp_project: None,
+        global_usings: if parsed.language == Language::CSharp {
+            crate::index::lang::csharp::global_usings(parsed.root_node(), &parsed.source)
+        } else {
+            Vec::new()
+        },
     }
 }
 

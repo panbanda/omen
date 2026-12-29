@@ -15,6 +15,7 @@ mod function_references;
 mod go_calls;
 mod local_blocks;
 mod python_bases;
+mod supertypes;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
@@ -397,7 +398,14 @@ struct Resolver<'a> {
     implementations_cache: RwLock<HashMap<Id, Arc<ImplementationsByName>>>,
     /// The results of `types`, `package_files`, and `visible_files`. The
     /// resolution of one call asks for the same facts many times.
-    types_cache: RwLock<HashMap<TypeQuery, Vec<Id>>>,
+    types_cache: RwLock<HashMap<TypeQuery, Arc<[Id]>>>,
+    /// All the types with one name, for the queries that no rule answers.
+    types_by_name_cache: RwLock<HashMap<NameQuery, Arc<[Id]>>>,
+    /// See `supertypes`.
+    placed_types: OnceLock<supertypes::PlacedTypes<'a>>,
+    imported_types: RwLock<HashMap<supertypes::ImportedName, Arc<[Id]>>>,
+    interned_types: RwLock<HashSet<Arc<[Id]>>>,
+    key_lists: RwLock<supertypes::KeyLists>,
     /// The results of `ruby_superclass`.
     ruby_superclasses: RwLock<HashMap<Id, Vec<Id>>>,
     /// The export table of each file that a query asked for.
@@ -470,6 +478,9 @@ type ImplementationsByName = HashMap<String, Arc<Vec<Id>>>;
 
 /// The file, the name, and the qualifier of one type lookup.
 type TypeQuery = (usize, String, Option<String>);
+
+/// A language family and the name of a type.
+type NameQuery = (Family, String);
 
 /// Positions by a key, as the positions of the references of one file by start byte. The
 /// two lists are in the order of the key and then of the position, so the positions of one
@@ -732,6 +743,11 @@ impl<'a> Resolver<'a> {
             test_runners: OnceLock::new(),
             implementations_cache: RwLock::new(HashMap::new()),
             types_cache: RwLock::new(HashMap::new()),
+            types_by_name_cache: RwLock::new(HashMap::new()),
+            placed_types: OnceLock::new(),
+            imported_types: RwLock::new(HashMap::new()),
+            interned_types: RwLock::new(HashSet::new()),
+            key_lists: RwLock::new(HashMap::new()),
             ruby_superclasses: RwLock::new(HashMap::new()),
             twin_members_cache: RwLock::new(HashMap::new()),
             module_scopes_cache: RwLock::new(HashMap::new()),
@@ -1063,20 +1079,55 @@ impl<'a> Resolver<'a> {
     /// The types that a name can refer to in `file`. The first rule that
     /// finds a type gives the result.
     fn types(&self, name: &str, qualifier: Option<&str>, file: usize) -> Vec<Id> {
-        let query = (file, name.to_string(), qualifier.map(str::to_string));
-        if let Some(found) = self.types_cache.read().get(&query) {
-            return found.clone();
-        }
-        // Two imports of one file can give one type. It is one type.
-        let mut found = self.types_of_query(name, qualifier, file);
-        found.sort();
-        found.dedup();
-        self.types_cache.write().insert(query, found.clone());
-        found
+        self.shared_types(name, qualifier, file).to_vec()
     }
 
-    fn types_of_query(&self, name: &str, qualifier: Option<&str>, file: usize) -> Vec<Id> {
-        let mut found = self.types_by_name(name, qualifier, file);
+    /// `types` without a copy. Each query has one list, and the queries of
+    /// one name that no rule answers share one list.
+    fn shared_types(&self, name: &str, qualifier: Option<&str>, file: usize) -> Arc<[Id]> {
+        let query = (file, name.to_string(), qualifier.map(str::to_string));
+        if let Some(found) = self.types_cache.read().get(&query) {
+            return Arc::clone(found);
+        }
+        // Two imports of one file can give one type. It is one type.
+        let sorted = |mut found: Vec<Id>| -> Arc<[Id]> {
+            found.sort_unstable();
+            found.dedup();
+            found.into()
+        };
+        let found = match self.types_by_name(name, qualifier, file) {
+            None if qualifier.is_none() => self.all_types_named(name, file),
+            found => {
+                let found = found.unwrap_or_else(|| self.all_types_named(name, file).to_vec());
+                sorted(self.types_with_qualifier(found, name, qualifier, file))
+            }
+        };
+        let mut cache = self.types_cache.write();
+        Arc::clone(cache.entry(query).or_insert(found))
+    }
+
+    /// All the types with a name in the language family of `file`.
+    fn all_types_named(&self, name: &str, file: usize) -> Arc<[Id]> {
+        let query = (self.family(file), name.to_string());
+        if let Some(found) = self.types_by_name_cache.read().get(&query) {
+            return Arc::clone(found);
+        }
+        let found: Arc<[Id]> = self
+            .named(name, file)
+            .filter(|id| is_container(self.symbol(*id)) || self.facts(*id).defined_type)
+            .collect();
+        let mut cache = self.types_by_name_cache.write();
+        Arc::clone(cache.entry(query).or_insert(found))
+    }
+
+    /// The types of `found`, which `types_by_name` gave, that the qualifier selects.
+    fn types_with_qualifier(
+        &self,
+        mut found: Vec<Id>,
+        name: &str,
+        qualifier: Option<&str>,
+        file: usize,
+    ) -> Vec<Id> {
         let Some(path) = qualifier.map(segments).filter(|path| !path.is_empty()) else {
             return found;
         };
@@ -1197,11 +1248,16 @@ impl<'a> Resolver<'a> {
         (!bindings.is_empty()).then_some(bindings)
     }
 
-    fn types_by_name(&self, name: &str, qualifier: Option<&str>, file: usize) -> Vec<Id> {
+    /// The types that the first rule with a result gives. `None` means that
+    /// no rule applies, and then each type with the name can be the one.
+    fn types_by_name(&self, name: &str, qualifier: Option<&str>, file: usize) -> Option<Vec<Id>> {
         let is_type = |id: &Id| is_container(self.symbol(*id)) || self.facts(*id).defined_type;
         let in_files = |files: &[usize]| -> Vec<Id> {
-            self.named(name, file)
-                .filter(|id| files.contains(&id.0) && is_type(id))
+            files
+                .iter()
+                .filter(|other| self.family(**other) == self.family(file))
+                .flat_map(|other| self.named_in(name, *other))
+                .filter(is_type)
                 .collect()
         };
         if let Some(qualifier) = qualifier {
@@ -1218,26 +1274,26 @@ impl<'a> Resolver<'a> {
                 for target in &imported {
                     found.extend(self.exported(*target, name).iter().copied().filter(is_type));
                 }
-                return found;
+                return Some(found);
             }
             if let Some(bindings) = self.python_module_import(qualifier, file) {
                 let imported: Vec<usize> = bindings
                     .into_iter()
                     .flat_map(|binding| self.target_files(binding))
                     .collect();
-                return in_files(&imported);
+                return Some(in_files(&imported));
             }
             // A Go qualifier of a type is always the name of an imported
             // package. The import of a package of the repository has the
             // name of its package clause, thus no import here names a
             // package of the repository.
             if self.family(file) == Family::Go {
-                return Vec::new();
+                return Some(Vec::new());
             }
         }
         let found = in_files(&[file]);
         if !found.is_empty() {
-            return found;
+            return Some(found);
         }
         let mut found = Vec::new();
         let mut outside = false;
@@ -1261,13 +1317,13 @@ impl<'a> Resolver<'a> {
         // An import of this name from a file outside the repository owns the
         // name. A type of the repository with the same name is a different type.
         if !found.is_empty() || outside {
-            return found;
+            return Some(found);
         }
         // An ECMAScript global is the global, unless the file imports or
         // declares the name. A module of the repository with a class `Set`
         // does not change the global `Set`.
         if self.family(file) == Family::Ecma && external::is_ecma_global(name) {
-            return Vec::new();
+            return Some(Vec::new());
         }
         let found: Vec<Id> = self
             .package_named(file, name)
@@ -1275,12 +1331,12 @@ impl<'a> Resolver<'a> {
             .filter(|id| self.family(id.0) == self.family(file) && is_type(id))
             .collect();
         if !found.is_empty() {
-            return found;
+            return Some(found);
         }
         let visible = self.visible_files(file);
         let found = in_files(&visible);
         if !found.is_empty() {
-            return found;
+            return Some(found);
         }
         // A Rust module that a wildcard import names can export the type
         // again from a different module, as a prelude does.
@@ -1291,10 +1347,10 @@ impl<'a> Resolver<'a> {
                 .filter(is_type)
                 .collect();
             if !found.is_empty() {
-                return found;
+                return Some(found);
             }
         }
-        self.named(name, file).filter(is_type).collect()
+        None
     }
 
     /// The container path that a member of the type `owner` has.
@@ -1526,27 +1582,6 @@ impl<'a> Resolver<'a> {
             .flat_map(|parent| {
                 let (qualifier, name) = split_type(parent);
                 self.types(&name, qualifier.as_deref(), owner.0)
-            })
-            .collect()
-    }
-
-    /// For each name in the `bases` of a type, the types that it can refer to.
-    fn base_types(&self, owner: Id) -> Vec<Vec<Id>> {
-        let bases = &self.facts(owner).bases;
-        if self.family(owner.0) == Family::Ruby {
-            // A Ruby class has a maximum of one base, its superclass.
-            return bases.iter().map(|_| self.ruby_superclass(owner)).collect();
-        }
-        let mut qualifiers: HashMap<String, Option<String>> = HashMap::new();
-        for text in &self.symbol(owner).supertypes {
-            let (qualifier, name) = split_type(text);
-            qualifiers.entry(name).or_insert(qualifier);
-        }
-        bases
-            .iter()
-            .map(|base| match qualifiers.get(base) {
-                Some(qualifier) => self.types(base, qualifier.as_deref(), owner.0),
-                None => Vec::new(),
             })
             .collect()
     }
@@ -4529,8 +4564,8 @@ pub fn resolve_references_with(files: &mut [FileSymbols], manifests: &Manifests)
     struct Resolutions {
         calls: Vec<Resolution>,
         values: Option<Vec<Reference>>,
-        /// The `base_types` of each symbol that has a base.
-        bases: Vec<(usize, Vec<Vec<SharedStr>>)>,
+        /// The `supertype_keys` of each type that has a supertype.
+        supertypes: Vec<(usize, Vec<Arc<[SharedStr]>>)>,
     }
     let (resolutions, not_resolved): (Vec<Resolutions>, Vec<usize>) = {
         let resolver = Resolver::new(files, manifests);
@@ -4575,17 +4610,18 @@ pub fn resolve_references_with(files: &mut [FileSymbols], manifests: &Manifests)
                         })
                         .collect()
                 });
-                let bases = (0..facts.symbols.len())
-                    .filter(|position| !facts.link_facts[*position].bases.is_empty())
+                let supertypes = (0..facts.symbols.len())
+                    .filter(|position| !facts.symbols[*position].supertypes.is_empty())
                     .map(|position| {
-                        let types = resolver.base_types((file, position));
-                        (position, types.iter().map(|ids| keys(ids)).collect())
+                        let types = resolver.supertypes((file, position));
+                        let keys = types.iter().map(|ids| resolver.shared_keys(ids));
+                        (position, keys.collect())
                     })
                     .collect();
                 Resolutions {
                     calls,
                     values,
-                    bases,
+                    supertypes,
                 }
             })
             .collect();
@@ -4604,8 +4640,8 @@ pub fn resolve_references_with(files: &mut [FileSymbols], manifests: &Manifests)
         if let Some(values) = resolved.values {
             file.function_references = values;
         }
-        for (position, types) in resolved.bases {
-            file.link_facts[position].base_types = types;
+        for (position, keys) in resolved.supertypes {
+            file.link_facts[position].supertype_keys = keys;
         }
         file.value_sites = ValueSites::default();
     }

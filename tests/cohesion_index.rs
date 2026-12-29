@@ -1433,3 +1433,174 @@ fn test_csharp_target_typed_new_reads_the_declared_type() {
         assert_eq!(class(&analysis, "Factory").rfc, 1, "{member}");
     }
 }
+
+/// The depth, the number of children, and the line of each class of a name,
+/// in the order of the files and of the lines.
+fn hierarchy_of(analysis: &Analysis, name: &str) -> Vec<(u32, u32)> {
+    let mut found: Vec<&ClassMetrics> = analysis
+        .classes
+        .iter()
+        .filter(|class| class.class_name == name)
+        .collect();
+    found.sort_by_key(|class| (class.file.clone(), class.start_line));
+    found.iter().map(|class| (class.dit, class.noc)).collect()
+}
+
+/// `Result` and `Result<T>` are two types. The number of type arguments of a
+/// base selects one of them.
+#[test]
+fn test_the_number_of_type_parameters_selects_a_csharp_base() {
+    let result = [
+        ("a.cs", "namespace N;\npublic class Result {}\n"),
+        ("b.cs", "namespace N;\npublic class Result<T> : Result {}\n"),
+        ("c.cs", "namespace N;\npublic class Err : Result<int> {}\n"),
+        ("d.cs", "namespace N;\npublic class Plain : Result {}\n"),
+        (
+            "e.cs",
+            "namespace N;\npublic class Full : N.Result<System.Collections.Generic.List<int>> {}\n",
+        ),
+        (
+            "f.cs",
+            "namespace N;\npublic class First(int a) : Result<int>(a), IDisposable {}\n",
+        ),
+    ];
+    let one_file: String = std::iter::once("namespace N;\n".to_string())
+        .chain(
+            result
+                .iter()
+                .map(|(_, text)| text.replace("namespace N;\n", "")),
+        )
+        .collect();
+    for analysis in [analyze(&result), analyze(&[("a.cs", one_file.as_str())])] {
+        assert_eq!(hierarchy_of(&analysis, "Result"), [(0, 2), (1, 3)]);
+        assert_eq!(hierarchy_of(&analysis, "Err"), [(2, 0)]);
+        assert_eq!(hierarchy_of(&analysis, "Plain"), [(1, 0)]);
+        assert_eq!(hierarchy_of(&analysis, "Full"), [(2, 0)]);
+        assert_eq!(hierarchy_of(&analysis, "First"), [(2, 0)]);
+    }
+
+    let gen = [
+        ("a.cs", "class Gen<T> {}\n"),
+        ("b.cs", "class Gen {}\n"),
+        ("c.cs", "class D1 : Gen<int> {}\n"),
+        ("d.cs", "class D2 : Gen {}\n"),
+    ];
+    let one_file: String = gen.iter().map(|(_, text)| *text).collect();
+    for analysis in [analyze(&gen), analyze(&[("a.cs", one_file.as_str())])] {
+        assert_eq!(hierarchy_of(&analysis, "Gen"), [(0, 1), (0, 1)]);
+        assert_eq!(hierarchy_of(&analysis, "D1"), [(1, 0)]);
+        assert_eq!(hierarchy_of(&analysis, "D2"), [(1, 0)]);
+    }
+}
+
+/// A callback without a name and a branch are not a part of the path of a
+/// class. Two classes with one name in them are two classes.
+#[test]
+fn test_two_classes_with_one_name_in_one_file_have_two_hierarchies() {
+    let js = "class Base {}\nit('a', () => { class Foo extends Base {} });\nit('b', () => { class Foo {} });\nit('c', function () { class Foo {} });\n";
+    let python =
+        "class Base: pass\nif True:\n    class Foo(Base): pass\nelse:\n    class Foo: pass\n";
+    for file in ["a.js", "a.jsx", "a.ts", "a.tsx"] {
+        let analysis = analyze(&[(file, js)]);
+        assert_eq!(hierarchy_of(&analysis, "Foo"), [(1, 0), (0, 0), (0, 0)]);
+        assert_eq!(hierarchy_of(&analysis, "Base"), [(0, 1)]);
+    }
+    let analysis = analyze(&[("a.py", python)]);
+    assert_eq!(hierarchy_of(&analysis, "Foo"), [(1, 0), (0, 0)]);
+}
+
+/// The namespace of the class, one that contains it, and the `using`
+/// directives of the file and of the project give the types of a name.
+#[test]
+fn test_a_csharp_base_is_a_visible_type() {
+    let controller = "namespace App.Tests { class Controller {} }\n";
+    let noc = |home: &str| {
+        let analysis = analyze(&[("Home.cs", home), ("Tests.cs", controller)]);
+        depth_and_children(&analysis, "Tests.cs", "Controller").1
+    };
+    assert_eq!(noc("namespace App.Web { class Home : Controller {} }\n"), 0);
+    assert_eq!(noc("class Home : Controller {}\n"), 0);
+    for home in [
+        "namespace App.Tests { class Home : Controller {} }\n",
+        "namespace App.Tests.Deep;\nclass Home : Controller {}\n",
+        "using App.Tests;\nnamespace App.Web { class Home : Controller {} }\n",
+        "global using App.Tests;\nnamespace App.Web { class Home : Controller {} }\n",
+        "namespace App.Web { using Tests; class Home : Controller {} }\n",
+        "namespace App.Web { class Home : Tests.Controller {} }\n",
+        "namespace App.Web { class Home : App.Tests.Controller {} }\n",
+        "namespace App.Web { class Home : global::App.Tests.Controller {} }\n",
+        "using Base = App.Tests.Controller;\nnamespace App.Web { class Home : Base {} }\n",
+    ] {
+        assert_eq!(noc(home), 1, "{home}");
+    }
+
+    let global = "global using App.Tests;\n";
+    let home = "namespace App.Web { class Home : Controller {} }\n";
+    let analysis = analyze(&[
+        ("Usings.cs", global),
+        ("Home.cs", home),
+        ("Tests.cs", controller),
+    ]);
+    assert_eq!(
+        depth_and_children(&analysis, "Tests.cs", "Controller"),
+        (0, 1)
+    );
+}
+
+/// The package of a Java class and the namespace of a PHP class, with the
+/// imports of the file, give the types of a name.
+#[test]
+fn test_a_java_and_a_php_base_is_a_visible_type() {
+    let java = |uses: &str| {
+        let analysis = analyze(&[
+            ("ui/Handler.java", "package ui;\npublic class Handler {}\n"),
+            ("app/W.java", uses),
+        ]);
+        depth_and_children(&analysis, "ui/Handler.java", "Handler").1
+    };
+    assert_eq!(java("package app;\nclass W extends Handler {}\n"), 0);
+    assert_eq!(
+        java("package app;\nimport android.os.Handler;\nclass W extends Handler {}\n"),
+        0
+    );
+    for uses in [
+        "package ui;\nclass W extends Handler {}\n",
+        "package app;\nimport ui.Handler;\nclass W extends Handler {}\n",
+        "package app;\nimport ui.*;\nclass W extends Handler {}\n",
+        "package app;\nclass W extends ui.Handler {}\n",
+    ] {
+        assert_eq!(java(uses), 1, "{uses}");
+    }
+
+    let php = |uses: &str| {
+        let analysis = analyze(&[
+            ("a.php", "<?php\nnamespace Shop\\Ui;\nclass Handler {}\n"),
+            ("b.php", uses),
+        ]);
+        depth_and_children(&analysis, "a.php", "Handler").1
+    };
+    assert_eq!(
+        php("<?php\nnamespace App;\nclass W extends Handler {}\n"),
+        0
+    );
+    assert_eq!(php("<?php\nclass W extends \\Handler {}\n"), 0);
+    for uses in [
+        "<?php\nnamespace Shop\\Ui;\nclass W extends Handler {}\n",
+        "<?php\nnamespace App;\nuse Shop\\Ui\\Handler;\nclass W extends Handler {}\n",
+        "<?php\nnamespace App;\nuse Shop\\Ui\\Handler as H;\nclass W extends H {}\n",
+        "<?php\nnamespace App;\nuse Shop\\Ui;\nclass W extends Ui\\Handler {}\n",
+        "<?php\nnamespace App;\nclass W extends \\Shop\\Ui\\Handler {}\n",
+        "<?php\nnamespace Shop;\nclass W extends Ui\\Handler {}\n",
+    ] {
+        assert_eq!(php(uses), 1, "{uses}");
+    }
+}
+
+/// The declarations of a TypeScript interface in one file are one interface.
+#[test]
+fn test_the_declarations_of_a_typescript_interface_are_one_base() {
+    let source = "interface Shape { a(): void }\ninterface Shape { b(): void }\ninterface Round extends Shape {}\nclass Tool {}\ninterface Tool { c(): void }\nclass Saw extends Tool {}\n";
+    let analysis = analyze(&[("a.ts", source)]);
+    let saw = hierarchy_of(&analysis, "Saw");
+    assert_eq!(saw, [(1, 0)]);
+}

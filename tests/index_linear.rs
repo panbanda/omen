@@ -1,7 +1,7 @@
 //! The cost of index building must be linear in the size of the input,
 //! because omen analyzes repositories that it does not trust.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -26,11 +26,14 @@ fn build(file: &str, source: &str) -> CodeIndex {
 }
 
 fn analyze(sources: &[(String, String)]) -> Analysis {
+    let texts: HashMap<&Path, &str> = sources
+        .iter()
+        .map(|(name, text)| (Path::new(name), text.as_str()))
+        .collect();
     let read = |path: &Path| {
-        sources
-            .iter()
-            .find(|(name, _)| Path::new(name) == path)
-            .map(|(_, text)| text.as_bytes().to_vec())
+        texts
+            .get(path)
+            .map(|text| text.as_bytes().to_vec())
             .ok_or_else(|| omen::core::Error::git("no such file".to_string()))
     };
     let list = |_: &Path| -> Vec<PathBuf> { Vec::new() };
@@ -374,5 +377,111 @@ fn timing_same_name_definitions_are_linear() {
             _ => 20_000,
         };
         timing::assert_scales_linearly(file, start, |size| same_name_build(file, size));
+    }
+}
+
+/// `size` pairs of a base and a subclass. All the pairs have the same names,
+/// as the modules of a minified bundle, or the files of a repository, have.
+fn same_name_hierarchies(size: usize) -> Vec<(&'static str, Vec<(String, String)>)> {
+    let one_file = |file: &str, module: &dyn Fn(usize) -> String| {
+        vec![(file.to_string(), (0..size).map(module).collect())]
+    };
+    let files = |extension: &str, base: &str, derived: &str| {
+        (0..size)
+            .flat_map(|index| {
+                [
+                    (format!("b{index}.{extension}"), base.to_string()),
+                    (format!("d{index}.{extension}"), derived.to_string()),
+                ]
+            })
+            .collect()
+    };
+    let bundle =
+        |_: usize| "m(1,(()=>{class t{a(){}}class e extends t{b(){}}return e}));\n".to_string();
+    vec![
+        ("bundle.js", one_file("bundle.js", &bundle)),
+        ("bundle.ts", one_file("bundle.ts", &bundle)),
+        (
+            "one.py",
+            one_file("one.py", &|_| {
+                "if x:\n    class T:\n        pass\n    class E(T):\n        pass\n".to_string()
+            }),
+        ),
+        (
+            "one.cpp",
+            one_file("one.cpp", &|index| {
+                format!("namespace n{index} {{ class T {{}}; class E : public T {{}}; }}\n")
+            }),
+        ),
+        (
+            "one.cs",
+            one_file("one.cs", &|index| {
+                format!("namespace N{index} {{ class T {{}} class E : T {{}} }}\n")
+            }),
+        ),
+        (
+            "files.js",
+            files("js", "class Base {}\n", "class D extends Base {}\n"),
+        ),
+        (
+            "files.py",
+            files(
+                "py",
+                "class Base:\n    pass\n",
+                "class D(Base):\n    pass\n",
+            ),
+        ),
+        (
+            "files.java",
+            files("java", "class Base {}\n", "class D extends Base {}\n"),
+        ),
+    ]
+}
+
+/// The list of the candidates of a base has the size of the repository. All
+/// the subclasses that have the same candidates use one list.
+#[test]
+fn test_supertypes_with_the_same_candidates_share_one_list() {
+    for (label, sources) in same_name_hierarchies(200) {
+        let files: Vec<PathBuf> = sources.iter().map(|(name, _)| name.into()).collect();
+        let texts: HashMap<PathBuf, String> = files
+            .iter()
+            .cloned()
+            .zip(sources.iter().map(|(_, text)| text.clone()))
+            .collect();
+        let read = |path: &Path| {
+            texts
+                .get(path)
+                .map(|text| text.as_bytes().to_vec())
+                .ok_or_else(|| omen::core::Error::git("no such file".to_string()))
+        };
+        let index = CodeIndex::build(Path::new("."), &files, &read, &|_| Vec::new());
+        let mut supertypes = 0;
+        let lists: HashMap<usize, usize> = index
+            .files
+            .iter()
+            .flat_map(|facts| &facts.link_facts)
+            .flat_map(|link| &link.supertype_keys)
+            .inspect(|_| supertypes += 1)
+            .map(|keys| (keys.as_ptr() as usize, keys.len()))
+            .collect();
+        assert_eq!(supertypes, 200, "{label}");
+        let entries: usize = lists.values().sum();
+        assert_eq!(entries, 200, "{label}");
+    }
+}
+
+#[test]
+#[ignore = "timing: run in release"]
+fn timing_same_name_hierarchies_are_linear() {
+    for (position, (label, _)) in same_name_hierarchies(1).into_iter().enumerate() {
+        timing::assert_scales_linearly(label, 2_000, |size| {
+            let (_, sources) = same_name_hierarchies(size).swap_remove(position);
+            let started = timing::Stopwatch::start();
+            let analysis = analyze(&sources);
+            let elapsed = started.elapsed();
+            assert_eq!(analysis.classes.len(), 2 * size, "{label}");
+            elapsed
+        });
     }
 }
