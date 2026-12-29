@@ -2957,6 +2957,69 @@ fn the_routes_of_a_mounted_chi_factory_have_the_guards_of_each_router() {
     );
 }
 
+/// Each route with its guards and the reason that they are not complete.
+fn guarded_rows(files: &[(&str, &str)]) -> Vec<String> {
+    let mut rows: Vec<String> = entries(Language::Go, files)
+        .iter()
+        .filter(|entry| entry.route.is_some())
+        .map(|entry| {
+            let reason = entry.guards_unknown_reason;
+            assert_eq!(entry.guards_complete, reason.is_none());
+            format!("{} {:?} {reason:?}", row(entry), entry.guards)
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+const BASE: &str =
+    "func base() chi.Router {\n\tr := chi.NewRouter()\n\tr.Use(auth)\n\tr.Get(\"/health\", first)\n\treturn r\n}";
+
+#[test]
+fn a_caller_that_mounts_a_factory_result_gives_its_own_routes_a_place() {
+    let users = "chi GET /users/list second [\"auth\"] None";
+    let orders = "chi GET /orders/open third [\"auth\"] None";
+    let health = "chi GET <unresolved>/health first [\"auth\"] Some(UnresolvedRouter)";
+    let two = "func main() {\n\troot := chi.NewRouter()\n\tusers := base()\n\tusers.Get(\"/list\", second)\n\troot.Mount(\"/users\", users)\n\torders := base()\n\torders.Get(\"/open\", third)\n\troot.Mount(\"/orders\", orders)\n\thttp.ListenAndServe(\":1\", root)\n}";
+    for body in [format!("{BASE}\n\n{two}"), format!("{two}\n\n{BASE}")] {
+        let source = go(CHI, &body);
+        assert_eq!(
+            guarded_rows(&[("main.go", &source)]),
+            [orders, users, health],
+            "{body}"
+        );
+    }
+    let one = "func main() {\n\troot := chi.NewRouter()\n\tusers := base()\n\tusers.Get(\"/list\", second)\n\troot.Mount(\"/users\", users)\n\thttp.ListenAndServe(\":1\", root)\n}";
+    let source = go(CHI, &format!("{BASE}\n\n{one}"));
+    // One more call, in a test file.
+    let test = "package p\n\nimport \"testing\"\n\nfunc TestBase(t *testing.T) {\n\tr := base()\n\t_ = r\n}\n";
+    assert_eq!(
+        guarded_rows(&[("main.go", &source), ("main_test.go", test)]),
+        [users, health]
+    );
+    // No mount gives a place to the result of the second call.
+    let served = format!("{BASE}\n\n{one}\n\nfunc other() {{\n\tr := base()\n\tr.Get(\"/own\", third)\n\thttp.ListenAndServe(\":2\", r)\n}}");
+    let source = go(CHI, &served);
+    assert_eq!(
+        guarded_rows(&[("main.go", &source)]),
+        [
+            users,
+            health,
+            "chi GET <unresolved>/own third [\"auth\"] Some(UnresolvedRouter)"
+        ]
+    );
+    // The router that mounts the result has no place itself.
+    let nested = format!("{BASE}\n\nfunc main() {{\n\touter := base()\n\tusers := base()\n\tusers.Get(\"/list\", second)\n\touter.Mount(\"/users\", users)\n\thttp.ListenAndServe(\":1\", outer)\n}}");
+    let source = go(CHI, &nested);
+    assert_eq!(
+        guarded_rows(&[("main.go", &source)]),
+        [
+            health,
+            "chi GET <unresolved>/users/list second [\"auth\", \"auth\"] Some(UnresolvedRouter)"
+        ]
+    );
+}
+
 #[test]
 fn a_mounted_factory_and_its_caller_keep_two_routes_with_one_key() {
     // The walk trusts the order of two registrations only in one function body.

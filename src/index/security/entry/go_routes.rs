@@ -6480,8 +6480,13 @@ impl<'c, 'a, 't> Routes<'c, 'a, 't> {
                 self.routers[*router].unplaced = true;
             }
         }
+        // A mount gives a place to the router of its call, also when the routes of the factory
+        // have none.
         for (router, name) in &fresh {
-            if self.attached.contains(name) && self.registered_fresh.contains(name) {
+            if self.attached.contains(name)
+                && self.registered_fresh.contains(name)
+                && self.routers[*router].links.is_empty()
+            {
                 self.routers[*router].unplaced = true;
             }
         }
