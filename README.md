@@ -500,7 +500,7 @@ The Chidamber-Kemerer (CK) metrics suite measures object-oriented design quality
 
 | Metric | Name                        | What it measures             | Threshold |
 | ------ | --------------------------- | ---------------------------- | --------- |
-| WMC    | Weighted Methods per Class  | Sum of method complexities   | < 20      |
+| WMC    | Weighted Methods per Class  | Sum of method complexities, with C# accessors and operators and PHP property hooks | < 20      |
 | CBO    | Coupling Between Objects    | Number of other classes used | < 10      |
 | RFC    | Response for Class          | Methods that can be invoked  | < 50      |
 | LCOM   | Lack of Cohesion in Methods | Methods not sharing fields   | < 3       |

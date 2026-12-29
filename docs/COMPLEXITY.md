@@ -31,6 +31,12 @@ compiler evaluates are not in it. The code outside each function has no row.
 
 Thus each decision point of a function is in exactly one row.
 
+The WMC of a class in `omen cohesion` is the sum of the cyclomatic complexity of
+its methods and of these other functions of the class: the C# accessors,
+expression bodies of properties and indexers, operators, and conversions, and
+the PHP property hooks. They are not methods for the other metrics: `nom`,
+`rfc`, and `lcom` do not count them.
+
 ## Cyclomatic complexity
 
 The value is 1, and 1 more for each decision point:
@@ -58,7 +64,7 @@ of measuring understandability":
 | A run of the same logical operator | 1. `a && b && c` adds 1, and `a && b \|\| c` adds 2. |
 | A Bash `&&` or `\|\|` between two commands | 0 |
 | `goto`, and a `break` or `continue` with a label | 1 |
-| A function that calls itself | 1 for the function |
+| A function that calls itself | 1 for the function. A different function with the same name, as C++ `::close()` in the method `close` or an import in the function gives, adds nothing. |
 | `try`, `finally`, a `case`, and a jump without a label | 0 |
 
 These constructs raise the nesting level of the code in them: `if`, the

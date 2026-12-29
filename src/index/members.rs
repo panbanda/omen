@@ -399,6 +399,8 @@ pub struct MemberFacts {
     /// For each symbol, the count of the decision points in its range. A file
     /// of a language that has no class has an empty list.
     pub decision_points: Vec<u32>,
+    /// The functions of the types that are not symbols, in source order.
+    pub accessors: Vec<Accessor>,
     /// The declared fields, in source order.
     pub declarations: Vec<MemberUse>,
     /// The fields that a definition reads or writes through the object itself.
@@ -406,6 +408,32 @@ pub struct MemberFacts {
     /// The names of types, as the syntax shows them.
     pub references: Vec<MemberUse>,
     pub blocks: Vec<TypeBlock>,
+}
+
+/// A function of a type that the complexity analysis reports and that is not a
+/// symbol: a C# accessor, expression body, operator, or conversion, or a PHP
+/// property hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Accessor {
+    /// The position of the type, or of the property that contains the function.
+    pub owner: u32,
+    pub decision_points: u32,
+}
+
+/// The node kinds of the functions that `Accessor` has.
+fn is_accessor(language: Language, kind: &str) -> bool {
+    match language {
+        Language::CSharp => matches!(
+            kind,
+            "accessor_declaration"
+                | "property_declaration"
+                | "indexer_declaration"
+                | "operator_declaration"
+                | "conversion_operator_declaration"
+        ),
+        Language::Php => kind == "property_hook",
+        _ => false,
+    }
 }
 
 /// A block of the file that adds members to a type. The finish step needs its path.
@@ -441,6 +469,9 @@ pub struct Recorder {
     boundaries: Vec<Boundary>,
     /// The position in `boundaries` of the nearest one around the walk.
     boundary: Option<usize>,
+    /// The position in `boundaries` of each accessor, and the node of the
+    /// scope that contains it.
+    accessors: Vec<(usize, usize)>,
     uses: Vec<RawUse>,
     /// The range of each type-parameter name, and the range of the
     /// declaration in which the parameter is in scope.
@@ -491,6 +522,7 @@ impl Recorder {
                 syntax,
                 boundaries: Vec::new(),
                 boundary: None,
+                accessors: Vec::new(),
                 uses: Vec::new(),
                 type_parameters: Vec::new(),
                 declared_ends: HashMap::new(),
@@ -543,7 +575,16 @@ impl Recorder {
                 parent: self.boundary,
                 decisions: 0,
             });
-            self.boundary = Some(self.boundaries.len() - 1);
+            let boundary = self.boundaries.len() - 1;
+            self.boundary = Some(boundary);
+            if is_accessor(self.language, node.kind()) {
+                let scope = scopes
+                    .iter()
+                    .rev()
+                    .find(|scope| scope.role != ScopeRole::Namespace);
+                self.accessors
+                    .extend(scope.map(|scope| (boundary, scope.node.id())));
+            }
         }
         if bits & TYPE_PARAMETER != 0 {
             let declaration = match node.kind() {
@@ -714,8 +755,28 @@ impl Recorder {
         let type_parameters = TypeParameterScopes::new(&self.type_parameters, source);
         let mut pool: HashMap<&str, SharedStr> = HashMap::new();
         let mut seen: HashSet<(u8, u32, &str)> = HashSet::new();
+        // The members of an anonymous class have the function around the class
+        // as their scope. They are not members of the type of that function.
+        let is_callable = |owner: u32| {
+            matches!(
+                symbols[owner as usize].kind,
+                SymbolKind::Function | SymbolKind::Method | SymbolKind::Constructor
+            )
+        };
+        let accessors = self
+            .accessors
+            .iter()
+            .filter_map(|(boundary, scope)| {
+                let owner = owner_of(*scope).filter(|owner| !is_callable(*owner))?;
+                Some(Accessor {
+                    owner,
+                    decision_points: boundaries[*boundary].decisions,
+                })
+            })
+            .collect();
         let mut facts = MemberFacts {
             decision_points,
+            accessors,
             blocks,
             ..MemberFacts::default()
         };

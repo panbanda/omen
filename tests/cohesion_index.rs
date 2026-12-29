@@ -1869,3 +1869,21 @@ fn test_a_nested_type_that_is_not_in_scope_is_not_a_base() {
         [vec![0], none]
     );
 }
+
+/// WMC has the complexity of the functions of a class that are not methods.
+/// The other metrics do not have them.
+#[test]
+fn test_wmc_has_the_accessors_of_a_class() {
+    let source = "class Money {\n  int x;\n  public int A { get { if (x > 1) { return 1; } return 2; } set { if (value > 1 || value < 0) { x = 1; } } }\n  public int B => x > 1 ? 1 : 2;\n  public int Auto { get; set; }\n  public int this[int i] => i > 1 ? 1 : 2;\n  public int this[string s] { get { return s == null ? 1 : 2; } }\n  public static Money operator +(Money a, Money b) { if (a == null) { return b; } return a; }\n  public static implicit operator int(Money a) { return a == null ? 1 : 2; }\n  public event Handler Done { add { if (x > 1) { Add(value); } } remove { } }\n  void M() { }\n  interface I { int D => 1; }\n  enum E { One }\n}\n";
+    let analysis = analyze(&[("a.cs", source)]);
+    let money = class(&analysis, "Money");
+    // The accessors have 2 + 3 + 2 + 2 + 2 + 2 + 2 + 2 + 1, and the method has 1.
+    assert_eq!((money.wmc, money.nom, money.lcom), (19, 1, 1));
+    assert_eq!(money.methods.len(), 1);
+    assert_eq!(class(&analysis, "I").wmc, 1);
+
+    let source = "<?php\nclass Box {\n  private int $n = 0;\n  public int $size { get { return $this->n > 1 ? 1 : 2; } set { if ($value > 1) { $this->n = $value; } } }\n  public int $short { get => $this->n; }\n  function m() { if ($this->n) { return 1; } return new class { public int $in { get => 1; } }; }\n}\n";
+    let analysis = analyze(&[("a.php", source)]);
+    let found = class(&analysis, "Box");
+    assert_eq!((found.wmc, found.nom), (7, 1));
+}

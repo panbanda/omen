@@ -197,6 +197,9 @@ struct Builder {
     called: HashSet<String>,
     /// The calls from a method of the class to a method of the same class.
     edges: Vec<(Slot, Callee)>,
+    /// The complexity of the functions of the class that are not methods. See
+    /// `MemberFacts::accessors`.
+    accessor_complexity: u32,
     end_line: u32,
 }
 
@@ -480,6 +483,18 @@ impl<'a, 'v> Classes<'a, 'v> {
                 if let Some(class) = self.class_of_symbol[view_index][block.class as usize] {
                     let builder = &mut self.builders[class];
                     builder.end_line = builder.end_line.max(block.end_line);
+                }
+            }
+            for accessor in &facts.members.accessors {
+                // The accessor of a type that is not a class is in no class.
+                let owner = accessor.owner as usize;
+                if facts.symbols[owner].kind.is_type()
+                    && self.class_of_symbol[view_index][owner].is_none()
+                {
+                    continue;
+                }
+                if let Some(found) = self.attribute(view_index, accessor.owner as usize) {
+                    self.builders[found.class].accessor_complexity += 1 + accessor.decision_points;
                 }
             }
             for declaration in &facts.members.declarations {
@@ -829,7 +844,8 @@ impl<'a, 'v> Classes<'a, 'v> {
                 }
 
                 let nom = method_infos.len() as u32;
-                let wmc: u32 = method_infos.iter().map(|method| method.complexity).sum();
+                let of_methods: u32 = method_infos.iter().map(|method| method.complexity).sum();
+                let wmc = of_methods + builder.accessor_complexity;
                 // RFC is the size of the union of the methods and the called methods.
                 let method_keys: HashSet<&str> = builder
                     .methods
