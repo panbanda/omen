@@ -6,6 +6,7 @@
 //! name. A qualifier or a receiver that fails does not continue to the rules
 //! for a bare name.
 
+mod bindings;
 mod condensed;
 mod exports;
 pub mod external;
@@ -404,6 +405,10 @@ struct Resolver<'a> {
     partial_parents: RwLock<HashMap<Id, Vec<Arc<Vec<Id>>>>>,
     /// The results of `has_external_base`.
     external_bases: RwLock<HashMap<Id, bool>>,
+    /// For each file, the local names with two or more bindings.
+    bindings: OnceLock<Vec<bindings::FileBindings>>,
+    /// The results of `types_of_binding`.
+    binding_types: RwLock<HashMap<BindingQuery, BindingTypes>>,
     /// The PHP types by their full name in lower case.
     php_types: OnceLock<php_names::PhpTypes>,
     /// The PHP files of each namespace, by its name in lower case.
@@ -543,6 +548,14 @@ type TwinQuery = (Vec<Id>, String, usize);
 /// A type and the name of one of its methods.
 /// For each method name of an interface, the methods that implement it.
 type ImplementationsByName = HashMap<String, Arc<Vec<Id>>>;
+
+/// The file, the binding, and the depth of a search for the types of a value.
+/// The depth is in the key because a deeper search stops sooner.
+type BindingQuery = (usize, usize, usize);
+
+/// The types of the value that one binding gives, or `None` when they are not
+/// known.
+type BindingTypes = Option<Arc<Vec<Id>>>;
 
 /// The file, the name, and the qualifier of one type lookup.
 type TypeQuery = (usize, String, Option<String>);
@@ -894,6 +907,8 @@ impl<'a> Resolver<'a> {
             php_namespaces: OnceLock::new(),
             alias_targets: RwLock::new(HashMap::new()),
             php_spellings: OnceLock::new(),
+            bindings: OnceLock::new(),
+            binding_types: RwLock::new(HashMap::new()),
             rust_traits: OnceLock::new(),
             partials: OnceLock::new(),
             default_arities: OnceLock::new(),
@@ -922,8 +937,29 @@ impl<'a> Resolver<'a> {
     fn import_depth(&self, binding: &ImportBinding, chain: &[Id]) -> Option<usize> {
         match binding.owner {
             None => Some(chain.len()),
-            Some(owner) => chain.iter().position(|id| id.1 == owner),
+            Some(owner) => chain
+                .iter()
+                .position(|id| id.1 == owner)
+                .filter(|depth| self.is_visible_scope(chain, *depth)),
         }
+    }
+
+    /// Tells if a bare name in `chain` can be a name of the scope at `depth`.
+    /// Only the body of a Python class sees the names that the body binds,
+    /// not the functions in the class.
+    fn is_visible_scope(&self, chain: &[Id], depth: usize) -> bool {
+        let id = chain[depth];
+        depth == 0 || self.family(id.0) != Family::Python || !is_container(self.symbol(id))
+    }
+
+    /// The definitions whose local names a bare name in `chain` sees, from
+    /// the nearest one. `None` is the file.
+    fn visible_owners<'c>(
+        &'c self,
+        chain: &'c [Id],
+    ) -> impl Iterator<Item = Option<usize>> + use<'c, 'a> {
+        let depths = (0..chain.len()).filter(|depth| self.is_visible_scope(chain, *depth));
+        depths.map(|depth| Some(chain[depth].1)).chain([None])
     }
 
     /// The import of `name` that a reference in `chain` sees: the one in the
@@ -2306,8 +2342,7 @@ impl<'a> Resolver<'a> {
     /// contains `at` hides the others.
     fn local(&self, chain: &[Id], file: usize, name: &str, at: Option<usize>) -> Option<&'a Local> {
         self.locals_named(file, name).next()?;
-        let owners = chain.iter().map(|id| Some(id.1)).chain([None]);
-        for owner in owners {
+        for owner in self.visible_owners(chain) {
             if let Some(blocks) = self.local_blocks[file].get(&(name, owner)) {
                 match blocks.nearest(at) {
                     Some(rank) => {
@@ -2354,8 +2389,7 @@ impl<'a> Resolver<'a> {
     /// scope in its own first value or before it, and a name of a block is
     /// not in scope after the block.
     fn is_local_value(&self, chain: &[Id], file: usize, name: &str, start: usize) -> bool {
-        let owners = chain.iter().map(|id| Some(id.1)).chain([None]);
-        self.binds_value(owners, file, name, start)
+        self.binds_value(self.visible_owners(chain), file, name, start)
     }
 
     /// The rule of `is_local_value` for the definitions `owners`.
@@ -2419,7 +2453,19 @@ impl<'a> Resolver<'a> {
         // Only a call that is the full value gives the type of the value. In
         // `Type().field`, the call of `Type` is a part of the value.
         let value = local.name.value.as_ref()?;
-        if let Some(position) = self.reference_spanning(file, value.start, value.end) {
+        // A Ruby name without arguments is a call or a local name.
+        let is_name = |name: &str| {
+            self.family(file) == Family::Ruby
+                && local
+                    .value_path
+                    .as_ref()
+                    .is_some_and(|path| path.len() == 1)
+                && self.is_local_value(&self.chain(file, local.owner), file, name, value.start)
+        };
+        let position = self
+            .reference_spanning(file, value.start, value.end)
+            .filter(|position| !is_name(&self.files[file].references[*position].name));
+        if let Some(position) = position {
             let index = local.name.result_index;
             return self.result_types_of(file, position, depth, element, index);
         }
@@ -2544,7 +2590,11 @@ impl<'a> Resolver<'a> {
                 let declared = local.name.type_name.as_deref()?;
                 return Some(self.types_of_text(declared, file, true));
             }
-            self.local_types(local, file, depth + 1)?
+            let place = bindings::Use {
+                owner: chain.first().map(|id| id.1),
+                at,
+            };
+            self.types_at(local, file, place, depth + 1)?
         } else {
             let (text, text_file) = self.own_field(file, chain, root)?;
             self.types_of_text(text, text_file, element && fields.is_empty())
@@ -3445,13 +3495,17 @@ impl<'a> Resolver<'a> {
                 .flatten()
                 .map(|position| (file, *position))
                 .collect();
-            if let Some(outcome) = Outcome::of(Basis::LexicalScope, literal) {
+            let is_literal = !self.is_bound_again(file, local);
+            if let Some(outcome) = Outcome::of(Basis::LexicalScope, literal).filter(|_| is_literal)
+            {
                 return outcome;
             }
-            return match self.local_types(local, file, depth) {
-                Some(types) => {
-                    self.on_types(&types, name, arity, Basis::ReceiverDeclaredType, file)
-                }
+            let place = bindings::Use {
+                owner: chain.first().map(|id| id.1),
+                at: Some(at),
+            };
+            return match self.on_local(local, reference, file, place, depth) {
+                Some(outcome) => outcome,
                 // The key of a loop over a slice or a map. Most keys have a
                 // basic type, thus the name of the method is no evidence.
                 None if local.name.element && local.name.value.is_none() => {
@@ -3512,8 +3566,12 @@ impl<'a> Resolver<'a> {
                 })
                 .collect();
             if let [(target, variable)] = variables.as_slice() {
+                let place = bindings::Use {
+                    owner: None,
+                    at: None,
+                };
                 let types = self
-                    .local_types(variable, *target, depth)
+                    .types_at(variable, *target, place, depth)
                     .filter(|types| !types.is_empty());
                 if let Some(types) = types {
                     return self.on_types(&types, name, arity, Basis::ReceiverDeclaredType, file);
@@ -3764,6 +3822,48 @@ impl<'a> Resolver<'a> {
         self.imported(file, binding, imported, arity)
     }
 
+    /// The callee of a call of a bare name that an import in a function binds.
+    /// The function can bind the name also with a definition or with a value,
+    /// as the two branches of `try` and `except ImportError` do.
+    fn with_import(
+        &self,
+        file: usize,
+        binding: &ImportBinding,
+        reference: &Reference,
+        lexical: &[Id],
+        start: usize,
+    ) -> Outcome {
+        let name = reference.name.as_str();
+        let range = binding.range.start_byte..binding.range.end_byte;
+        let has_value = self.locals_of(file, binding.owner, name).any(|local| {
+            let value = local.name.scope_start();
+            // `const { name } = require('path')` is the import itself. A null
+            // value in place of the import is not a function.
+            !local.is_empty
+                && value.is_none_or(|value| value < start && !range.contains(&value))
+                && local
+                    .block
+                    .as_ref()
+                    .is_none_or(|block| block.contains(&start))
+        });
+        if has_value {
+            return Outcome::none(Status::Unresolved);
+        }
+        let imported = self.bare_import(file, binding, name, reference.arity);
+        let defined = lexical.iter().copied();
+        let mut defined: Vec<Id> = defined
+            .filter(|id| self.facts(*id).parent == binding.owner)
+            .collect();
+        if defined.is_empty() {
+            return imported;
+        }
+        if imported.candidates.is_empty() {
+            return Outcome::of(Basis::LexicalScope, defined).unwrap_or(imported);
+        }
+        defined.extend(imported.candidates);
+        Outcome::offered(Basis::LexicalScope, defined)
+    }
+
     /// Resolves a call of a bare name. `start` is the start byte of the call.
     /// `applied` tells if the name has an argument list or an argument.
     fn bare(
@@ -3840,13 +3940,13 @@ impl<'a> Resolver<'a> {
             if let Some(binding) = import {
                 let depth = self.import_depth(binding, chain).unwrap_or(chain.len());
                 let nearer = &chain[..depth];
-                let owners = nearer.iter().map(|id| Some(id.1));
+                let owners = self.visible_owners(nearer).take_while(Option::is_some);
                 let hidden = lexical
                     .first()
                     .and_then(|id| self.facts(*id).parent)
                     .is_some_and(|parent| nearer.iter().any(|id| id.1 == parent));
                 if !hidden && !self.binds_value(owners, file, name, start) {
-                    return self.bare_import(file, binding, name, arity);
+                    return self.with_import(file, binding, reference, &lexical, start);
                 }
             }
             if let Some(outcome) = Outcome::of(Basis::LexicalScope, lexical) {
@@ -3854,7 +3954,9 @@ impl<'a> Resolver<'a> {
             }
             let is_value = family != Family::Ruby || !applied;
             if is_value && self.is_local_value(chain, file, name, start) {
-                return Outcome::none(Status::Unresolved);
+                let held = self.held_function(chain, file, name, start);
+                return Outcome::of(Basis::LexicalScope, held.into_iter().collect())
+                    .unwrap_or_else(|| Outcome::none(Status::Unresolved));
             }
         }
         if matches!(

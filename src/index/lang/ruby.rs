@@ -8,6 +8,7 @@ use tree_sitter::Node;
 use crate::index::extract::{
     AliasOf, Context, DefinitionRule, Draft, GeneratedFor, LanguageSpec, NameRule, ScopeRole,
 };
+use crate::index::flow::RegionKinds;
 use crate::index::model::{Exported, Span, SymbolKind};
 
 use crate::index::model::{ImportBinding, ImportKind, ImportTarget};
@@ -571,6 +572,30 @@ impl LanguageSpec for Ruby {
         }
     }
 
+    fn region_kinds(&self) -> RegionKinds {
+        RegionKinds {
+            branches: &[
+                "then",
+                "else",
+                "elsif",
+                "when",
+                "in_clause",
+                RESCUE,
+                "ensure",
+                "begin",
+                "body_statement",
+                "if_modifier",
+                "unless_modifier",
+                "rescue_modifier",
+                "conditional",
+                "binary",
+                "operator_assignment",
+            ],
+            loops: &[FOR, "while", "until", "while_modifier", "until_modifier"],
+            closures: &["block", "do_block", "lambda"],
+        }
+    }
+
     /// The parameters of a method, a block, or a lambda are local names. An
     /// instance variable that a statement writes is a local name of the
     /// method too, and the resolver collects these names of all the methods
@@ -593,6 +618,8 @@ impl LanguageSpec for Ruby {
             if let Some(name) = name {
                 out.push(LocalName {
                     type_name: types.map(|name| context.text(name)),
+                    visible: Some(node.byte_range()),
+                    stays_bound: true,
                     ..LocalName::untyped(context.text(name))
                 });
             }

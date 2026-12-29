@@ -643,6 +643,13 @@ pub struct LocalName {
     /// The bytes where the name is visible, when this is not the block that
     /// contains the declaration.
     pub visible: Option<std::ops::Range<usize>>,
+    /// The name stays bound after `visible`, but its value is not known there.
+    pub stays_bound: bool,
+    /// The node writes a name that a different node declares, as `name = value`
+    /// in ECMAScript does. It does not bind a name itself.
+    pub is_write: bool,
+    /// The declaration has no value, as `let name;` in ECMAScript has.
+    pub is_empty: bool,
 }
 
 impl LocalName {
@@ -658,6 +665,18 @@ impl LocalName {
             entered: false,
             result_index: None,
             visible: None,
+            stays_bound: false,
+            is_write: false,
+            is_empty: false,
+        }
+    }
+
+    /// A write of a name that a different node declares.
+    pub fn write(name: String, value: Option<std::ops::Range<usize>>) -> Self {
+        LocalName {
+            value,
+            is_write: true,
+            ..LocalName::untyped(name)
         }
     }
 

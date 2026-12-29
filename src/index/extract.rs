@@ -15,6 +15,7 @@ use tree_sitter::Node;
 use crate::parser::Walk;
 
 use super::calls::{split_type, Argument, Call, CallSyntax, LocalName, ValueSyntax, ValueUse};
+use super::flow::{self, Region, RegionKind};
 use super::lang;
 use super::members::{self, MemberFacts, PendingBlock, Recorder, SymbolRow};
 use super::model::{
@@ -265,7 +266,8 @@ pub struct ReferenceFacts {
     /// The call is the tag of a JSX element. A component is a function or a class.
     pub component: bool,
     /// The qualifier of a Rust reference in an inline module, given from the
-    /// file, when its text starts with `self` or `super`.
+    /// file, when its text starts with `self` or `super`. For a PHP name with
+    /// a leading `\` and no namespace, as `\PDO` is, the path is `\`.
     pub path: Option<String>,
     /// `?` follows the call, as Rust `call()?` has. `?.` is not this mark.
     pub tried: bool,
@@ -683,6 +685,15 @@ pub struct Local {
     /// `Arc::new(self)` is. The text is the name of the wrapper type. It is
     /// empty for `self.clone()`.
     pub self_wrapper: Option<String>,
+    /// Where the name gets the value. A language without `region_kinds` gives
+    /// no region.
+    pub binding: flow::Binding,
+    /// The position in `FileSymbols::locals`. The positions of
+    /// `FileSymbols::writes` continue after the last one.
+    pub position: usize,
+    /// The statement gives no value: the declaration has no value, or the
+    /// value is the null value of the language.
+    pub is_empty: bool,
 }
 
 /// One symbol and its link facts.
@@ -986,6 +997,13 @@ pub trait LanguageSpec: Sync {
     /// declares. A language where a function limits its names gives none.
     fn block_kinds(&self) -> Vec<&'static str> {
         Vec::new()
+    }
+
+    /// The node kinds whose statements can run zero times, many times, or
+    /// later, in a language where a function can bind a name many times and
+    /// the declaration does not give the type.
+    fn region_kinds(&self) -> flow::RegionKinds {
+        flow::RegionKinds::default()
     }
 
     /// The bytes in which the parameters that the node at `node` binds are
@@ -1357,6 +1375,26 @@ struct PendingDecorators {
     locals: usize,
 }
 
+/// The null values of the languages with `region_kinds`.
+const NULL_VALUES: [&[u8]; 6] = [b"None", b"nil", b"null", b"NULL", b"undefined", b"void 0"];
+
+/// A local name, the node of its owner, its block, and its binding.
+type RawLocal = (
+    LocalName,
+    Option<usize>,
+    Option<std::ops::Range<usize>>,
+    flow::Binding,
+);
+
+/// The variables around a PHP function value with a name that it can write.
+struct Capture<'a> {
+    names: Vec<&'a str>,
+    /// The node of the definition around the function value.
+    owner: Option<usize>,
+    /// The region of the function value in that definition.
+    region: usize,
+}
+
 struct Extractor<'a, 'tree> {
     spec: &'a dyn LanguageSpec,
     /// The facts of Python classes. `None` for a different language.
@@ -1376,6 +1414,13 @@ struct Extractor<'a, 'tree> {
     imports: Vec<ImportBinding>,
     /// The node of the definition that contains each import.
     import_owners: Vec<Option<usize>>,
+    /// The names of the file that a Python function writes, with the node of
+    /// the function.
+    global_names: HashSet<(Option<usize>, &'a str)>,
+    /// The variables of `use (&$name)`, with the start of the function value.
+    captured_names: HashSet<(usize, &'a str)>,
+    /// The same variables of the function values that have a name, by the node.
+    captures: HashMap<usize, Capture<'a>>,
     modules: Vec<String>,
     /// For each scope, the node ID of the definition that opened it.
     scope_owners: Vec<Option<usize>>,
@@ -1401,7 +1446,18 @@ struct Extractor<'a, 'tree> {
     value_kinds: Vec<&'static str>,
     /// Each use of a name as a value, with its owner and its closure flag.
     values: Vec<(ValueUse<'tree>, Option<usize>, bool)>,
-    locals: Vec<(LocalName, Option<usize>, Option<std::ops::Range<usize>>)>,
+    locals: Vec<RawLocal>,
+    region_kinds: flow::RegionKinds,
+    /// See `FileSymbols::regions`.
+    regions: Vec<Region>,
+    /// See `FileSymbols::closures`.
+    closures: Vec<std::ops::Range<usize>>,
+    /// See `FileSymbols::loops`.
+    loops: Vec<std::ops::Range<usize>>,
+    /// The regions that contain the current node, the nearest last: the depth
+    /// of the node, the region, and its position in `regions` when it binds a
+    /// name. It is empty for a language without `region_kinds`.
+    open_regions: Vec<(usize, Region, Option<usize>)>,
     /// The type and the trait of each implementation block, and the node ID of
     /// the definition that contains the block.
     implementations: Vec<(String, String, Option<usize>)>,
@@ -1436,6 +1492,7 @@ struct KindFacts {
     test_mark: bool,
     generated: bool,
     rule: Option<DefinitionRule>,
+    region: Option<RegionKind>,
     /// The roles of the kind in the facts of the members, as `members::kind_bits` gives.
     member_bits: u8,
 }
@@ -1462,6 +1519,7 @@ impl<'tree> Extractor<'_, 'tree> {
             test_mark: self.test_mark_kinds.contains(&kind),
             generated: self.generated_kinds.contains(&kind),
             rule: self.rules.get(kind).copied(),
+            region: self.region_kinds.of(kind),
             member_bits: self.members.as_ref().map_or(0, |recorder| {
                 members::kind_bits(self.language, &recorder.syntax, kind)
             }),
@@ -1697,6 +1755,7 @@ impl<'tree> Extractor<'_, 'tree> {
             test_mark,
             generated,
             rule,
+            region,
             member_bits,
         } = self.kind_facts(node);
         if test_mark {
@@ -1740,6 +1799,13 @@ impl<'tree> Extractor<'_, 'tree> {
             if imports {
                 self.spec.imports(node, &context, &mut self.imports);
                 let owner = self.owner();
+                if node.kind() == lang::python::GLOBAL_STATEMENT {
+                    let mut cursor = node.walk();
+                    let names = node.named_children(&mut cursor);
+                    let text = |name: Node<'_>| self.source.get(name.byte_range());
+                    let names = names.filter_map(|name| std::str::from_utf8(text(name)?).ok());
+                    self.global_names.extend(names.map(|name| (owner, name)));
+                }
                 self.import_owners.resize(self.imports.len(), owner);
                 self.export_aliases
                     .extend(self.spec.export_aliases(node, &context));
@@ -1787,14 +1853,28 @@ impl<'tree> Extractor<'_, 'tree> {
                 self.spec.locals(node, &context, &mut names);
                 let block = self.block_of();
                 let parameter_block = self.spec.parameter_block(node, &self.ancestors);
-                self.locals.extend(names.into_iter().map(|name| {
+                let binding = self.binding(node, region.filter(|_| !names.is_empty()));
+                for name in names {
                     let block = if name.is_parameter {
                         parameter_block.clone()
                     } else {
                         name.visible.clone().or_else(|| block.clone())
                     };
-                    (name, owner, block)
-                }));
+                    let after =
+                        (name.visible.as_ref())
+                            .filter(|_| name.stays_bound)
+                            .map(|visible| flow::Binding {
+                                at: visible.end,
+                                from: visible.end,
+                                ..binding
+                            });
+                    let unknown = after.map(|after| {
+                        let name = LocalName::untyped(name.name.clone());
+                        (name, owner, None, after)
+                    });
+                    self.locals.push((name, owner, block, binding));
+                    self.locals.extend(unknown);
+                }
             }
         }
         if generated {
@@ -1867,6 +1947,77 @@ impl<'tree> Extractor<'_, 'tree> {
         }
     }
 
+    /// Where the names that the node binds get their values. The names of a
+    /// statement with a body get them for the body, as a loop variable does.
+    fn binding(&mut self, node: Node<'tree>, kind: Option<RegionKind>) -> flow::Binding {
+        let at = node.start_byte();
+        let Some((_, outer, position)) = self.open_regions.last_mut() else {
+            return flow::Binding::default();
+        };
+        let body = node
+            .child_by_field_name("body")
+            .map(|body| body.byte_range());
+        let from = body.as_ref().map_or(node.end_byte(), |body| body.start);
+        let region = match kind {
+            Some(kind) => {
+                let mut own = outer.child(node, kind);
+                own.within = body.unwrap_or(own.within);
+                self.regions.push(own);
+                self.regions.len() - 1
+            }
+            None => *position.get_or_insert_with(|| {
+                self.regions.push(outer.clone());
+                self.regions.len() - 1
+            }),
+        };
+        flow::Binding { at, from, region }
+    }
+
+    /// Opens the region of the node at `depth`, after `enter`.
+    fn open_region(&mut self, node: Node<'tree>, depth: usize) {
+        let kind = self.kind_facts(node).region.filter(|_| node.is_named());
+        let Some((_, outer, _)) = self.open_regions.last() else {
+            return;
+        };
+        // The body of Python `with` always runs.
+        let parent = self.ancestors.last().map(|parent| parent.kind());
+        if node.kind() == "block" && parent == Some("with_statement") {
+            return;
+        }
+        // A definition starts new names. A namespace has no owner.
+        let defines = self.scope_depths.last() == Some(&depth)
+            && self.scope_owners.last().is_some_and(Option::is_some);
+        if self.language == Language::Php && kind == Some(RegionKind::Closure) {
+            let names = lang::php::captured_references(node, self.source);
+            if !defines {
+                let start = node.start_byte();
+                self.captured_names
+                    .extend(names.into_iter().map(|name| (start, name)));
+            } else if !names.is_empty() {
+                let mut region = Region::definition(node.byte_range());
+                region.closure = outer.closure.clone();
+                self.regions.push(region);
+                let capture = Capture {
+                    names,
+                    owner: self.scope_owners.iter().rev().flatten().nth(1).copied(),
+                    region: self.regions.len() - 1,
+                };
+                self.captures.insert(node.id(), capture);
+            }
+        }
+        let region = match kind {
+            _ if defines => Region::definition(node.byte_range()),
+            Some(kind) => outer.child(node, kind),
+            None => return,
+        };
+        match kind {
+            Some(RegionKind::Loop) => self.loops.push(node.byte_range()),
+            Some(RegionKind::Closure) if !defines => self.closures.push(node.byte_range()),
+            _ => {}
+        }
+        self.open_regions.push((depth, region, None));
+    }
+
     /// The bytes of the nearest block that contains the declaration at
     /// `node`, in a language where a block limits its names.
     fn block_of(&self) -> Option<std::ops::Range<usize>> {
@@ -1888,6 +2039,13 @@ impl<'tree> Extractor<'_, 'tree> {
         }
         if self.closure_depths.last() == Some(&depth) {
             self.closure_depths.pop();
+        }
+        if self
+            .open_regions
+            .last()
+            .is_some_and(|(opened, _, _)| *opened == depth)
+        {
+            self.open_regions.pop();
         }
         if self
             .decorators
@@ -1921,6 +2079,7 @@ impl<'tree> Extractor<'_, 'tree> {
             self.enter(node, depth);
             previous = None;
             if cursor.goto_first_child() {
+                self.open_region(node, depth);
                 if self.return_owner_kinds.contains(&node.kind()) {
                     let owner = self.spec.return_owner(node, self.source);
                     self.return_owners.push(owner);
@@ -1996,6 +2155,16 @@ pub struct FileSymbols {
     pub value_sites: ValueSites,
     /// The parameters and the local variables of each function.
     pub locals: Vec<Local>,
+    /// The statements that write a local variable that a different node
+    /// declares.
+    pub writes: Vec<Local>,
+    /// The regions of `Local::binding`. It is empty for a language without
+    /// `region_kinds`.
+    pub regions: Vec<Region>,
+    /// The bytes of each function value without a name that is a region.
+    pub closures: Vec<std::ops::Range<usize>>,
+    /// The bytes of each loop that is a region.
+    pub loops: Vec<std::ops::Range<usize>>,
     /// The module file that each qualifier of a call names, by the text of
     /// the qualifier. `resolve_imports` gives the entries.
     pub path_targets: BTreeMap<String, String>,
@@ -2166,6 +2335,100 @@ const VARIABLE_SCOPES: [&str; 7] = [
     "method_definition",
     "class_static_block",
 ];
+
+/// The bindings of each definition for the variables that a function value in it
+/// writes through `use (&$name)`. Such a variable is one variable in both.
+fn captured_locals(extractor: &Extractor<'_, '_>) -> Vec<RawLocal> {
+    /// The most function values around one write that the search reads.
+    const DEPTH: usize = 64;
+    let mut found = Vec::new();
+    if extractor.captures.is_empty() {
+        return found;
+    }
+    for (name, owner, _, binding) in &extractor.locals {
+        let text = name.name.as_str();
+        // A function value without a name has its own variable, or it writes
+        // the variable around it.
+        let is_own = |region: usize| {
+            let closure = &extractor.regions[region].closure;
+            closure
+                .as_ref()
+                .is_some_and(|closure| !extractor.captured_names.contains(&(closure.start, text)))
+        };
+        let (mut owner, mut binding) = (*owner, *binding);
+        for _ in 0..DEPTH {
+            let capture = owner
+                .filter(|_| !is_own(binding.region))
+                .and_then(|owner| extractor.captures.get(&owner))
+                .filter(|capture| capture.names.contains(&text));
+            let Some(capture) = capture else {
+                break;
+            };
+            (owner, binding.region) = (capture.owner, capture.region);
+            found.push((name.clone(), owner, None, binding));
+        }
+    }
+    found
+}
+
+/// The block in which a variable is visible. `None` is the full definition.
+type VisibleBlock = Option<std::ops::Range<usize>>;
+
+/// Gives a variable of Ruby or PHP that a function value without a name makes
+/// the function value as its block. A Ruby block writes the variable around it
+/// when an earlier statement made one. A PHP function writes the variable
+/// around it when it has the variable in `captured`.
+fn limit_to_closures(
+    locals: &mut [Local],
+    regions: &[flow::Region],
+    captured: &HashSet<(usize, &str)>,
+    language: Language,
+) {
+    if !matches!(language, Language::Ruby | Language::Php) {
+        return;
+    }
+    let mut order: Vec<usize> = (0..locals.len()).collect();
+    order.sort_by_key(|position| (locals[*position].binding.at, *position));
+    // The scopes of the variables with one name in one definition that contain
+    // the current statement, the nearest last.
+    let mut open: HashMap<(Option<usize>, String), Vec<VisibleBlock>> = HashMap::new();
+    for position in order {
+        let local = &mut locals[position];
+        // An instance variable, a global variable, and a Ruby constant are
+        // visible outside the function value.
+        let is_variable =
+            |first: char| first.is_lowercase() || first == '_' || language == Language::Php;
+        if !local.name.name.chars().next().is_some_and(is_variable) {
+            continue;
+        }
+        let at = local.binding.at;
+        let closure = regions
+            .get(local.binding.region)
+            .and_then(|region| region.closure.clone());
+        if language == Language::Php {
+            let name = local.name.name.as_str();
+            let own = closure.filter(|closure| !captured.contains(&(closure.start, name)));
+            local.block = local.block.take().or(own);
+            continue;
+        }
+        let scopes = open
+            .entry((local.owner, local.name.name.clone()))
+            .or_default();
+        let ends_before =
+            |scope: &VisibleBlock| scope.as_ref().is_some_and(|scope| !scope.contains(&at));
+        while scopes.last().is_some_and(ends_before) {
+            scopes.pop();
+        }
+        match (&local.block, scopes.last()) {
+            (None, Some(scope)) => local.block = scope.clone(),
+            (None, None) => {
+                local.block = closure;
+                scopes.push(local.block.clone());
+            }
+            (Some(block), _) => scopes.push(Some(block.clone())),
+        }
+    }
+}
 
 /// The node kinds that the global object name check reads.
 pub fn rebound_scope_kinds(language: Language) -> Vec<&'static str> {
@@ -2515,6 +2778,9 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
         module_kinds: spec.module_kinds(),
         imports: Vec::new(),
         import_owners: Vec::new(),
+        global_names: HashSet::new(),
+        captured_names: HashSet::new(),
+        captures: HashMap::new(),
         modules: Vec::new(),
         scope_owners: Vec::new(),
         closure_depths: Vec::new(),
@@ -2534,6 +2800,11 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
         implementations: Vec::new(),
         block_kinds: spec.block_kinds(),
         blocks: Vec::new(),
+        region_kinds: spec.region_kinds(),
+        regions: Vec::new(),
+        closures: Vec::new(),
+        loops: Vec::new(),
+        open_regions: Vec::new(),
         export_aliases: Vec::new(),
         language: parsed.language,
         members: Recorder::new(parsed.language),
@@ -2546,8 +2817,14 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
         test_marks: Vec::new(),
         in_test_file: test_code::is_test_path(file, parsed.language),
     };
+    if !extractor.region_kinds.kinds().is_empty() {
+        // The file is a region above the root node, and it stays open.
+        let file = Region::definition(0..usize::MAX);
+        extractor.open_regions.push((usize::MAX, file, None));
+    }
     extractor.walk(parsed.root_node());
     let test_file = extractor.in_test_file;
+    let captured = captured_locals(&extractor);
     let mark_table = MarkTable::new(std::mem::take(&mut extractor.test_marks));
 
     let python = extractor.python.take();
@@ -2568,12 +2845,26 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
         .collect();
     let position_of = |owner: Option<usize>| owner.and_then(|id| positions.get(&id).copied());
     for (binding, owner) in imports.iter_mut().zip(import_owners) {
-        binding.owner = position_of(owner);
+        let is_global = binding
+            .local_name
+            .as_deref()
+            .is_some_and(|name| extractor.global_names.contains(&(owner, name)));
+        binding.owner = position_of(owner.filter(|_| !is_global));
     }
-    let mut locals: Vec<Local> = extractor
+    let (writes, declared): (Vec<RawLocal>, Vec<RawLocal>) = extractor
         .locals
         .into_iter()
-        .map(|(name, owner, block)| Local {
+        .chain(captured)
+        .partition(|(name, _, _, _)| name.is_write);
+    let mut position = 0;
+    let mut local_of = |(name, owner, block, binding): RawLocal| {
+        position += 1;
+        let is_empty = name.is_empty
+            || name.value.clone().is_some_and(|value| {
+                let value = parsed.source.get(value).unwrap_or_default();
+                NULL_VALUES.contains(&value)
+            });
+        Local {
             value_path: name
                 .value
                 .clone()
@@ -2585,8 +2876,17 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
             name,
             owner: position_of(owner),
             block,
-        })
-        .collect();
+            binding,
+            position: position - 1,
+            is_empty,
+        }
+    };
+    let mut locals: Vec<Local> = declared.into_iter().map(&mut local_of).collect();
+    let mut writes: Vec<Local> = writes.into_iter().map(&mut local_of).collect();
+    for names in [&mut locals, &mut writes] {
+        let (regions, captured) = (&extractor.regions, &extractor.captured_names);
+        limit_to_closures(names, regions, captured, parsed.language);
+    }
     let member_facts = match extractor.members.take() {
         Some(recorder) => {
             let rows: Vec<SymbolRow<'_>> = found
@@ -2970,6 +3270,10 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
         function_references: Vec::new(),
         value_sites,
         locals,
+        writes,
+        regions: extractor.regions,
+        closures: extractor.closures,
+        loops: extractor.loops,
         path_targets: BTreeMap::new(),
         rebound: rebound_names(parsed),
         python_classes,
