@@ -9,7 +9,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::core::{Error, Result};
 
@@ -89,6 +89,31 @@ struct RestoreRecord {
     real_path: PathBuf,
     backup: Option<PathBuf>,
     run: u64,
+    /// The modification time of the content that the last write replaced or made.
+    written_at: SystemTime,
+}
+
+/// The modification time for a write that replaces a content from the time `last`.
+///
+/// A cache can compare the size of a file and its time in whole seconds, as the
+/// bytecode cache of Python does. Two mutants often have the same size. Thus the
+/// write gets a later second than each content of the file that a command read.
+/// It is never before the present time, because a build tool such as make and
+/// Cargo compares the time of a source with the time of its output. The time can
+/// be some seconds in the future when the tests are fast. A build tool then
+/// builds the file again.
+fn next_write_time(last: SystemTime, last_is_read: bool) -> SystemTime {
+    let second = |time: SystemTime| {
+        time.duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs())
+    };
+    let now = SystemTime::now();
+    let first = second(last) + u64::from(last_is_read);
+    if second(now) >= first {
+        now
+    } else {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(first)
+    }
 }
 
 /// Writes the original bytes into the staged file of a restore. A test replaces
@@ -111,14 +136,26 @@ impl RestoreRecord {
     /// path itself and never follows a link. Thus a failed restore never leaves
     /// an empty or partial source, and a link that a test command put at the
     /// path does not redirect the write to another file.
+    ///
+    /// A cache must also see the restore as a change, thus the file does not get
+    /// its first modification time again.
     fn restore_with(&self, stage: StageWriter) -> std::io::Result<()> {
-        self.replace_with(&self.original, stage)
+        // A test command can also write the file.
+        let last = fs::metadata(&self.path)
+            .and_then(|metadata| metadata.modified())
+            .map_or(self.written_at, |modified| modified.max(self.written_at));
+        self.replace_with(&self.original, next_write_time(last, true), stage)
     }
 
-    /// Replace the file with a new file that has `content` and the recorded permissions. A
-    /// mutation and a restore both use this function, so neither can
-    /// leave an empty or partial source.
-    fn replace_with(&self, content: &[u8], stage: StageWriter) -> std::io::Result<()> {
+    /// Replace the file with a new file that has `content`, the modification time `time`,
+    /// and the recorded permissions. A mutation and a restore both use this function, so
+    /// neither can leave an empty or partial source.
+    fn replace_with(
+        &self,
+        content: &[u8],
+        time: SystemTime,
+        stage: StageWriter,
+    ) -> std::io::Result<()> {
         let target = match &self.link {
             Some(link) => {
                 ensure_link(&self.path, link)?;
@@ -132,6 +169,7 @@ impl RestoreRecord {
             .unwrap_or(Path::new("."));
         let mut staged = tempfile::NamedTempFile::new_in(directory)?;
         stage(staged.as_file_mut(), content)?;
+        staged.as_file().set_modified(time)?;
         staged.as_file().set_permissions(self.permissions.clone())?;
         staged.as_file().sync_all()?;
         staged.persist(&target).map_err(|error| error.error)?;
@@ -356,6 +394,10 @@ pub struct MutationGuard {
     run: u64,
     link: Option<PathBuf>,
     real_path: PathBuf,
+    /// The modification time of the present content.
+    written_at: SystemTime,
+    /// Whether a command could read the present content.
+    is_read: bool,
 }
 
 impl MutationGuard {
@@ -371,6 +413,13 @@ impl MutationGuard {
         let mut guard = Self::new(path)?;
         guard.run = run;
         Ok(guard)
+    }
+
+    /// Tell the guard that no command ran after the last restore of the file.
+    /// The next write can then have a time in the same second as that restore.
+    pub(super) fn after_unread_restore(mut self, unread: bool) -> Self {
+        self.is_read = !unread;
+        self
     }
 
     fn new_with_state(
@@ -397,7 +446,7 @@ impl MutationGuard {
         // record of the first, and the original content would be lost. The guard reads the
         // original below the same lock that claims the entry. Thus no other guard can restore
         // the file between the read and the claim, and the bytes are never a mutant.
-        let (original, permissions, link) = {
+        let (original, permissions, written_at, link) = {
             let mut active = active_mutations.lock();
             if active.contains_key(&real_path) {
                 return Err(Error::analysis(format!(
@@ -406,7 +455,9 @@ impl MutationGuard {
                 )));
             }
             let original = read(&path).map_err(Error::Io)?;
-            let permissions = fs::metadata(&path).map_err(Error::Io)?.permissions();
+            let metadata = fs::metadata(&path).map_err(Error::Io)?;
+            let permissions = metadata.permissions();
+            let written_at = metadata.modified().map_err(Error::Io)?;
             let link = fs::symlink_metadata(&path)
                 .map_err(Error::Io)?
                 .is_symlink()
@@ -414,7 +465,7 @@ impl MutationGuard {
                 .transpose()
                 .map_err(Error::Io)?;
             active.insert(real_path.clone(), None);
-            (original, permissions, link)
+            (original, permissions, written_at, link)
         };
 
         Ok(Self {
@@ -430,6 +481,8 @@ impl MutationGuard {
             writer: write_all_bytes,
             restore_writer: write_all_bytes,
             run: 0,
+            written_at,
+            is_read: true,
         })
     }
 
@@ -448,6 +501,7 @@ impl MutationGuard {
             link: self.link.clone(),
             real_path: self.real_path.clone(),
             run: self.run,
+            written_at: self.written_at,
             backup: self
                 .backup
                 .as_ref()
@@ -474,12 +528,18 @@ impl MutationGuard {
         if self.backup.is_none() {
             self.backup = Some(save_backup(&self.original)?);
         }
+        let time = next_write_time(self.written_at, self.is_read);
+        self.written_at = time;
+        self.is_read = true;
         let record = self.record();
         active.insert(self.real_path.clone(), Some(record.clone()));
         // A write that fails can truncate the file first, so the file counts as
         // modified from the first write.
         self.modified = true;
-        if let Err(error) = record.replace_with(content, self.writer).map_err(Error::Io) {
+        if let Err(error) = record
+            .replace_with(content, time, self.writer)
+            .map_err(Error::Io)
+        {
             match record.restore() {
                 Ok(()) => {
                     self.modified = false;
@@ -532,6 +592,9 @@ impl MutationGuard {
         if matches!(active.get(&self.real_path), Some(Some(_))) {
             self.record()
                 .restore_with(self.restore_writer)
+                .map_err(Error::Io)?;
+            self.written_at = fs::metadata(&self.path)
+                .and_then(|metadata| metadata.modified())
                 .map_err(Error::Io)?;
         }
         self.modified = false;
@@ -1978,6 +2041,61 @@ mod tests {
                 let _ = fs::remove_file(entry.path());
             }
         }
+    }
+
+    /// The time of a file in whole seconds.
+    fn second_of(path: &Path) -> u64 {
+        fs::metadata(path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    #[test]
+    fn test_each_content_of_a_file_has_a_later_second() {
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("calc.py");
+        fs::write(&file_path, b"a + b").unwrap();
+        let mut last = second_of(&file_path);
+        for mutant in [b"a - b", b"a * b", b"a / b"] {
+            let start = SystemTime::now();
+            let mut guard = MutationGuard::new(&file_path).unwrap();
+            for content in [mutant, b"a % b"] {
+                guard.apply(content).unwrap();
+                assert!(second_of(&file_path) > last);
+                last = second_of(&file_path);
+            }
+            drop(guard);
+            assert_eq!(fs::read(&file_path).unwrap(), b"a + b");
+            assert!(second_of(&file_path) > last);
+            last = second_of(&file_path);
+            assert!(fs::metadata(&file_path).unwrap().modified().unwrap() >= start);
+        }
+    }
+
+    /// A build tool compares the time of a source with the present time. If each
+    /// restore moved the next mutant to the next second, a tool that is slower
+    /// than one second would still see each mutant in the future.
+    #[test]
+    fn test_the_write_after_an_unread_restore_can_have_its_second() {
+        let old = SystemTime::now() - Duration::from_secs(60);
+        assert!(next_write_time(old, true) <= SystemTime::now());
+
+        let restored = next_write_time(SystemTime::now(), true);
+        let second = |time: SystemTime| {
+            time.duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+        assert!(second(next_write_time(restored, true)) > second(restored));
+        assert!(next_write_time(restored, false) <= restored.max(SystemTime::now()));
+        // The time of the checkout can be in the future.
+        let future = SystemTime::now() + Duration::from_secs(1000);
+        assert!(second(next_write_time(future, true)) > second(future));
+        assert!(next_write_time(SystemTime::UNIX_EPOCH, true) > old);
     }
 
     #[cfg(unix)]

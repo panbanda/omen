@@ -30,6 +30,7 @@ pub mod ml_predictor;
 mod mutant;
 mod operator;
 pub mod operators;
+mod python_imports;
 mod safety;
 pub mod worker;
 mod workspace;
@@ -54,7 +55,7 @@ pub use worker::{
     FileLockManager, ProgressUpdate, WorkItem, WorkQueue, WorkerPoolConfig, WorkerPoolHandle,
 };
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -468,16 +469,24 @@ impl Analyzer {
         &self,
         plan: &Plan,
         project_root: &Path,
-        config: ExecutorConfig,
-    ) -> Result<Vec<MutationResult>> {
+        mut config: ExecutorConfig,
+    ) -> Result<Executed> {
         let mutants: Vec<Mutant> = plan
             .files
             .iter()
             .flat_map(|file| file.to_execute.iter().cloned())
             .collect();
         if mutants.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Executed::default());
         }
+        config.python_imports = python_imports::PythonImports::new(
+            project_root,
+            plan.files
+                .iter()
+                .filter(|file| !file.to_execute.is_empty())
+                .map(|file| &file.path),
+        )?
+        .map(Arc::new);
         let sources = plan
             .files
             .iter()
@@ -507,13 +516,25 @@ impl Analyzer {
                         })?;
                     runtime.block_on(async {
                         let executor = executor.check_clean_code().await?;
-                        executor.execute_mutants(&mutants, &sources).await
+                        Ok(Executed {
+                            results: executor.execute_mutants(&mutants, &sources).await?,
+                            not_imported: executor.not_imported().clone(),
+                        })
                     })
                 })
                 .join()
         })
         .map_err(|_| Error::analysis("Mutation executor thread panicked"))?
     }
+}
+
+/// The results of the mutants that ran.
+#[derive(Default)]
+struct Executed {
+    results: Vec<MutationResult>,
+    /// The Python files that the tests did not import from the copy, as far as
+    /// Python told.
+    not_imported: BTreeSet<PathBuf>,
 }
 
 /// The equivalence score at which `--skip-equivalent` removes a mutant. Only a
@@ -569,7 +590,7 @@ fn test_code_index(ctx: &AnalysisContext<'_>) -> Result<Arc<crate::index::build:
 
 /// The name and the directory of each Go module that has a file of the set.
 fn go_modules(files: &FileSet) -> Vec<(String, PathBuf)> {
-    let directories: std::collections::BTreeSet<&Path> = files
+    let directories: BTreeSet<&Path> = files
         .files()
         .iter()
         .filter(|file| file.extension().is_some_and(|extension| extension == "go"))
@@ -645,7 +666,7 @@ impl AnalyzerTrait for Analyzer {
             .run_id(run.id());
 
         let mut plan = self.plan(ctx)?;
-        let executed_results = self.execute(&plan, project_root, config);
+        let executed = self.execute(&plan, project_root, config);
         // After an interrupt the executor starts no test command, and the
         // mutants that it did not run look like build errors. This call does
         // not return in that case, thus no report comes from such results.
@@ -655,7 +676,8 @@ impl AnalyzerTrait for Analyzer {
         for (position, file) in plan.files.iter().enumerate() {
             positions.insert(file.path.clone(), position);
         }
-        for result in executed_results? {
+        let executed = executed?;
+        for result in executed.results {
             let Some(&position) = positions.get(&result.mutant.file_path) else {
                 continue;
             };
@@ -686,7 +708,19 @@ impl AnalyzerTrait for Analyzer {
         }
         let analysis = plan.into_analysis(start);
         let summary = &analysis.summary;
-        if summary.killed == 0 && summary.survived > 0 {
+        let not_imported: BTreeSet<PathBuf> = analysis
+            .files
+            .iter()
+            .filter(|file| file.killed == 0 && file.survived > 0)
+            .map(|file| PathBuf::from(&file.file))
+            .filter(|file| executed.not_imported.contains(file))
+            .collect();
+        if !not_imported.is_empty() {
+            eprintln!(
+                "Warning: Omen did not see that the tests import {}, and the tests killed no mutant there. The files have no test, or the tests read the code from a different place than the copy of the checkout, for example from an installed package.",
+                python_imports::list(not_imported.iter())
+            );
+        } else if summary.killed == 0 && summary.survived > 0 {
             eprintln!(
                 "Warning: The tests killed no mutant. The mutants are in a copy of the checkout below {}. The tests must not read the code from an absolute path.",
                 std::env::temp_dir().display()

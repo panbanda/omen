@@ -773,7 +773,7 @@ Mutation testing measures how well your test suite catches bugs by introducing s
 
 1. Omen copies the checkout into the temporary directory, one copy for each worker. It does not write to your checkout. The copy has the files that git ignores, for example `node_modules`, but not the cache directories with a `CACHEDIR.TAG` file, for example `target`. Thus the first build in each copy is a full build.
 2. Omen runs the build command and the test command in each copy, without a mutant. If one fails, the run stops with an error.
-3. Each worker puts one mutant at a time in its copy, runs the two commands, and restores the file.
+3. Each worker puts one mutant at a time in its copy, runs the two commands, and restores the file. Each content of the file has a modification time in a different second, thus a cache or a build tool that compares times and sizes sees each change. When the tests are fast, this time can be in the future.
 
 A mutant is `killed` if the test command fails and `survived` if it passes. A mutant that the build command does not accept is a build error (`error`). Code in tests, for example a `#[cfg(test)]` module, does not get mutants.
 
@@ -783,7 +783,9 @@ A mutant is `killed` if the test command fails and `survived` if it passes. A mu
 - **Incremental mode** - `--incremental` keeps only the mutants in files that changed since the merge base of `HEAD` and the default branch. `--base-ref REF` replaces the default branch. The report has the number of the other mutants in `unchanged`. If git finds no merge base, for example in a shallow clone, the run stops with an error.
 - **Equivalent mutants** - `--skip-equivalent` does not test the mutants in log calls, in print calls, and in code that does not run. This is an estimate: a test can kill such a mutant. Thus the option is off by default. The report has the number in `equivalent`.
 
-The tests must read the code relative to their working directory. If they read it from an absolute path, for example from an editable Python installation, they do not see the mutants, and omen gives a warning when no mutant is killed.
+The tests must read the code relative to their working directory. If they read it from an absolute path, they do not see the mutants, and omen gives a warning when no mutant is killed. For example, a configured CMake build directory has absolute paths.
+
+For Python, omen records which files the tests import in the run without a mutant. If they import a file with a mutant from your checkout, for example through an editable installation (`pip install -e`, `uv sync`), omen puts the directories of the copy first in `PYTHONPATH` and runs the tests again. If they still import the file from your checkout, the run stops with an error and gives no score. If omen does not see an import of a file and no mutant in the file is killed, it gives a warning that names the file: the file has no test, or the tests read an installed package, or they run Python with `-I` or `-E`.
 
 **Usage:**
 
