@@ -224,21 +224,23 @@ fn first_identifier(node: Node<'_>) -> Option<Node<'_>> {
 /// one name, sorted by start, a scope contains a range when its start is not
 /// after the range and its end is not before it. The largest end of the
 /// scopes that start before a position tells that, in one binary search.
-struct TypeParameterScopes<'a> {
-    by_name: HashMap<&'a [u8], Vec<ScopeEntry>>,
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TypeParameterScopes {
+    by_name: HashMap<Box<[u8]>, Vec<ScopeEntry>>,
 }
 
 type ByteRange = (usize, usize);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ScopeEntry {
     start: usize,
     /// The largest end of this scope and of the scopes before it.
     farthest_end: usize,
 }
 
-impl<'a> TypeParameterScopes<'a> {
-    fn new(declared: &[(ByteRange, ByteRange)], source: &'a [u8]) -> Self {
-        let mut ranges: HashMap<&'a [u8], Vec<ByteRange>> = HashMap::new();
+impl TypeParameterScopes {
+    fn new(declared: &[(ByteRange, ByteRange)], source: &[u8]) -> Self {
+        let mut ranges: HashMap<&[u8], Vec<ByteRange>> = HashMap::new();
         for ((from, to), scope) in declared {
             ranges.entry(&source[*from..*to]).or_default().push(*scope);
         }
@@ -257,14 +259,14 @@ impl<'a> TypeParameterScopes<'a> {
                         }
                     })
                     .collect();
-                (name, entries)
+                (name.into(), entries)
             })
             .collect();
         Self { by_name }
     }
 
     /// Tells if a type parameter with the name is in scope over the bytes.
-    fn hides(&self, name: &[u8], start: usize, end: usize) -> bool {
+    pub fn hides(&self, name: &[u8], start: usize, end: usize) -> bool {
         let Some(entries) = self.by_name.get(name) else {
             return false;
         };
@@ -408,6 +410,8 @@ pub struct MemberFacts {
     /// The names of types, as the syntax shows them.
     pub references: Vec<MemberUse>,
     pub blocks: Vec<TypeBlock>,
+    /// The type parameters of the file. Such a name is not a type of the repository.
+    pub type_parameters: TypeParameterScopes,
 }
 
 /// A function of a type that the complexity analysis reports and that is not a
@@ -821,6 +825,7 @@ impl Recorder {
                 UseKind::Access | UseKind::Implicit => facts.accesses.push(member),
             }
         }
+        facts.type_parameters = type_parameters;
         facts
     }
 }

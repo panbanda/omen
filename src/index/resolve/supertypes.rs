@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use super::{family, is_container, split_type, Family, Id, Resolver};
 use crate::core::Language;
+use crate::index::extract::csharp_scope;
 use crate::index::model::{ImportKind, SharedStr, SymbolKind};
 use crate::index::name_path::NamePath;
 
@@ -103,13 +104,17 @@ fn block_namespace(containers: &NamePath, modules: &HashSet<&str>) -> Option<usi
 impl<'a> PlacedTypes<'a> {
     /// The namespace and the full path of the containers of a definition.
     fn scope(&self, file: usize, language: Language, containers: &NamePath) -> (String, String) {
+        let namespace = self.file_namespaces[file];
+        if language == Language::CSharp && !namespace.is_empty() {
+            let path = csharp_scope(Some(namespace), containers);
+            return (namespace.to_string(), path);
+        }
         let path = containers.join(".");
         if language != Language::Java {
             if let Some(end) = block_namespace(containers, &self.modules[file]) {
                 return (path[..end].to_string(), path);
             }
         }
-        let namespace = self.file_namespaces[file];
         (namespace.to_string(), joined(namespace, ".", &path))
     }
 }
@@ -148,6 +153,10 @@ impl<'a> Resolver<'a> {
                     (Some(only), None) => only,
                     (Some(_), Some(_)) => UNKNOWN,
                 };
+                if family == Family::CSharp {
+                    placed.file_namespaces[file] =
+                        facts.file_namespace.as_deref().unwrap_or_default();
+                }
                 if !facts.global_usings.is_empty() {
                     placed
                         .global_usings

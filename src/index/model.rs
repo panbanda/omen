@@ -328,6 +328,11 @@ pub struct ImportBinding {
     /// import in a function binds its name in that function only.
     #[serde(skip)]
     pub owner: Option<usize>,
+    /// The bytes of the block that contains the import, in a language where
+    /// the name of the import ends with its block. Rust `use` and a `require`
+    /// of JavaScript or TypeScript have it.
+    #[serde(skip)]
+    pub block: Option<std::ops::Range<usize>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

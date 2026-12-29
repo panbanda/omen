@@ -361,6 +361,8 @@ impl CallSyntax {
     fn argument(&self, node: Node<'_>, context: &Context<'_, '_>) -> Argument {
         // Some grammars put each argument in a node of its own.
         let node = match node.kind() {
+            // C# and PHP `name: value`. The name tells the parameter.
+            "argument" if node.child_by_field_name("name").is_some() => return Argument::Named,
             "argument" => node.named_child(0).unwrap_or(node),
             _ => node,
         };
@@ -583,6 +585,9 @@ pub enum Argument {
     Literal(String),
     /// One name, for example a local variable.
     Name(String),
+    /// An argument that names its parameter, as C# `force: true` does. Its
+    /// position does not tell the parameter.
+    Named,
     Other,
 }
 

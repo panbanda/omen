@@ -266,7 +266,9 @@ interface of the repository that has the name of the method.
   `switch` pattern, a Go type switch, a range and a `select` case, and a C++
   structured binding. The name is visible only in its block.
 - An import in a function binds the name in that function. The nearest binding
-  of a name gives the target.
+  of a name gives the target. A Rust `use`, and a JavaScript or TypeScript
+  `const` or `let` with `require()` or `await import()`, bind the name only in
+  their block. A `var` binds it in the full function.
 - C++ `::name()` starts at the global scope. It does not call a method or a
   function of a namespace, and `::a::name()` needs the full path. C++
   `using a::name;` in a function hides `name` in the scopes around its block.
@@ -282,6 +284,8 @@ interface of the repository that has the name of the method.
   the name too. A C++ member hides a function of the namespace around its type.
   Java `Outer.this.name()` is a call on the object of `Outer`. A
   nested Ruby class does not get the methods of the class around it.
+- The parameters of a callback in C and C++ are names of the callback. `code` in
+  `void on(void (*done)(int code))` does not hide a function `code` in `on`.
 - PHP does not compare the case of the names of functions, methods, and types.
   A name with the same case comes first. Two definitions whose names differ
   only in case give candidates and no edge.
@@ -293,6 +297,15 @@ interface of the repository that has the name of the method.
 - A type in a pattern, a cast, a conversion, or a type assertion gives the type
   of the receiver: `(value as Type).run()`, `((Type) value).run()`,
   `value.(*Type).Run()`, and `static_cast<Type *>(value)->run()`.
+- A type parameter is not a type of the repository, also when the repository
+  has a type with the name `T`. A call on a value of the type `T`, a call of
+  `T::make()`, and `new T()` give no edge. This applies to Rust, Go, Java, C#,
+  C++, and TypeScript, but the last two forms are values in TypeScript.
+- When a method gives a type parameter of its containing type, the type argument
+  of the receiver gives the type. `entry.remove()` with
+  `fn remove(self) -> T` in `impl<T> Entry<T>` gives a `Handle` when the
+  declared type of `entry` is `Entry<Handle>`. The receiver must be a local name
+  with a declared type. A field or an expression gives no type.
 - `with Type() as name` gives the type that `__enter__` returns. When the method
   returns `self`, this is the type itself.
 
@@ -335,6 +348,9 @@ Omen does not evaluate MSBuild, and it does not read:
 - The parts of a C# `partial` type are one type. The parts are in one project
   and have one namespace, one name, the same containing types, and the same
   number of type parameters. Each declaration must have `partial`.
+  `namespace Name;` and `namespace Name { }` are the same namespace.
+- A method of a Rust `impl<T> Trait for T` or `for &mut T` is a member of the
+  trait implementation and of no type `T`.
 - A PHP type has the methods of the traits that it uses. The order is the
   methods of the type, of its traits, and of the base class. Two traits with one
   method give candidates and no edge.
@@ -358,8 +374,21 @@ Omen does not evaluate MSBuild, and it does not read:
   for the rest of the arguments accept a range of argument counts. When two or
   more overloads accept a call, the types of the arguments select one of them, or
   the call is ambiguous.
+- When the types do not select one overload, Java, C#, and C++ select the overload
+  that has exactly the parameters of the call. The other overloads must have the
+  same types at the positions of the arguments, and take the call only with a
+  parameter for the rest of the arguments or, in C#, with a default value.
+  Thus `info(text())` calls `info(String)` and not `info(String, Object...)`. In
+  Java a parameter of the type `Object` takes each argument, thus `check(a, "b")`
+  calls `check(Object, Object)` and not `check(Object, String, Object...)`. The
+  call stays ambiguous when one argument at the place of the rest can be the
+  array itself, when a C# argument has the name of its parameter, when the place
+  of the call cannot use the exact overload in Java or C#, and, in C++, when the
+  other overload has a default value or a C ellipsis.
 - The type of a C and C++ parameter has the pointer, reference, and array marks
   of its declarator. Thus `pick(pointer)` selects `pick<int *>` and not `pick<int>`.
+  The names of the parameters of a callback are not a part of its type:
+  `void on(void (*done)(int code))` declares `void on(void (*)(int)) {}`.
 
 ### Limits
 

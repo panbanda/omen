@@ -121,9 +121,17 @@ pub struct Draft<'tree> {
     pub return_type: Option<String>,
     /// The names of the type parameters of a generic definition, in order.
     pub type_parameters: Vec<String>,
+    /// For a member whose result type has a type parameter of the type that
+    /// contains it: the names that stand at each type argument of that type.
+    /// It is `["K", "T"]` for `fn get(&self) -> T` in `impl<K, T> Map<K, T>`.
+    /// The list is empty when the type parameter is of the member itself.
+    pub owner_parameters: Arc<[String]>,
     /// The definition implements a member of a trait or an interface in a
     /// block that is not the body of its type, as a Rust `impl Trait for Type` does.
     pub trait_implementation: bool,
+    /// A Rust method of `impl<T> Trait for T` or `for &mut T`. Its container
+    /// `T` is a type parameter and not a type.
+    pub blanket_implementation: bool,
     /// The definition is the default export of its module.
     pub default_export: bool,
     /// The definition is a function value that a variable holds, in a
@@ -149,6 +157,8 @@ pub struct Draft<'tree> {
     /// A method that a call defines without a body of its own, as Ruby
     /// `attr_reader :name` does. One node can define several of them.
     pub generated: Option<GeneratedFor>,
+    /// The signature, when it is not the first text of the span.
+    pub signature: Option<String>,
     /// The method to which the definition gives a second name.
     pub alias_of: Option<AliasOf>,
     /// The wrapper type of the `self` parameter of a Rust method, as `Arc`
@@ -214,7 +224,14 @@ pub struct LinkFacts {
     pub return_type: Option<String>,
     /// The names of the type parameters of a generic definition, in order.
     pub type_parameters: Vec<String>,
+    /// For a member whose result type has a type parameter of the type that
+    /// contains it: the names that stand at each type argument of that type.
+    /// It is `["K", "T"]` for `fn get(&self) -> T` in `impl<K, T> Map<K, T>`.
+    /// The list is empty when the type parameter is of the member itself.
+    pub owner_parameters: Arc<[String]>,
     pub trait_implementation: bool,
+    /// See `Draft::blanket_implementation`.
+    pub blanket_implementation: bool,
     pub default_export: bool,
     pub function_value: bool,
     pub c_linkage: bool,
@@ -281,6 +298,8 @@ pub struct ReferenceFacts {
     /// `->` follows the receiver. In C and C++ this is a member of the
     /// object that a pointer names.
     pub arrow: bool,
+    /// The call gives type arguments after its name, as `get<Item>()` does.
+    pub typed: bool,
     /// A construction whose declared type is optional. The resolver gives it
     /// a candidate only when each type of the repository with the name is a class.
     pub nullable_target: bool,
@@ -607,7 +626,8 @@ pub fn parameter_list(parameters: Node<'_>, source: &[u8]) -> ParameterList {
                 declared.map_or("", text_of).to_string()
             }
             _ if node.child_by_field_name("declarator").is_some() => {
-                lang::c::full_type(node, node.child_by_field_name("declarator"), source)
+                let declarator = node.child_by_field_name("declarator");
+                lang::c::DeclaredType::of(node, source).full(declarator, source)
             }
             _ => node
                 .child_by_field_name("type")
@@ -854,6 +874,7 @@ impl<'tree> Context<'_, 'tree> {
             target_symbol: None,
             type_only: false,
             names_module: false,
+            block: None,
             owner: None,
         }
     }
@@ -963,6 +984,26 @@ pub trait LanguageSpec: Sync {
     /// Each node kind for which the walk calls `module_name`.
     fn module_kinds(&self) -> Vec<&'static str> {
         Vec::new()
+    }
+
+    /// The names that stand at the type arguments of the type that contains
+    /// the member, in order. A name that is not a type parameter is no problem.
+    fn owner_parameters<'tree>(
+        &self,
+        _draft: &Draft<'tree>,
+        context: &Context<'_, 'tree>,
+    ) -> Vec<String> {
+        context
+            .container()
+            .and_then(|scope| type_parameter_list(scope.node))
+            .map(|list| type_argument_names(list, context))
+            .unwrap_or_default()
+    }
+
+    /// Tells if the namespace at `node` has no body and contains each type of
+    /// the file, as C# `namespace Name;` does.
+    fn is_file_namespace(&self, _node: Node<'_>) -> bool {
+        false
     }
 
     /// The package or the namespace that a node declares for the file.
@@ -1131,16 +1172,74 @@ fn collapse_whitespace(text: &str) -> String {
 /// The text of the symbol range before the body. Without a body, the text is
 /// the first line of the range.
 fn signature(draft: &Draft<'_>, source: &[u8]) -> String {
+    if let Some(signature) = &draft.signature {
+        return collapse_whitespace(signature);
+    }
     let start = draft.span.start_byte;
     let end = match draft.body {
         Some(body) if body.start_byte() > start => body.start_byte(),
         _ => draft.span.end_byte,
     };
-    let text = String::from_utf8_lossy(&source[start..end]);
     match draft.body {
-        Some(_) => collapse_whitespace(&text),
-        None => collapse_whitespace(text.lines().next().unwrap_or("")),
+        Some(_) => collapse_whitespace(&String::from_utf8_lossy(&source[start..end])),
+        None => collapse_whitespace(&first_line(&source[start..end])),
     }
+}
+
+/// The list of the type parameters of a declaration.
+pub(crate) fn type_parameter_list(declaration: Node<'_>) -> Option<Node<'_>> {
+    let mut cursor = declaration.walk();
+    declaration
+        .child_by_field_name("type_parameters")
+        .or_else(|| {
+            let mut children = declaration.children(&mut cursor);
+            children.find(|child| child.kind() == "type_parameter_list")
+        })
+}
+
+/// The names of a list of type parameters, or of a list of type arguments, in
+/// order. A lifetime has no place in the list. An entry that is not one name
+/// gives an empty name.
+pub(crate) fn type_argument_names(list: Node<'_>, context: &Context<'_, '_>) -> Vec<String> {
+    const NAMES: &[&str] = &["identifier", "type_identifier"];
+    const WRAPPERS: &[&str] = &[
+        "type_parameter",
+        "type_parameter_declaration",
+        "optional_type_parameter_declaration",
+        "type_elem",
+        "type_descriptor",
+    ];
+    let is_name = |node: &Node<'_>| NAMES.contains(&node.kind());
+    let mut cursor = list.walk();
+    let names = list
+        .named_children(&mut cursor)
+        .filter(|entry| !entry.is_extra())
+        .filter(|entry| !["lifetime", "lifetime_parameter"].contains(&entry.kind()))
+        .map(|entry| {
+            let mut cursor = entry.walk();
+            let name = Some(entry)
+                .filter(is_name)
+                .or_else(|| entry.child_by_field_name("name"))
+                .or_else(|| match entry.kind() {
+                    // A type argument of Go and C++ has a node around its type.
+                    "type_elem" | "type_descriptor" if entry.named_child_count() > 1 => None,
+                    kind if WRAPPERS.contains(&kind) => {
+                        entry.named_children(&mut cursor).find(is_name)
+                    }
+                    _ => None,
+                });
+            name.filter(is_name)
+                .map(|name| context.text(name))
+                .unwrap_or_default()
+        })
+        .collect();
+    names
+}
+
+/// The text before the first end of a line.
+pub(crate) fn first_line(source: &[u8]) -> std::borrow::Cow<'_, str> {
+    let end = source.iter().position(|byte| *byte == b'\n');
+    String::from_utf8_lossy(&source[..end.unwrap_or(source.len())])
 }
 
 /// The comment before a node, and the row on which the code after it starts.
@@ -1379,6 +1478,7 @@ impl ValueSites {
             receiver_indexed: receiver_text.is_some_and(|text| indexed_path(text).is_some()),
             tried: false,
             arrow: site.arrow,
+            typed: false,
             nullable_target: false,
             variable: site.variable,
             global: site.global,
@@ -1432,6 +1532,10 @@ struct Extractor<'a, 'tree> {
     /// The node of the definition that contains each import.
     import_owners: Vec<Option<usize>>,
     modules: Vec<String>,
+    /// See `FileSymbols::file_namespace`.
+    file_namespace: Option<String>,
+    /// The node ID of the last type that gave `Draft::owner_parameters`, and the names.
+    owner_parameters: RefCell<Option<(usize, Arc<[String]>)>>,
     /// For each scope, the node ID of the definition that opened it.
     scope_owners: Vec<Option<usize>>,
     /// The depths of the function values that have no name and contain the current node.
@@ -1677,7 +1781,9 @@ impl<'tree> Extractor<'_, 'tree> {
                 .flatten()
                 .map(|result| context.text(result)),
             type_parameters: Vec::new(),
+            owner_parameters: Arc::default(),
             trait_implementation: false,
+            blanket_implementation: false,
             default_export: false,
             function_value: false,
             c_linkage: false,
@@ -1692,6 +1798,7 @@ impl<'tree> Extractor<'_, 'tree> {
             partial: false,
             open_member: false,
             generated: None,
+            signature: None,
             alias_of: None,
         }
     }
@@ -1731,8 +1838,52 @@ impl<'tree> Extractor<'_, 'tree> {
                 .child_by_field_name("type")
                 .map(|declared| context.text(declared));
         }
+        draft.owner_parameters = self.owner_parameters(&draft, &context);
         let exported = self.spec.exported(&draft, &context);
         Some((draft, exported))
+    }
+
+    /// See `Draft::owner_parameters`.
+    fn owner_parameters(
+        &self,
+        draft: &Draft<'tree>,
+        context: &Context<'_, 'tree>,
+    ) -> Arc<[String]> {
+        let (Some(members), Some(result)) = (&self.members, &draft.return_type) else {
+            return Arc::default();
+        };
+        let words = || {
+            result.split(|character: char| {
+                !(character.is_alphanumeric() || character == '_' || character == '$')
+            })
+        };
+        let end = draft.node.end_byte();
+        let is_member = draft.container.is_some() && !draft.kind.is_type();
+        if !is_member || !words().any(|word| members.is_type_parameter_in_scope(word, end)) {
+            return Arc::default();
+        }
+        let own = type_parameter_list(draft.node)
+            .map(|list| type_argument_names(list, context))
+            .unwrap_or_default();
+        if words().any(|word| own.iter().any(|name| name == word)) {
+            return Arc::default();
+        }
+        // The members in the body of one type have one list.
+        let body = context
+            .container()
+            .filter(|_| draft.receiver_type.is_none());
+        let Some(body) = body.map(|scope| scope.node.id()) else {
+            return self.spec.owner_parameters(draft, context).into();
+        };
+        let mut last = self.owner_parameters.borrow_mut();
+        match &*last {
+            Some((known, names)) if *known == body => names.clone(),
+            _ => {
+                let names: Arc<[String]> = self.spec.owner_parameters(draft, context).into();
+                *last = Some((body, names.clone()));
+                names
+            }
+        }
     }
 
     fn enter(&mut self, node: Node<'tree>, depth: usize) {
@@ -1796,14 +1947,23 @@ impl<'tree> Extractor<'_, 'tree> {
                 node_memo: &self.node_memo,
             };
             if imports {
+                let before = self.imports.len();
                 self.spec.imports(node, &context, &mut self.imports);
                 let owner = self.owner();
+                let block = self.import_block();
+                for binding in &mut self.imports[before..] {
+                    binding.block = block.clone();
+                }
                 self.import_owners.resize(self.imports.len(), owner);
                 self.export_aliases
                     .extend(self.spec.export_aliases(node, &context));
             }
             if module {
-                self.modules.extend(self.spec.module_name(node, &context));
+                let name = self.spec.module_name(node, &context);
+                if self.spec.is_file_namespace(node) {
+                    self.file_namespace.clone_from(&name);
+                }
+                self.modules.extend(name);
             }
         }
         if call || local || value {
@@ -1936,6 +2096,23 @@ impl<'tree> Extractor<'_, 'tree> {
             return None;
         }
         self.blocks.last().map(|block| block.byte_range())
+    }
+
+    /// The bytes of the block that limits the name of an import at the walk.
+    fn import_block(&self) -> Option<std::ops::Range<usize>> {
+        let limits = match self.language {
+            Language::Rust => true,
+            Language::JavaScript | Language::Jsx | Language::TypeScript | Language::Tsx => {
+                // `const a = await require("a")` has three nodes above the call.
+                let mut above = self.ancestors.iter().rev().take(3);
+                above.all(|ancestor| self.spec.is_block_local(Some(*ancestor)))
+            }
+            _ => false,
+        };
+        self.blocks
+            .last()
+            .filter(|_| limits)
+            .map(|block| block.byte_range())
     }
 
     fn leave(&mut self, depth: usize) {
@@ -2106,12 +2283,27 @@ pub struct FileSymbols {
     /// The directory of the nearest `.csproj` file above a C# file. `None` is the part of the
     /// repository that no project file covers.
     pub csharp_project: Option<String>,
+    /// The namespace of a C# file that has `namespace Name;`. It contains
+    /// each type of the file, and the container path of a type does not have it.
+    pub file_namespace: Option<String>,
     /// The namespaces of the `global using` directives of a C# file. They
     /// apply to each file of the project.
     pub global_usings: Vec<String>,
     /// The Rust traits that a type implements: the type and the trait of each
     /// `impl Trait for Type`, with their paths given from the file.
     pub implementations: Vec<(String, String)>,
+}
+
+/// The namespace and the types that contain a C# definition, as one path.
+/// `file_namespace` is `FileSymbols::file_namespace`, and `containers` is the
+/// container path of the definition, which has only a namespace with a body.
+pub fn csharp_scope(file_namespace: Option<&str>, containers: &NamePath) -> String {
+    let containers = containers.join(".");
+    match file_namespace {
+        Some(namespace) if containers.is_empty() => namespace.to_string(),
+        Some(namespace) => format!("{namespace}.{containers}"),
+        None => containers,
+    }
 }
 
 impl FileSymbols {
@@ -2516,24 +2708,84 @@ fn rebound_names(parsed: &ParseResult) -> BTreeSet<String> {
     names
 }
 
-/// The names of the inline modules of Rust that contain the definition `owner`,
-/// or that are the definition, from the outermost.
-fn inline_modules<'a>(
+/// The inline modules of a Rust file. The names of one module are read one
+/// time, and not for each name in the module.
+struct InlineModules<'a> {
     symbols: &'a [Symbol],
-    link_facts: &[LinkFacts],
-    owner: Option<usize>,
-) -> Vec<&'a str> {
-    let mut names: Vec<&str> =
-        std::iter::successors(owner, |position| link_facts[*position].parent)
-            .filter(|position| symbols[*position].kind == SymbolKind::Module)
-            .map(|position| symbols[position].name.as_str())
+    /// For each definition, the position of the nearest module that contains
+    /// it or that is the definition. It is empty in a different language.
+    nearest: Vec<Option<usize>>,
+    /// For each definition, the position of the definition that contains it.
+    parents: Vec<Option<usize>>,
+    names: RefCell<HashMap<usize, Rc<[&'a str]>>>,
+}
+
+impl<'a> InlineModules<'a> {
+    fn new(symbols: &'a [Symbol], link_facts: &[LinkFacts], language: Language) -> Self {
+        let mut modules = InlineModules {
+            symbols,
+            nearest: Vec::new(),
+            parents: Vec::new(),
+            names: RefCell::default(),
+        };
+        if language != Language::Rust {
+            return modules;
+        }
+        modules.parents = link_facts.iter().map(|facts| facts.parent).collect();
+        let mut known: Vec<Option<Option<usize>>> = vec![None; symbols.len()];
+        for start in 0..symbols.len() {
+            let mut path = Vec::new();
+            let mut current = Some(start);
+            let found = loop {
+                match current {
+                    None => break None,
+                    Some(position) if known[position].is_some() => {
+                        break known[position].flatten();
+                    }
+                    Some(position) => {
+                        path.push(position);
+                        if symbols[position].kind == SymbolKind::Module {
+                            break Some(position);
+                        }
+                        current = modules.parents[position];
+                    }
+                }
+            };
+            for position in path {
+                known[position] = Some(found);
+            }
+        }
+        modules.nearest = known.into_iter().map(Option::flatten).collect();
+        modules
+    }
+
+    /// The names of the modules that contain the definition `owner`, or that
+    /// are the definition, from the outermost.
+    fn of(&self, owner: Option<usize>) -> Rc<[&'a str]> {
+        let nearest = |owner: Option<usize>| self.nearest.get(owner?).copied().flatten();
+        let Some(module) = nearest(owner) else {
+            return Rc::default();
+        };
+        if let Some(names) = self.names.borrow().get(&module) {
+            return Rc::clone(names);
+        }
+        let above = std::iter::successors(Some(module), |module| nearest(self.parents[*module]));
+        let mut names: Vec<&str> = above
+            .map(|module| self.symbols[module].name.as_str())
             .collect();
-    names.reverse();
-    names
+        names.reverse();
+        let names: Rc<[&str]> = names.into();
+        self.names.borrow_mut().insert(module, Rc::clone(&names));
+        names
+    }
 }
 
 /// Gives the paths of the declared types in the inline modules of Rust from the file.
-fn rust_types_from_file(symbols: &[Symbol], link_facts: &mut [LinkFacts], locals: &mut [Local]) {
+fn rust_types_from_file(
+    inline_modules: &InlineModules<'_>,
+    link_facts: &mut [LinkFacts],
+    locals: &mut [Local],
+) {
     let relative = |text: &str| text.contains("self::") || text.contains("super::");
     let from_file = |text: &mut String, modules: &[&str]| {
         if let Some(path) = lang::rust::type_from_file(text, modules) {
@@ -2542,18 +2794,16 @@ fn rust_types_from_file(symbols: &[Symbol], link_facts: &mut [LinkFacts], locals
     };
     for local in locals {
         if let Some(text) = local.name.type_name.as_mut().filter(|text| relative(text)) {
-            from_file(text, &inline_modules(symbols, link_facts, local.owner));
+            from_file(text, &inline_modules.of(local.owner));
         }
     }
-    for position in 0..link_facts.len() {
-        let facts = &link_facts[position];
+    for facts in link_facts {
         let mut texts = facts
             .return_type
             .iter()
             .chain(facts.parameter_types.iter().flatten());
         if texts.any(|text| relative(text)) {
-            let modules = inline_modules(symbols, link_facts, facts.parent);
-            let facts = &mut link_facts[position];
+            let modules = inline_modules.of(facts.parent);
             let parameters = facts.parameter_types.iter_mut().flatten();
             for text in facts.return_type.iter_mut().chain(parameters) {
                 from_file(text, &modules);
@@ -2595,6 +2845,8 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
         imports: Vec::new(),
         import_owners: Vec::new(),
         modules: Vec::new(),
+        file_namespace: None,
+        owner_parameters: RefCell::default(),
         scope_owners: Vec::new(),
         closure_depths: Vec::new(),
         decorators: Vec::new(),
@@ -2633,6 +2885,7 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
     let mut imports = extractor.imports;
     let import_owners = extractor.import_owners;
     let modules = extractor.modules;
+    let file_namespace = extractor.file_namespace;
     let implementations = extractor.implementations;
     let export_aliases = extractor.export_aliases;
     let mut found = extractor.found;
@@ -2768,7 +3021,9 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
             parent,
             return_type: draft.return_type,
             type_parameters: draft.type_parameters,
+            owner_parameters: draft.owner_parameters,
             trait_implementation: draft.trait_implementation,
+            blanket_implementation: draft.blanket_implementation,
             default_export: draft.default_export,
             function_value: draft.function_value,
             c_linkage: draft.c_linkage,
@@ -2788,8 +3043,9 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
             open_member: draft.open_member,
         });
     }
+    let inline_modules = InlineModules::new(&symbols, &link_facts, parsed.language);
     if parsed.language == Language::Rust {
-        rust_types_from_file(&symbols, &mut link_facts, &mut locals);
+        rust_types_from_file(&inline_modules, &mut link_facts, &mut locals);
     }
     let implementations = implementations
         .into_iter()
@@ -2800,7 +3056,7 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
             if !relative {
                 return (name, implemented);
             }
-            let modules = inline_modules(&symbols, &link_facts, position_of(owner));
+            let modules = inline_modules.of(position_of(owner));
             let from_file =
                 |text: String| lang::rust::type_from_file(&text, &modules).unwrap_or(text);
             (from_file(name), from_file(implemented))
@@ -2810,7 +3066,7 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
         let relative = path.starts_with("self") || path.starts_with("super");
         (relative && parsed.language == Language::Rust)
             .then(|| {
-                let modules = inline_modules(&symbols, &link_facts, owner);
+                let modules = inline_modules.of(owner);
                 lang::rust::path_from_file(path, &modules)
             })
             .flatten()
@@ -2902,6 +3158,10 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
                     .get(end..)
                     .is_some_and(|rest| rest.trim_ascii_start().starts_with(b"->"))
             }),
+            typed: {
+                let after = parsed.source.get(call.callee.name_node.end_byte()..);
+                after.is_some_and(|rest| rest.trim_ascii_start().starts_with(b"<"))
+            },
             nullable_target,
             variable: false,
             global: parsed.language == Language::Cpp
@@ -3080,6 +3340,7 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
         barrel_not_resolved: false,
         component: parsed.component.clone(),
         csharp_project: None,
+        file_namespace,
         global_usings: if parsed.language == Language::CSharp {
             crate::index::lang::csharp::global_usings(parsed.root_node(), &parsed.source)
         } else {

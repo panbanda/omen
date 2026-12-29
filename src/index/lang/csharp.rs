@@ -535,6 +535,10 @@ impl LanguageSpec for CSharp {
         vec![NAMESPACE_DECLARATION, FILE_SCOPED_NAMESPACE_DECLARATION]
     }
 
+    fn is_file_namespace(&self, node: Node<'_>) -> bool {
+        node.kind() == FILE_SCOPED_NAMESPACE_DECLARATION
+    }
+
     /// The full name of a namespace includes the namespaces that contain it.
     fn module_name(&self, node: Node<'_>, context: &Context<'_, '_>) -> Option<String> {
         let name = context.text(node.child_by_field_name("name")?);
@@ -628,9 +632,9 @@ impl LanguageSpec for CSharp {
             }
             _ => {}
         }
+        draft.type_parameters = type_parameters(node, context);
         if draft.kind.is_type() {
             draft.partial = has_modifier(node, &["partial"], context);
-            draft.type_parameters = type_parameters(node, context);
             let mut cursor = node.walk();
             let bases = node
                 .children(&mut cursor)
@@ -722,7 +726,7 @@ impl LanguageSpec for CSharp {
     }
 }
 
-/// The names of the type parameters of a type declaration.
+/// The names of the type parameters of a declaration.
 fn type_parameters(node: Node<'_>, context: &Context<'_, '_>) -> Vec<String> {
     let mut cursor = node.walk();
     let list = node

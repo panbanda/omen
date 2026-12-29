@@ -7,7 +7,8 @@ use tree_sitter::Node;
 
 use super::c;
 use crate::index::extract::{
-    Context, DefinitionRule, Draft, LanguageSpec, Linked, NameRule, Scope, ScopeRole,
+    type_argument_names, Context, DefinitionRule, Draft, LanguageSpec, Linked, NameRule, Scope,
+    ScopeRole,
 };
 use crate::index::model::{Exported, Span, SymbolKind};
 
@@ -207,6 +208,25 @@ fn block_using(
         using_scope: Some(scopes.join("::")),
         ..LocalName::untyped(context.text(name))
     })
+}
+
+/// The names at the template arguments of the last scope of a qualified name:
+/// `K` and `T` of `Map<K, T>::get`.
+fn scope_arguments(mut name: Node<'_>, context: &Context<'_, '_>) -> Vec<String> {
+    let mut arguments = None;
+    while name.kind() == QUALIFIED_IDENTIFIER {
+        arguments = name
+            .child_by_field_name("scope")
+            .filter(|scope| scope.kind() == TEMPLATE_TYPE)
+            .and_then(|scope| scope.child_by_field_name("arguments"));
+        match name.child_by_field_name("name") {
+            Some(inner) => name = inner,
+            None => break,
+        }
+    }
+    arguments
+        .map(|arguments| type_argument_names(arguments, context))
+        .unwrap_or_default()
 }
 
 /// The child of a class body that contains `node`.
@@ -956,6 +976,7 @@ impl LanguageSpec for Cpp {
             }
         }
         if draft.name_node.kind() == QUALIFIED_IDENTIFIER {
+            draft.owner_parameters = scope_arguments(draft.name_node, context).into();
             // The definition is not in the body of its class or its namespace.
             // The kind is `Method` until `link` finds that the scope is a namespace.
             let (scopes, name) = split_qualified_name(draft.name_node, context);
@@ -995,6 +1016,24 @@ impl LanguageSpec for Cpp {
             }
         }
         true
+    }
+
+    /// The parameters of a class template are in the template around the class.
+    fn owner_parameters<'tree>(
+        &self,
+        draft: &Draft<'tree>,
+        context: &Context<'_, 'tree>,
+    ) -> Vec<String> {
+        if draft.receiver_type.is_some() {
+            return draft.owner_parameters.to_vec();
+        }
+        context
+            .container()
+            .and_then(|scope| context.parent(scope.node))
+            .filter(|template| template.kind() == "template_declaration")
+            .and_then(|template| template.child_by_field_name("parameters"))
+            .map(|list| type_argument_names(list, context))
+            .unwrap_or_default()
     }
 
     fn exported<'tree>(&self, draft: &Draft<'tree>, context: &Context<'_, 'tree>) -> Exported {

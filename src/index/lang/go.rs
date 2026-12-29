@@ -6,7 +6,8 @@ use std::rc::Rc;
 use tree_sitter::Node;
 
 use crate::index::extract::{
-    find_descendant, Context, DefinitionRule, Draft, LanguageSpec, NameRule,
+    find_descendant, first_line, type_argument_names, Context, DefinitionRule, Draft, LanguageSpec,
+    NameRule,
 };
 use crate::index::model::{Exported, Span, SymbolKind};
 
@@ -31,6 +32,10 @@ const UNARY_EXPRESSION: &str = "unary_expression";
 const POSITIONS_MEMO: u8 = 0;
 /// The number of the names of a declaration in the node memo of the extract.
 const NAMES_MEMO: u8 = 0;
+
+/// The type of a field declaration. One declaration can have many names, and
+/// the type comes after all of them.
+const TYPE_MEMO: u8 = 1;
 
 const CALL_SYNTAX: CallSyntax = CallSyntax {
     // `f[T](x)` with one argument has the syntax of a conversion to a
@@ -350,15 +355,38 @@ impl LanguageSpec for Go {
         (name.kind() == IDENTIFIER && context.text(name) != "_").then_some(name)
     }
 
+    /// The names in the receiver `(m *Map[K, T])`.
+    fn owner_parameters<'tree>(
+        &self,
+        draft: &Draft<'tree>,
+        context: &Context<'_, 'tree>,
+    ) -> Vec<String> {
+        draft
+            .node
+            .child_by_field_name("receiver")
+            .and_then(|receiver| find_descendant(receiver, &["type_arguments"]))
+            .map(|arguments| type_argument_names(arguments, context))
+            .unwrap_or_default()
+    }
+
     fn refine<'tree>(&self, draft: &mut Draft<'tree>, context: &Context<'_, 'tree>) -> bool {
         match draft.node.kind() {
             FIELD_IDENTIFIER => {
                 let declaration = context.parent(draft.node);
-                draft.return_type = declaration
-                    .and_then(|declaration| declaration.child_by_field_name("type"))
-                    .map(|declared| context.text(declared));
-                if let Some(declaration) = declaration {
-                    draft.span = Span::between(&draft.node, &declaration);
+                let Some(declaration) = declaration else {
+                    return true;
+                };
+                draft.span = Span::between(&draft.node, &declaration);
+                let types = context.memoized_nodes((declaration.id(), TYPE_MEMO), || {
+                    let declared = declaration.child_by_field_name("type");
+                    declared.into_iter().collect()
+                });
+                if let Some(declared) = types.first() {
+                    draft.return_type = Some(context.text(*declared));
+                    // The names between this name and the type are not a part of the field.
+                    let end = declaration.end_byte();
+                    let rest = first_line(&context.source[declared.start_byte()..end]);
+                    draft.signature = Some(format!("{} {}", draft.name, rest.trim_end()));
                 }
             }
             METHOD_DECLARATION => {

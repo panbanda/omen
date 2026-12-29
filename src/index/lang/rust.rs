@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::index::extract::{
-    find_descendant, Condition, Context, DefinitionRule, Draft, LanguageSpec, NameRule, Scope,
-    ScopeRole,
+    find_descendant, type_argument_names, Condition, Context, DefinitionRule, Draft, LanguageSpec,
+    NameRule, Scope, ScopeRole,
 };
 use crate::index::model::{Exported, Span, SymbolKind};
 
@@ -895,9 +895,32 @@ impl LanguageSpec for Rust {
             if scope.node.kind() == IMPL_ITEM {
                 draft.receiver_type = Some(scope.name.clone());
                 draft.trait_implementation = scope.node.child_by_field_name("trait").is_some();
+                let end = draft.node.end_byte();
+                draft.blanket_implementation = context
+                    .members
+                    .is_some_and(|members| members.is_type_parameter_in_scope(&scope.name, end))
+                    && scope
+                        .node
+                        .child_by_field_name("type")
+                        .is_some_and(|target| type_modules(target, context).is_empty());
             }
         }
         true
+    }
+
+    /// The names at the type arguments of the type of the `impl` block.
+    fn owner_parameters<'tree>(
+        &self,
+        _draft: &Draft<'tree>,
+        context: &Context<'_, 'tree>,
+    ) -> Vec<String> {
+        context
+            .container()
+            .and_then(|scope| scope.node.child_by_field_name("type"))
+            .filter(|target| target.kind() == GENERIC_TYPE)
+            .and_then(|target| target.child_by_field_name("type_arguments"))
+            .map(|arguments| type_argument_names(arguments, context))
+            .unwrap_or_default()
     }
 
     fn exported<'tree>(&self, draft: &Draft<'tree>, context: &Context<'_, 'tree>) -> Exported {

@@ -874,6 +874,7 @@ fn observed_imports_keep_each_target_of_a_grouped_import() {
         type_only: false,
         names_module: false,
         owner: None,
+        block: None,
     };
     let bindings = [
         binding("left", "pkg/left.py"),

@@ -9,7 +9,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use super::{is_callable, Family, Id, Resolver};
+use super::{is_callable, split_type, Family, Id, Resolver};
 use crate::index::model::SymbolKind;
 use crate::index::name_path::NamePath;
 
@@ -33,6 +33,11 @@ struct Node {
     /// The nodes of the Ruby modules that a type prepends. For more than one
     /// type, the types that prepend a module.
     prepends: Vec<usize>,
+    /// The parents that are one type without a parent of its own, in the order
+    /// of their numbers. Such a parent gives only its own members.
+    leaves: Vec<usize>,
+    /// The other parents, in source order.
+    branches: Vec<usize>,
     /// For more than one type, the number of types that have each parent.
     counts: Vec<usize>,
     /// The search from the node can come to a type that prepends a module.
@@ -55,6 +60,8 @@ impl Node {
             types,
             parents: Vec::new(),
             prepends: Vec::new(),
+            leaves: Vec::new(),
+            branches: Vec::new(),
             counts: Vec::new(),
             reaches_prepends: false,
             lists: Vec::new(),
@@ -111,6 +118,8 @@ pub(super) struct Holders<'a> {
     /// member. An entry has the first position to which it applies, and the
     /// last entry at or before a position is the one for the position.
     nearest: Vec<(usize, Option<usize>)>,
+    /// The nodes of the types that have the member, in the order of their numbers.
+    types: Vec<usize>,
     /// The nodes of the types that have the member, for each list of types.
     in_lists: HashMap<usize, Vec<usize>>,
 }
@@ -209,6 +218,36 @@ impl<'a> TypeGraph<'a> {
                 pending.extend(&before[node]);
             }
         }
+    }
+
+    /// Splits the parents of each node into the leaves and the other ones.
+    fn split_parents(&mut self) {
+        let is_leaf: Vec<bool> = self
+            .nodes
+            .iter()
+            .map(|node| {
+                let is_type = matches!(node.types, Types::One(_));
+                is_type && node.parents.is_empty() && node.prepends.is_empty()
+            })
+            .collect();
+        for node in &mut self.nodes {
+            let parents = node.parents.iter().copied();
+            (node.leaves, node.branches) = parents.partition(|parent| is_leaf[*parent]);
+            node.leaves.sort_unstable();
+        }
+    }
+
+    /// The parents of a type to which the search for a member goes, the last
+    /// one first. A leaf that does not have the member gives no result. Thus a
+    /// type with many parents does not cost all of them for each name.
+    fn next_parents(&self, node: usize, holders: &Holders<'_>) -> Vec<usize> {
+        let of = &self.nodes[node];
+        if self.has_prepends || holders.types.len() >= of.leaves.len() {
+            return of.parents.iter().rev().copied().collect();
+        }
+        let has_member = |node: &&usize| of.leaves.binary_search(node).is_ok();
+        let leaves = holders.types.iter().filter(has_member);
+        leaves.chain(&of.branches).rev().copied().collect()
     }
 
     /// Puts the nodes with exactly one parent below that parent, and gives
@@ -352,6 +391,7 @@ impl<'a> Resolver<'a> {
             }
         }
         graph.join_lists();
+        graph.split_parents();
         if graph.has_prepends {
             graph.mark_prepends();
         }
@@ -481,7 +521,8 @@ impl<'a> Resolver<'a> {
             let Some(container) = symbol.container.as_deref().filter(|_| of_kind) else {
                 continue;
             };
-            if self.family(id.0) != family {
+            // `T` of `impl<T> Trait for T` is not the type `T`.
+            if self.family(id.0) != family || self.facts(id).blanket_implementation {
                 continue;
             }
             let mut add = |place: Place<'a>| members.entry(place).or_default().push(id);
@@ -523,6 +564,7 @@ impl<'a> Resolver<'a> {
         let graph = self.type_graph();
         stops.sort_unstable();
         stops.dedup();
+        let types = stops.clone();
         let mut in_lists: HashMap<usize, Vec<usize>> = HashMap::new();
         for node in &stops {
             for list in &graph.nodes[*node].lists {
@@ -554,6 +596,7 @@ impl<'a> Resolver<'a> {
             name,
             members,
             nearest,
+            types,
             in_lists,
         }
     }
@@ -744,7 +787,11 @@ impl<'a> Resolver<'a> {
         if let Some(id) = graph.id(node) {
             let own = self.preferred(self.own(holders, id), arity);
             let next = match own.is_empty() {
-                true => of.parents.iter().rev().copied().collect(),
+                // The search in PHP counts the parents that it did not read.
+                true if self.family(id.0) == Family::Php => {
+                    of.parents.iter().rev().copied().collect()
+                }
+                true => graph.next_parents(node, holders),
                 false => Vec::new(),
             };
             return (own, next);
@@ -815,8 +862,8 @@ impl<'a> Resolver<'a> {
                 } else if graph.enter(from, node, graph.is_list(node), &mut seen) {
                     let next = match &graph.nodes[node].types {
                         Types::One(_) => {
-                            let parents = graph.nodes[node].parents.iter().rev();
-                            parents.map(|parent| (*parent, None)).collect()
+                            let parents = graph.next_parents(node, &holders).into_iter();
+                            parents.map(|parent| (parent, None)).collect()
                         }
                         Types::Many(types) => types
                             .iter()
@@ -858,11 +905,26 @@ impl<'a> Resolver<'a> {
         let declared: BTreeSet<FieldText<'a>> = self
             .own(holders, owner)
             .into_iter()
-            .map(|id| (self.facts(id).return_type.as_deref().unwrap_or(""), id.0))
+            .map(|id| (self.field_type(id).unwrap_or(""), id.0))
             .collect();
         let (first, last) = (declared.first()?, declared.last()?);
         let agree = first.0 == last.0 && !first.0.is_empty();
         Some(agree.then_some(*first))
+    }
+
+    /// The text of the declared type of a field. A type parameter that has the
+    /// name of a type of the repository gives a text without a name. So does a
+    /// list of such values, when the list itself is not a type of the repository.
+    fn field_type(&self, field: Id) -> Option<&'a str> {
+        let declared = self.facts(field).return_type.as_deref()?;
+        let at = self.symbol(field).range.start_byte;
+        let is_type = |name: String| !self.types_named(&name, field.0).is_empty();
+        let hides = |element| {
+            let parameter = self.type_parameter(declared, field.0, at, element);
+            parameter.is_some_and(is_type)
+        };
+        let hidden = hides(false) || (hides(true) && !is_type(split_type(declared).1));
+        Some(if hidden { "?" } else { declared })
     }
 
     /// The constructors of each family.

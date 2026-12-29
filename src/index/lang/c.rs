@@ -318,85 +318,198 @@ pub(crate) fn include_binding(
     out.push(binding);
 }
 
-/// Adds the names that a declaration or a parameter declares. The name is in
-/// a chain of declarators, and the type is on the declaration.
-///
-/// A declaration of a function outside a function body is a prototype. It
-/// is not a local name.
-/// The declared type of a name with the marks of its declarator: `int*` for
-/// `int *name`, and `int*` for `int name[3]`, which an argument and a parameter
-/// have as a pointer. `const` of the value itself does not change the type that
-/// a call selects, thus only a type with a mark keeps it.
-pub(crate) fn full_type(
-    declaration: Node<'_>,
-    declarator: Option<Node<'_>>,
+/// The type that a declaration gives to each of its names. One declaration can
+/// have many names, and the type is the same for each of them.
+pub(crate) struct DeclaredType {
+    base: String,
+    constant: bool,
+}
+
+impl DeclaredType {
+    pub(crate) fn of(declaration: Node<'_>, source: &[u8]) -> Self {
+        let mut base = String::new();
+        if let Some(node) = declaration.child_by_field_name("type") {
+            write_type(TypePart::Node(node), source, &mut base);
+        }
+        Self {
+            base,
+            constant: is_constant(declaration, source),
+        }
+    }
+
+    /// The type of a name with the marks of its declarator: `int*` for
+    /// `int *name`, and `int*` for `int name[3]`, which an argument and a parameter
+    /// have as a pointer. `const` of the value itself does not change the type that
+    /// a call selects, thus only a type with a mark keeps it. The text does not
+    /// have the name, and it does not have the names of the parameters of a
+    /// callback: `void (*done)(int code)` and `void (*)(int)` are one type.
+    pub(crate) fn full(&self, declarator: Option<Node<'_>>, source: &[u8]) -> String {
+        let mut marks = String::new();
+        if let Some(declarator) = declarator {
+            write_type(TypePart::Marks(declarator), source, &mut marks);
+        }
+        match self.constant && !marks.is_empty() {
+            true => format!("const {}{marks}", self.base),
+            false => format!("{}{marks}", self.base),
+        }
+    }
+}
+
+fn is_constant(declaration: Node<'_>, source: &[u8]) -> bool {
+    let mut cursor = declaration.walk();
+    let constant = declaration.children(&mut cursor).any(|child| {
+        child.kind() == "type_qualifier" && child.utf8_text(source).unwrap_or("") == "const"
+    });
+    constant
+}
+
+/// A part of the text of a type that `write_type` writes next.
+enum TypePart<'tree> {
+    Text(&'static str),
+    /// The words of a node, without white space and without comments.
+    Node(Node<'tree>),
+    /// The marks of a declarator.
+    Marks(Node<'tree>),
+    /// The same, for marks that start at a byte of the text.
+    Declarator(Node<'tree>, usize),
+    /// The place of the declared name, for marks that start at a byte.
+    Name(usize),
+}
+
+/// Writes the text of a type. The parts that come next are in a list, so that
+/// deep nesting does not use the stack of the thread, and each node is read
+/// one time.
+fn write_type(first: TypePart<'_>, source: &[u8], out: &mut String) {
+    let mut pending = vec![first];
+    let mut parts: Vec<TypePart<'_>> = Vec::new();
+    while let Some(part) = pending.pop() {
+        match part {
+            TypePart::Text(text) => out.push_str(text),
+            TypePart::Node(node) => type_words(node, source, out, &mut parts),
+            TypePart::Marks(declarator) => {
+                parts.push(TypePart::Declarator(declarator, out.len()));
+            }
+            TypePart::Declarator(declarator, start) => {
+                declarator_marks(declarator, start, &mut parts);
+            }
+            TypePart::Name(start) => {
+                for word in [
+                    "__restrict__",
+                    "__restrict",
+                    "restrict",
+                    "volatile",
+                    "const",
+                ] {
+                    let kept = out[start..].trim_end_matches(word).len();
+                    out.truncate(start + kept);
+                }
+            }
+        }
+        pending.extend(parts.drain(..).rev());
+    }
+}
+
+/// The parts of a node of a type. A parameter of a callback gives only its type.
+fn type_words<'tree>(
+    node: Node<'tree>,
     source: &[u8],
-) -> String {
-    let bytes = |range: std::ops::Range<usize>| -> String {
-        String::from_utf8_lossy(&source[range])
-            .split_whitespace()
-            .collect()
+    out: &mut String,
+    parts: &mut Vec<TypePart<'tree>>,
+) {
+    let is_void = |list: Node<'_>| {
+        let words = list.utf8_text(source).unwrap_or("");
+        let words = words.trim_start_matches('(').trim_end_matches(')');
+        words.trim() == "void"
     };
-    let base = declaration
-        .child_by_field_name("type")
-        .map(|node| bytes(node.byte_range()))
-        .unwrap_or_default();
-    let Some(declarator) = declarator else {
-        return base;
-    };
-    // An abstract declarator has no name.
+    match node.kind() {
+        _ if node.is_extra() => {}
+        PARAMETER_DECLARATION
+        | "optional_parameter_declaration"
+        | "variadic_parameter_declaration" => {
+            let declarator = node.child_by_field_name("declarator");
+            let has_marks = declarator.is_some_and(|inner| inner.kind().ends_with("declarator"));
+            if has_marks && is_constant(node, source) {
+                parts.push(TypePart::Text("const"));
+            }
+            parts.extend(node.child_by_field_name("type").map(TypePart::Node));
+            parts.extend(declarator.map(TypePart::Marks));
+        }
+        "parameter_list" if is_void(node) => out.push_str("()"),
+        _ if node.child_count() == 0 => {
+            let text = String::from_utf8_lossy(&source[node.byte_range()]);
+            out.extend(text.split_whitespace());
+        }
+        _ => {
+            let mut cursor = node.walk();
+            parts.extend(node.children(&mut cursor).map(TypePart::Node));
+        }
+    }
+}
+
+/// The parts of a declarator. `start` is the byte where the marks start.
+fn declarator_marks<'tree>(
+    declarator: Node<'tree>,
+    start: usize,
+    parts: &mut Vec<TypePart<'tree>>,
+) {
+    let kind = declarator.kind();
+    if !kind.ends_with("declarator") {
+        parts.push(TypePart::Name(start));
+        return;
+    }
     let is_part = |node: &Node<'_>| {
         node.kind().ends_with("declarator")
             || [IDENTIFIER, "field_identifier"].contains(&node.kind())
     };
-    let mut name = Some(declarator);
-    while let Some(inner) = name.filter(|inner| inner.kind().ends_with("declarator")) {
-        let mut cursor = inner.walk();
-        name = inner
-            .child_by_field_name("declarator")
-            .or_else(|| inner.named_children(&mut cursor).find(is_part));
+    let mut cursor = declarator.walk();
+    let inner = declarator
+        .child_by_field_name("declarator")
+        .or_else(|| declarator.named_children(&mut cursor).find(is_part));
+    let is_array = kind.ends_with("array_declarator");
+    let is_function = kind.ends_with("function_declarator");
+    let is_innermost = inner.is_none_or(|inner| !inner.kind().ends_with("declarator"));
+    if is_innermost && (is_array || is_function) {
+        // A parameter that is an array or a function is a pointer to it.
+        parts.push(TypePart::Name(start));
+        parts.push(TypePart::Text(if is_array { "*" } else { "(*)" }));
+        if is_array {
+            return;
+        }
     }
-    let (before, after) = match name {
-        Some(name) => (
-            bytes(declarator.start_byte()..name.start_byte()),
-            bytes(name.end_byte()..declarator.end_byte()),
-        ),
-        None => match bytes(declarator.byte_range()) {
-            text if text.starts_with('[') => (String::new(), text),
-            text => (text, String::new()),
-        },
-    };
-    let mut before = before.as_str();
-    for word in [
-        "__restrict__",
-        "__restrict",
-        "restrict",
-        "volatile",
-        "const",
-    ] {
-        before = before.trim_end_matches(word);
+    let mut cursor = declarator.walk();
+    for child in declarator.children(&mut cursor) {
+        match inner {
+            Some(inner) if inner == child => {
+                if !(is_innermost && is_function) {
+                    parts.push(TypePart::Declarator(child, start));
+                }
+            }
+            _ => parts.push(TypePart::Node(child)),
+        }
     }
-    let after = match after.split_once(']') {
-        Some((size, rest)) if size.starts_with('[') => format!("*{rest}"),
-        _ => after,
-    };
-    let marks = format!("{before}{after}");
-    let mut cursor = declaration.walk();
-    let constant = declaration
-        .children(&mut cursor)
-        .any(|child| child.kind() == "type_qualifier" && bytes(child.byte_range()) == "const");
-    match constant && !marks.is_empty() {
-        true => format!("const {base}{marks}"),
-        false => format!("{base}{marks}"),
+    // An abstract declarator has no name. The name of `*` comes after it.
+    if inner.is_none() && !is_function {
+        parts.push(TypePart::Name(start));
     }
 }
 
 pub(crate) const STRUCTURED_BINDING: &str = "structured_binding_declarator";
 
+/// Adds the names that a declaration or a parameter declares. The name is in
+/// a chain of declarators, and the type is on the declaration.
+///
+/// A declaration of a function outside a function body is a prototype. It
+/// is not a local name.
 pub(crate) fn declared_names(node: Node<'_>, context: &Context<'_, '_>, out: &mut Vec<LocalName>) {
     let type_name = node
         .child_by_field_name("type")
         .map(|type_name| context.text(type_name));
+    // A callback declares its parameters for itself: `code` of
+    // `void on(void (*done)(int code))` is not a name of `on`.
+    if node.kind() != DECLARATION && is_parameter_of_parameter(node, context) {
+        return;
+    }
+    let mut declared = None;
     let mut cursor = node.walk();
     for declarator in node.children_by_field_name("declarator", &mut cursor) {
         let (mut current, value) = match declarator.kind() {
@@ -433,8 +546,9 @@ pub(crate) fn declared_names(node: Node<'_>, context: &Context<'_, '_>, out: &mu
             INIT_DECLARATOR => declarator.child_by_field_name("declarator"),
             _ => Some(declarator),
         };
+        let declared = declared.get_or_insert_with(|| DeclaredType::of(node, context.source));
         let local = LocalName {
-            full_type: Some(full_type(node, declarator, context.source)),
+            full_type: Some(declared.full(declarator, context.source)),
             type_name: type_name.clone(),
             value: value.map(value_range),
             is_parameter: node.kind() != DECLARATION,
@@ -442,6 +556,20 @@ pub(crate) fn declared_names(node: Node<'_>, context: &Context<'_, '_>, out: &mu
         };
         out.push(local.with_cast(value, context));
     }
+}
+
+/// Tells if a parameter is in the parameter list of a different parameter.
+fn is_parameter_of_parameter(parameter: Node<'_>, context: &Context<'_, '_>) -> bool {
+    let mut above = context
+        .ancestors
+        .iter()
+        .rev()
+        .skip_while(|ancestor| **ancestor == parameter);
+    let in_list = above
+        .next()
+        .is_some_and(|list| list.kind() == "parameter_list");
+    let holder = above.find(|ancestor| !ancestor.kind().ends_with("declarator"));
+    in_list && holder.is_some_and(|holder| holder.kind().ends_with("parameter_declaration"))
 }
 
 /// The names of C++ `[a, b]` in a declaration or in a range `for`.

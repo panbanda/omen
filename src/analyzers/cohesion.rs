@@ -35,7 +35,7 @@ use crate::core::{
     is_test_file, rfc3339, AnalysisContext, Analyzer as AnalyzerTrait, Language, Result, RowFilter,
 };
 use crate::index::build::CodeIndex;
-use crate::index::extract::FileSymbols;
+use crate::index::extract::{csharp_scope, FileSymbols};
 use crate::index::graph::strongly_connected_components;
 use crate::index::members::{class_model, ClassModel, ClassSyntax};
 use crate::index::model::{Receiver, ReferenceKind, ResolutionStatus, SharedStr, SymbolKind};
@@ -278,22 +278,12 @@ pub(crate) fn hierarchy_node(facts: &FileSymbols, position: usize) -> String {
     match facts.language {
         Language::Ruby => path,
         Language::CSharp => {
-            // The container path has the name of a block namespace. A
-            // file-scoped namespace is the only namespace of its file.
-            let containers = link.container_path.join(".");
-            let namespace = match facts.modules.as_slice() {
-                [only] if !format!("{containers}.").starts_with(&format!("{only}.")) => only,
-                _ => "",
-            };
-            let full: Vec<&str> = [namespace, containers.as_str(), symbol.name.as_str()]
-                .into_iter()
-                .filter(|part| !part.is_empty())
-                .collect();
+            let scope = csharp_scope(facts.file_namespace.as_deref(), &link.container_path);
             format!(
                 "{}\u{1f}{}\u{1f}{}\u{1f}{}",
                 facts.language,
                 facts.csharp_project.as_deref().unwrap_or(""),
-                full.join("."),
+                format!("{scope}.{}", symbol.name).trim_start_matches('.'),
                 link.type_parameters.len()
             )
         }

@@ -926,12 +926,35 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// The import of `name` that a reference in `chain` sees: the one in the
-    /// nearest definition, and the first one there.
-    fn import_in_scope(&self, file: usize, name: &str, chain: &[Id]) -> Option<&'a ImportBinding> {
+    /// The place of an import for a reference at the byte `at` in `chain`: the
+    /// depth of `import_depth` and the size of the block that contains the
+    /// import. The nearest import has the smallest place. `None` when the
+    /// name of the import is not visible at the byte, as after its block.
+    fn import_place(
+        &self,
+        binding: &ImportBinding,
+        chain: &[Id],
+        at: usize,
+    ) -> Option<(usize, usize)> {
+        let size = match &binding.block {
+            Some(block) => block.contains(&at).then(|| block.len())?,
+            None => usize::MAX,
+        };
+        Some((self.import_depth(binding, chain)?, size))
+    }
+
+    /// The import of `name` that a reference at the byte `at` in `chain` sees:
+    /// the one in the nearest definition and block, and the first one there.
+    fn import_in_scope(
+        &self,
+        file: usize,
+        name: &str,
+        chain: &[Id],
+        at: usize,
+    ) -> Option<&'a ImportBinding> {
         self.imports_named(file, name)
-            .filter_map(|binding| Some((self.import_depth(binding, chain)?, binding)))
-            .min_by_key(|(depth, _)| *depth)
+            .filter_map(|binding| Some((self.import_place(binding, chain, at)?, binding)))
+            .min_by_key(|(place, _)| *place)
             .map(|(_, binding)| binding)
     }
 
@@ -1903,6 +1926,7 @@ impl<'a> Resolver<'a> {
     fn rust_traits(&self) -> &HashMap<Id, Vec<Id>> {
         self.rust_traits.get_or_init(|| {
             let mut found: HashMap<Id, Vec<Id>> = HashMap::new();
+            let mut seen: HashSet<(Id, Id)> = HashSet::new();
             for (file, facts) in self.files.iter().enumerate() {
                 for (name, implemented) in &facts.implementations {
                     let one = |text: &str| {
@@ -1915,9 +1939,8 @@ impl<'a> Resolver<'a> {
                     let implemented =
                         one(implemented).filter(|id| self.symbol(*id).kind == SymbolKind::Trait);
                     if let (Some(implemented), Some(owner)) = (implemented, one(name)) {
-                        let traits = found.entry(owner).or_default();
-                        if !traits.contains(&implemented) {
-                            traits.push(implemented);
+                        if seen.insert((owner, implemented)) {
+                            found.entry(owner).or_default().push(implemented);
                         }
                     }
                 }
@@ -1936,25 +1959,14 @@ impl<'a> Resolver<'a> {
                 if !facts.link_facts.iter().any(|link| link.partial) {
                     continue;
                 }
-                // `namespace Name;` contains each type of its file, and the
-                // path of a type does not have it.
-                let namespace = match facts.modules.as_slice() {
-                    [only] => segments(only),
-                    _ => Vec::new(),
-                };
-                let has_body = (0..facts.symbols.len())
-                    .any(|position| self.containers((file, position)).starts_with(&namespace));
                 for (position, link) in facts.link_facts.iter().enumerate() {
                     if link.partial {
-                        let id = (file, position);
-                        let mut path = match has_body {
-                            true => Vec::new(),
-                            false => namespace.clone(),
-                        };
-                        path.extend(self.containers(id));
-                        path.push(&facts.symbols[position].name);
-                        let key = (&facts.csharp_project, path, link.type_parameters.len());
-                        groups.entry(key).or_default().push(id);
+                        let namespace = facts.file_namespace.as_deref();
+                        let scope = super::extract::csharp_scope(namespace, &link.container_path);
+                        let name = facts.symbols[position].name.as_str();
+                        let count = link.type_parameters.len();
+                        let key = (&facts.csharp_project, scope, name, count);
+                        groups.entry(key).or_default().push((file, position));
                     }
                 }
             }
@@ -2271,6 +2283,9 @@ impl<'a> Resolver<'a> {
             return Some(id);
         }
         let container = symbol.container.as_ref()?;
+        if self.facts(id).blanket_implementation {
+            return None;
+        }
         let parent = self.facts(id).parent.map(|position| (id.0, position));
         if let Some(parent) = parent.filter(|parent| is_container(self.symbol(*parent))) {
             if self.symbol(parent).name == *container {
@@ -2428,7 +2443,8 @@ impl<'a> Resolver<'a> {
             let (_, name) = split_type(type_name);
             // The declared type of a loop variable is the type of the element.
             if !name.is_empty() && !["var", "auto", "let", "_"].contains(&name.as_str()) {
-                return Some(self.types_of_text(type_name, file, false));
+                let at = self.byte_of(local, file);
+                return Some(self.declared_types(type_name, file, at, false));
             }
         }
         if depth > 4 {
@@ -2560,7 +2576,8 @@ impl<'a> Resolver<'a> {
         } else if let Some(local) = self.local(chain, file, root, at) {
             if fields.is_empty() && element {
                 let declared = local.name.type_name.as_deref()?;
-                return Some(self.types_of_text(declared, file, true));
+                let at = self.byte_of(local, file);
+                return Some(self.declared_types(declared, file, at, true));
             }
             self.local_types(local, file, depth + 1)?
         } else {
@@ -2684,6 +2701,9 @@ impl<'a> Resolver<'a> {
         let symbol = self.symbol(*callee);
         let own_type = || {
             let container = symbol.container.as_deref()?;
+            if self.facts(*callee).blanket_implementation {
+                return Some(Vec::new());
+            }
             Some(self.types(container, None, callee.0).to_vec())
         };
         if symbol.kind == SymbolKind::Constructor || is_container(symbol) {
@@ -2706,11 +2726,12 @@ impl<'a> Resolver<'a> {
         // A type parameter of a TypeScript function is not a type of the
         // repository. Only an argument that is a class gives its value.
         let result_name = required_type(declared);
-        if self
-            .facts(*callee)
-            .type_parameters
-            .iter()
-            .any(|parameter| parameter == result_name)
+        if self.family(callee.0) == Family::Ecma
+            && self
+                .facts(*callee)
+                .type_parameters
+                .iter()
+                .any(|parameter| parameter == result_name)
         {
             if !whole {
                 return None;
@@ -2736,7 +2757,81 @@ impl<'a> Resolver<'a> {
         if ["Self", "self", "static"].contains(&name.as_str()) {
             return if element { None } else { own_type() };
         }
+        let at = symbol.name_range.start_byte;
+        if let Some(parameter) = self.type_parameter(declared, callee.0, at, element) {
+            let argument = self.receiver_type_argument(file, position, *callee, &parameter);
+            return Some(argument.unwrap_or_default());
+        }
         Some(self.types_of_text(declared, callee.0, element))
+    }
+
+    /// Tells if `name` is a type parameter at the byte `at` of the file. It
+    /// then names no type of the repository.
+    fn is_type_parameter(&self, file: usize, name: &str, at: usize) -> bool {
+        let parameters = &self.files[file].members.type_parameters;
+        parameters.hides(name.as_bytes(), at, at)
+    }
+
+    /// The type parameter that the text of a declared type names at the byte
+    /// `at`. With `element`, the text gives a list, and the result is the type
+    /// parameter that its elements have.
+    fn type_parameter(&self, text: &str, file: usize, at: usize, element: bool) -> Option<String> {
+        let text = required_type(text);
+        let text = match element_type(text) {
+            Some(inner) if element => required_type(inner),
+            _ => text,
+        };
+        let (qualifier, name) = split_type(text);
+        (qualifier.is_none() && self.is_type_parameter(file, &name, at)).then_some(name)
+    }
+
+    /// The result of `types_of_text` for a text at the byte `at`. A type
+    /// parameter gives no type.
+    fn declared_types(&self, text: &str, file: usize, at: usize, element: bool) -> Vec<Id> {
+        match self.type_parameter(text, file, at, element) {
+            Some(_) => Vec::new(),
+            None => self.types_of_text(text, file, element),
+        }
+    }
+
+    /// A byte of the definition that binds a local name. The type parameters
+    /// of the definition are in scope there.
+    fn byte_of(&self, local: &Local, file: usize) -> usize {
+        match local.owner {
+            Some(owner) => self.files[file].symbols[owner].name_range.start_byte,
+            None => local.name.value_start().unwrap_or_default(),
+        }
+    }
+
+    /// The type that replaces the type parameter `parameter` in the result of
+    /// `callee`: the type argument at its place in the declared type of the
+    /// receiver, as `Handle` in `Entry<Handle>`. `None` when the receiver is
+    /// not a name with a declared type, or when that type is not the type that
+    /// has the callee.
+    fn receiver_type_argument(
+        &self,
+        file: usize,
+        position: usize,
+        callee: Id,
+        parameter: &str,
+    ) -> Option<Vec<Id>> {
+        let place = self
+            .facts(callee)
+            .owner_parameters
+            .iter()
+            .position(|name| name == parameter)?;
+        let site = &self.files[file].reference_facts[position];
+        let Some(Receiver::Name(receiver)) = &self.files[file].references[position].receiver else {
+            return None;
+        };
+        let chain = self.chain(file, site.owner);
+        let local = self.local(&chain, file, receiver, Some(site.start_byte))?;
+        let (owner, arguments) = type_arguments(local.name.type_name.as_deref()?)?;
+        if Some(&owner) != self.symbol(callee).container.as_ref() {
+            return None;
+        }
+        let at = self.byte_of(local, file);
+        Some(self.declared_types(arguments.get(place)?, file, at, false))
     }
 
     /// The class that a call of a generic function gives, when the result
@@ -3083,13 +3178,23 @@ impl<'a> Resolver<'a> {
         if *first != "self" || self.family(file) != Family::Rust {
             return None;
         }
-        let inline = |position: usize| {
-            self.named_in(modules[position], file).any(|id| {
-                self.symbol(id).kind == SymbolKind::Module
-                    && self.facts(id).container_path.is(&modules[..position])
-            })
+        self.is_inline_module(file, modules).then_some(modules)
+    }
+
+    /// Tells if `path` names an inline module of the Rust file, or the file
+    /// itself. The modules that contain the last module are the other names.
+    fn is_inline_module(&self, file: usize, path: &[&str]) -> bool {
+        let is_module = |id: Id| self.symbol(id).kind == SymbolKind::Module;
+        let Some((last, above)) = path.split_last() else {
+            return true;
         };
-        (0..modules.len()).all(inline).then_some(modules)
+        self.named_in(last, file).any(|id| {
+            let parent = |position: &usize| self.files[file].link_facts[*position].parent;
+            is_module(id)
+                && self.facts(id).container_path.is(above)
+                && std::iter::successors(parent(&id.1), parent)
+                    .all(|position| is_module((file, position)))
+        })
     }
 
     /// The definitions `name` directly in the inline modules `modules` of the file.
@@ -3119,14 +3224,7 @@ impl<'a> Resolver<'a> {
         if path.last() == Some(&name) {
             path.pop();
         }
-        let inline = |position: usize| {
-            self.named_in(path[position], file).any(|id| {
-                id.0 == file
-                    && self.symbol(id).kind == SymbolKind::Module
-                    && self.facts(id).container_path.is(&path[..position])
-            })
-        };
-        if path.is_empty() || !(0..path.len()).all(inline) {
+        if path.is_empty() || !self.is_inline_module(file, &path) {
             return None;
         }
         Some(
@@ -3429,7 +3527,7 @@ impl<'a> Resolver<'a> {
             return Outcome::of(Basis::LexicalScope, vec![closure])
                 .unwrap_or_else(|| Outcome::none(Status::Unresolved));
         }
-        let binding = self.import_in_scope(file, x, chain);
+        let binding = self.import_in_scope(file, x, chain, at);
         // `const a = require('b')` is an import and a local name of the same
         // scope. The import gives the files. A local name of a definition in
         // that scope hides the import.
@@ -3614,8 +3712,8 @@ impl<'a> Resolver<'a> {
         .flatten()
         .flatten()
         .filter_map(|position| {
-            let depth = self.import_depth(&facts.imports[*position], chain)?;
-            Some((depth, *position))
+            let place = self.import_place(&facts.imports[*position], chain, start)?;
+            Some((place, *position))
         })
         .min()
         .map(|(_, position)| &facts.imports[position]);
@@ -3657,6 +3755,8 @@ impl<'a> Resolver<'a> {
             let import = self.imports_named(file, name).find(|binding| {
                 let owner = binding.owner.map(|owner| self.member_path((file, owner)));
                 match owner {
+                    // The import of a block is not an item of the module.
+                    _ if binding.block.is_some() => false,
                     None => modules.is_empty(),
                     Some(owner) => owner.is(modules),
                 }
@@ -3928,8 +4028,8 @@ impl<'a> Resolver<'a> {
             // An import in a function hides a definition and a local name of
             // the scopes around that function, and of the file.
             let import = self
-                .import_in_scope(file, name, chain)
-                .filter(|binding| binding.owner.is_some());
+                .import_in_scope(file, name, chain, start)
+                .filter(|binding| binding.owner.is_some() || binding.block.is_some());
             if let Some(binding) = import {
                 let depth = self.import_depth(binding, chain).unwrap_or(chain.len());
                 let nearer = &chain[..depth];
@@ -3938,7 +4038,20 @@ impl<'a> Resolver<'a> {
                     .first()
                     .and_then(|id| self.facts(*id).parent)
                     .is_some_and(|parent| nearer.iter().any(|id| id.1 == parent));
-                if !hidden && !self.binds_value(owners, file, name, start) {
+                // So does a local name in the block of the import.
+                let in_block = binding.block.as_ref().is_some_and(|block| {
+                    let local = self.local(&chain[depth..], file, name, Some(start));
+                    local.is_some_and(|local| {
+                        let inner = local.block.as_ref();
+                        let inner = inner.is_some_and(|inner| {
+                            block.start <= inner.start && inner.end <= block.end
+                        });
+                        let value = local.name.value_start();
+                        let import = binding.range.start_byte..binding.range.end_byte;
+                        inner && value.is_none_or(|at| at < start && !import.contains(&at))
+                    })
+                });
+                if !hidden && !in_block && !self.binds_value(owners, file, name, start) {
                     return self.bare_import(file, binding, name, arity);
                 }
             }
@@ -4047,7 +4160,7 @@ impl<'a> Resolver<'a> {
         }
         let binding = self
             .imports_named(file, name)
-            .filter(|binding| self.import_depth(binding, chain).is_some())
+            .filter(|binding| self.import_place(binding, chain, start).is_some())
             .find(|binding| matches!(binding.kind, ImportKind::Named | ImportKind::ReExportNamed));
         if let Some(binding) = binding {
             return self.bare_import(file, binding, name, arity);
@@ -4795,7 +4908,7 @@ impl<'a> Resolver<'a> {
                     }
                     declared
                 }
-                Argument::Other => return None,
+                Argument::Named | Argument::Other => return None,
             };
             matching.retain(|id| {
                 overloads
@@ -4803,10 +4916,205 @@ impl<'a> Resolver<'a> {
                     .any(|(overload, types)| overload == id && types[at].as_ref() == Some(&known))
             });
         }
-        match matching.as_slice() {
-            [only] => Some(*only),
-            _ => None,
+        let only = match matching.as_slice() {
+            [only] => only,
+            others => return self.exact_overload(file, position, others),
+        };
+        // Java tries a method with a rest parameter last. A type that agrees
+        // with it does not select it when a method without one can take the call.
+        let is_fixed = |id: &Id| self.is_exact(*id, arguments.len());
+        if self.family(file) == Family::Java && !is_fixed(only) {
+            let takes_no_argument = |types: &[Option<String>]| {
+                (arguments.iter().zip(types)).any(|(argument, parameter)| {
+                    let types = (self.known_type(file, facts, argument), parameter);
+                    matches!(types, (Some(known), Some(parameter)) if cannot_convert(&known, parameter))
+                })
+            };
+            let mut fixed = overloads.iter().filter(|(id, _)| is_fixed(id));
+            if !fixed.all(|(_, types)| takes_no_argument(types)) {
+                return None;
+            }
         }
+        Some(*only)
+    }
+
+    /// Tells if the definition takes exactly `count` arguments, without a
+    /// default value and without a parameter for the rest.
+    fn is_exact(&self, id: Id, count: usize) -> bool {
+        self.facts(id).arity == Some((count, Some(count)))
+    }
+
+    /// Selects the one overload with exactly as many parameters as the call has
+    /// arguments, when each other overload takes the call only with a default
+    /// value or with a parameter for the rest of the arguments. The other
+    /// overloads must have the same types at the positions of the arguments,
+    /// so that the types cannot select one of them. Java, C#, and C++ then
+    /// select the exact overload. In Java a parameter of the type `Object`
+    /// takes each argument, and the method without a rest parameter comes
+    /// first, thus the types of the other overloads have no effect there.
+    fn exact_overload(&self, file: usize, position: usize, candidates: &[Id]) -> Option<Id> {
+        let family = self.family(file);
+        if candidates.len() < 2 || !matches!(family, Family::Java | Family::CSharp | Family::C) {
+            return None;
+        }
+        let site = &self.files[file].reference_facts[position];
+        let count = site.arguments.len();
+        if site.arguments.contains(&Argument::Named) {
+            return None;
+        }
+        // The call names the type arguments, or it cannot infer them. C++ has
+        // the type parameters of a function template in a different node.
+        if site.typed && family == Family::C {
+            return None;
+        }
+        let is_exact = |id: &Id| self.is_exact(*id, count);
+        let mut exact = candidates.iter().copied().filter(is_exact);
+        let (exact, None) = (exact.next()?, exact.next()) else {
+            return None;
+        };
+        if family == Family::CSharp && !self.can_infer(exact, site.typed) {
+            return None;
+        }
+        if !self.can_reach(file, position, exact) {
+            return None;
+        }
+        let types = self.facts(exact).parameter_types.as_ref()?;
+        let takes_all = |at: usize| family == Family::Java && types[at] == "Object";
+        let agrees = |other: &Id| {
+            let facts = self.facts(*other);
+            let Some((parameters, (_, maximum))) = facts.parameter_types.as_ref().zip(facts.arity)
+            else {
+                return false;
+            };
+            if self.symbol(*other).name != self.symbol(exact).name || !self.accepts(*other, count) {
+                return false;
+            }
+            let rest = parameters.last().and_then(|last| last.strip_suffix("..."));
+            match (family, maximum, rest) {
+                // C++ has no rule that prefers a function without a default
+                // value or without a C ellipsis. Only a parameter pack is last.
+                (Family::C, Some(_), _) | (_, None, None) => return false,
+                _ => {}
+            }
+            let fixed = parameters.len() - usize::from(rest.is_some());
+            // C# declares the array: `params int[] rest`.
+            let element = rest.and_then(|rest| match family {
+                Family::CSharp => rest.strip_suffix("[]"),
+                _ => Some(rest),
+            });
+            // One argument at the place of the rest can be the array itself.
+            if rest.is_some() && count == fixed + 1 && family != Family::C {
+                let known = self.known_type(file, site, &site.arguments[fixed]);
+                let is_element = known.is_some_and(|known| match takes_all(fixed) {
+                    true => !known.ends_with(']'),
+                    false => Some(known.as_str()) == element,
+                });
+                if !is_element {
+                    return false;
+                }
+            }
+            (0..count).all(|at| {
+                let other = match at < fixed {
+                    true => Some(parameters[at].as_str()),
+                    false => element,
+                };
+                let agrees = |other: &str| value_type(other) == value_type(&types[at]);
+                takes_all(at) || other.is_some_and(agrees)
+            })
+        };
+        let mut others = candidates.iter().filter(|id| **id != exact);
+        others.all(agrees).then_some(exact)
+    }
+
+    /// Tells if the place of a reference can use the method `id`. Java and C#
+    /// do not select a method that the place cannot use. In C++ the access
+    /// has no effect on the selection. The answer is `false` when the modifiers
+    /// of a `protected` or an `internal` method do not give it.
+    fn can_reach(&self, file: usize, position: usize, id: Id) -> bool {
+        let family = self.family(file);
+        let symbol = self.symbol(id);
+        if family == Family::C || symbol.exported == super::model::Exported::Exported {
+            return true;
+        }
+        let container = self.containers(id);
+        let owner = self.files[file].reference_facts[position].owner;
+        let around = owner.map(|owner| {
+            let owner = (file, owner);
+            let mut path = self.containers(owner);
+            if is_container(self.symbol(owner)) {
+                path.push(self.symbol(owner).name.as_str());
+            }
+            path
+        });
+        // A private member of Java belongs to the full type at the top of the
+        // file, and a private member of C# belongs to its type.
+        let shared = match family {
+            Family::Java if file != id.0 => 0,
+            Family::Java => 1,
+            _ => container.len(),
+        };
+        let is_inside = |path: Vec<&str>| {
+            shared > 0 && path.len() >= shared && path[..shared] == container[..shared]
+        };
+        if around.is_some_and(is_inside) {
+            return true;
+        }
+        let modifiers: Vec<&str> = symbol
+            .signature
+            .split(|character: char| !is_name_character(character))
+            .take_while(|word| *word != symbol.name)
+            .collect();
+        let has = |word: &str| modifiers.contains(&word);
+        let files = [file, id.0].map(|file| &self.files[file]);
+        let one_package = match family {
+            Family::Java => directory(&files[0].file) == directory(&files[1].file),
+            _ => files[0].csharp_project == files[1].csharp_project,
+        };
+        let parent = self.facts(id).parent.map(|parent| (id.0, parent));
+        let in_interface =
+            parent.is_some_and(|parent| self.symbol(parent).kind == SymbolKind::Interface);
+        if has("public") || (in_interface && !has("private")) {
+            return true;
+        }
+        let is_private = has("private") || (family == Family::CSharp && !has("internal"));
+        one_package && !is_private
+    }
+
+    /// Tells if C# can call the method with or without type arguments. A call
+    /// without them must find each type parameter in the types of the parameters.
+    fn can_infer(&self, id: Id, typed: bool) -> bool {
+        let facts = self.facts(id);
+        if typed || facts.type_parameters.is_empty() {
+            return typed != facts.type_parameters.is_empty();
+        }
+        let types = facts.parameter_types.as_deref().unwrap_or_default();
+        facts.type_parameters.iter().all(|parameter| {
+            types.iter().any(|text| {
+                let mut words = text.split(|character: char| !is_name_character(character));
+                words.any(|word| word == parameter)
+            })
+        })
+    }
+
+    /// The type of an argument that is a literal or a local name with a
+    /// declared type, without white space.
+    fn known_type(
+        &self,
+        file: usize,
+        site: &ReferenceFacts,
+        argument: &Argument,
+    ) -> Option<String> {
+        let known = match argument {
+            Argument::Literal(name) => name.clone(),
+            Argument::Name(name) => {
+                let chain = self.chain(file, site.owner);
+                let local = self.local(&chain, file, name, Some(site.start_byte))?;
+                local.name.type_name.clone()?
+            }
+            Argument::Named | Argument::Other => return None,
+        };
+        let known: String = known.split_whitespace().collect();
+        (known != "var").then_some(known)
     }
 
     fn resolve(&self, file: usize, position: usize, depth: usize) -> Outcome {
@@ -4892,7 +5200,10 @@ impl<'a> Resolver<'a> {
         let selects = outcome.status == Status::Ambiguous
             && !matches!(outcome.basis, Some(Basis::NameOnly | Basis::Implementation));
         if selects {
-            if let Some(only) = self.overload(file, position, &outcome.candidates) {
+            let only = self
+                .exact_overload(file, position, &outcome.candidates)
+                .or_else(|| self.overload(file, position, &outcome.candidates));
+            if let Some(only) = only {
                 outcome.status = Status::UniqueCandidate;
                 outcome.candidates = vec![only];
             }
@@ -5112,6 +5423,22 @@ impl<'a> Resolver<'a> {
         Outcome::none(Status::Unresolved)
     }
 
+    /// Tells if a call names a type parameter where a type stands, as `T` in
+    /// `T::make()` and in C# `new T()`. In TypeScript and Python, a value with
+    /// the name is not the type parameter.
+    fn names_type_parameter(&self, file: usize, reference: &Reference, at: usize) -> bool {
+        let typed = matches!(
+            self.family(file),
+            Family::Java | Family::CSharp | Family::C | Family::Go | Family::Rust
+        );
+        let name = match (&reference.receiver, &reference.qualifier) {
+            (None, Some(qualifier)) => qualifier.split("::").next().unwrap_or_default(),
+            (None, None) if reference.kind == ReferenceKind::Construct => &reference.name,
+            _ => return false,
+        };
+        typed && self.is_type_parameter(file, name, at)
+    }
+
     /// Resolves one reference by the rules. `site` has the facts of the reference.
     fn resolve_site(
         &self,
@@ -5126,6 +5453,9 @@ impl<'a> Resolver<'a> {
         let chain = self.chain(file, site.owner);
         let name = reference.name.as_str();
         let arity = reference.arity;
+        if self.names_type_parameter(file, reference, site.start_byte) {
+            return Outcome::none(Status::Unresolved);
+        }
         if reference.kind == ReferenceKind::Construct {
             // PHP `new self` and `new static` make an object of the enclosing class.
             let types = if ["self", "static"].contains(&name) {
@@ -5235,7 +5565,7 @@ impl<'a> Resolver<'a> {
                     _ if site.receiver_type.is_some() => site
                         .receiver_type
                         .as_deref()
-                        .map(|text| self.types_of_text(text, file, false)),
+                        .map(|text| self.declared_types(text, file, site.start_byte, false)),
                     Some(call) => self.result_types(file, call, depth + 1),
                     // `values[i]` is one element of a declared slice, array,
                     // or list. A map gives no type.
@@ -5320,6 +5650,51 @@ impl<'a> Resolver<'a> {
             },
         }
     }
+}
+
+/// Tells if Java cannot convert a value of the type `known` to a parameter of
+/// the type `parameter`. The answer is `false` when the names do not tell it.
+fn cannot_convert(known: &str, parameter: &str) -> bool {
+    const PRIMITIVES: &[&str] = &[
+        "boolean", "byte", "char", "double", "float", "int", "long", "short",
+    ];
+    let is_primitive = |name: &str| PRIMITIVES.contains(&name);
+    match (known, parameter) {
+        ("String", other) => is_primitive(other),
+        (other, "String") => is_primitive(other),
+        ("boolean", other) | (other, "boolean") => is_primitive(other) && known != parameter,
+        _ => false,
+    }
+}
+
+/// A character that can be in a name.
+fn is_name_character(character: char) -> bool {
+    character.is_alphanumeric() || character == '_'
+}
+
+/// The name and the type arguments of a generic type, as `Entry` and `Handle`
+/// of `&mut Entry<'a, Handle>` and of Go `*Entry[Handle]`. A lifetime is not a
+/// type argument.
+fn type_arguments(text: &str) -> Option<(String, Vec<&str>)> {
+    let text = text.trim_end_matches(|character: char| {
+        character.is_whitespace() || ['*', '&', '?'].contains(&character)
+    });
+    let text = text.trim_start_matches(['*', '&']);
+    let (open, close) = match text.ends_with(']') {
+        true => ('[', ']'),
+        false => ('<', '>'),
+    };
+    let (generic, arguments) = text.split_once(open)?;
+    let arguments = arguments.strip_suffix(close)?;
+    // The mark of a function type is not the end of a list.
+    if generic.trim().is_empty() || arguments.contains("->") || arguments.contains("=>") {
+        return None;
+    }
+    let arguments = split_list(arguments)
+        .into_iter()
+        .filter(|argument| !argument.starts_with('\''))
+        .collect();
+    Some((split_type(generic).1, arguments))
 }
 
 /// The type of an argument that a parameter of the type `text` takes. A C++
@@ -6184,6 +6559,8 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod binding_tests;
+#[cfg(test)]
+mod static_tests;
 
 #[cfg(test)]
 mod false_edge_tests {
