@@ -52,6 +52,7 @@ use super::{Context, Draft, EntryBasis, EntryKind, GuardsUnknownReason, Route};
 use crate::core::{is_test_file, Language};
 use crate::index::extract::FileSymbols;
 use crate::index::model::{ImportKind, ImportTarget, ResolutionStatus, Span, Symbol, SymbolKind};
+use crate::index::security::syntax::{first_item, items};
 
 /// The names of the methods that can be route methods of a router type.
 const ROUTE_METHODS: [&str; 15] = [
@@ -305,6 +306,14 @@ impl Prefix {
 /// The text in place of the part of a path that the walk cannot read.
 const UNRESOLVED_PREFIX: &str = "<unresolved>";
 
+/// The path of a route when the walk cannot read the place of its router.
+pub(super) fn unresolved_path(path: &str) -> String {
+    match path {
+        "/" => UNRESOLVED_PREFIX.to_string(),
+        _ => format!("{UNRESOLVED_PREFIX}{path}"),
+    }
+}
+
 struct RouterType {
     inner: Inner,
     methods: HashMap<String, Shape>,
@@ -492,22 +501,17 @@ fn field_kind(file: &FileSymbols, text: &str) -> FieldKind {
     FieldKind::Other
 }
 
-fn named_children(node: Node<'_>) -> Vec<Node<'_>> {
-    let mut cursor = node.walk();
-    node.named_children(&mut cursor).collect()
-}
-
 /// The arguments of a call, in order.
 fn call_arguments(call: Node<'_>) -> Vec<Node<'_>> {
     call.child_by_field_name("arguments")
-        .map(named_children)
+        .map(items)
         .unwrap_or_default()
 }
 
 /// The names and the type texts of the parameters of a parameter list, in order.
 fn parameter_list(context: &Context<'_>, list: Option<Node<'_>>) -> Vec<(String, String)> {
     let mut found = Vec::new();
-    for declaration in list.map(named_children).unwrap_or_default() {
+    for declaration in list.map(items).unwrap_or_default() {
         if !matches!(
             declaration.kind(),
             "parameter_declaration" | "variadic_parameter_declaration"
@@ -547,10 +551,10 @@ fn file_facts(context: &Context<'_>, root: Node<'_>) -> FileFacts {
         structs: Vec::new(),
         methods: Vec::new(),
     };
-    for declaration in named_children(root) {
+    for declaration in items(root) {
         match declaration.kind() {
             "type_declaration" => {
-                for spec in named_children(declaration) {
+                for spec in items(declaration) {
                     let (Some(name), Some(kind)) = (
                         spec.child_by_field_name("name"),
                         spec.child_by_field_name("type"),
@@ -579,11 +583,11 @@ fn file_facts(context: &Context<'_>, root: Node<'_>) -> FileFacts {
 
 fn struct_fields(context: &Context<'_>, kind: Node<'_>) -> Vec<(String, FieldKind)> {
     let mut fields = Vec::new();
-    let mut pending = named_children(kind);
+    let mut pending = items(kind);
     pending.reverse();
     while let Some(node) = pending.pop() {
         if node.kind() == "field_declaration_list" {
-            let mut children = named_children(node);
+            let mut children = items(node);
             children.reverse();
             pending.extend(children);
             continue;
@@ -627,7 +631,7 @@ fn mentions(
                 found.extend(parameters.iter().copied());
             }
         }
-        pending.extend(named_children(current));
+        pending.extend(items(current));
     }
     found
 }
@@ -639,7 +643,7 @@ fn mentions_name(context: &Context<'_>, node: Node<'_>, name: &str) -> bool {
         if current.kind() == "identifier" && context.text(current) == name {
             return true;
         }
-        pending.extend(named_children(current));
+        pending.extend(items(current));
     }
     false
 }
@@ -738,11 +742,11 @@ fn method_fact(context: &Context<'_>, node: Node<'_>, directory: &str) -> Option
             "short_var_declaration" | "assignment_statement" => {
                 let left = current
                     .child_by_field_name("left")
-                    .map(named_children)
+                    .map(items)
                     .unwrap_or_default();
                 let right = current
                     .child_by_field_name("right")
-                    .map(named_children)
+                    .map(items)
                     .unwrap_or_default();
                 let all: BTreeSet<usize> = right
                     .iter()
@@ -787,7 +791,7 @@ fn method_fact(context: &Context<'_>, node: Node<'_>, directory: &str) -> Option
                     current.child_by_field_name("right"),
                 ) {
                     let value = mentions(context, right, &derived);
-                    for target in named_children(left) {
+                    for target in items(left) {
                         derived
                             .entry(context.text(target).to_string())
                             .or_default()
@@ -817,11 +821,7 @@ fn method_fact(context: &Context<'_>, node: Node<'_>, directory: &str) -> Option
                 }
             }
             "return_statement" => {
-                for value in current
-                    .named_child(0)
-                    .map(named_children)
-                    .unwrap_or_default()
-                {
+                for value in first_item(current).map(items).unwrap_or_default() {
                     let literal = if value.kind() == "unary_expression" {
                         value.child_by_field_name("operand").unwrap_or(value)
                     } else {
@@ -840,20 +840,20 @@ fn method_fact(context: &Context<'_>, node: Node<'_>, directory: &str) -> Option
                         continue;
                     }
                     let mut elements = Vec::new();
-                    for element in named_children(body) {
+                    for element in items(body) {
                         match element.kind() {
                             "literal_element" => {
-                                let value = element.named_child(0).unwrap_or(element);
+                                let value = first_item(element).unwrap_or(element);
                                 elements.push((
                                     None,
                                     argument_fact(context, value, &derived, receiver),
                                 ));
                             }
                             "keyed_element" => {
-                                let parts = named_children(element);
+                                let parts = items(element);
                                 if let [key, value] = parts.as_slice() {
-                                    let key = key.named_child(0).unwrap_or(*key);
-                                    let value = value.named_child(0).unwrap_or(*value);
+                                    let key = first_item(*key).unwrap_or(*key);
+                                    let value = first_item(*value).unwrap_or(*value);
                                     elements.push((
                                         Some(context.text(key).to_string()),
                                         argument_fact(context, value, &derived, receiver),
@@ -894,7 +894,7 @@ fn method_fact(context: &Context<'_>, node: Node<'_>, directory: &str) -> Option
             "func_literal" => continue,
             _ => {}
         }
-        let mut children = named_children(current);
+        let mut children = items(current);
         children.reverse();
         pending.extend(children);
     }
@@ -1500,7 +1500,7 @@ impl<'w, 'c, 'a> Walker<'w, 'c, 'a> {
     }
 
     fn run(&mut self, root: Node<'a>) {
-        for declaration in named_children(root) {
+        for declaration in items(root) {
             match declaration.kind() {
                 "function_declaration" => {}
                 "method_declaration" => {
@@ -1630,13 +1630,13 @@ impl<'w, 'c, 'a> Walker<'w, 'c, 'a> {
             | "communication_case" => {
                 self.scopes.push(HashMap::new());
                 stack.push(Step::LeaveScope);
-                let mut children = named_children(node);
+                let mut children = items(node);
                 children.reverse();
                 stack.extend(children.into_iter().map(Step::Read));
                 return;
             }
             "statement_list" => {
-                let children = named_children(node);
+                let children = items(node);
                 let exits = self.context.go_exit_nodes();
                 let mut steps = Vec::with_capacity(children.len());
                 let mut opened = 0;
@@ -1668,7 +1668,7 @@ impl<'w, 'c, 'a> Walker<'w, 'c, 'a> {
                     node.children_by_field_name("name", &mut cursor).collect();
                 let values = node
                     .child_by_field_name("value")
-                    .map(named_children)
+                    .map(items)
                     .unwrap_or_default();
                 let empty_slice = values.is_empty()
                     && node
@@ -1684,7 +1684,7 @@ impl<'w, 'c, 'a> Walker<'w, 'c, 'a> {
                 }
             }
             "return_statement" => {
-                let values = node.named_child(0).map(named_children).unwrap_or_default();
+                let values = first_item(node).map(items).unwrap_or_default();
                 let mut first = None;
                 for (position, value) in values.into_iter().enumerate() {
                     let result = self.eval(value);
@@ -1711,14 +1711,14 @@ impl<'w, 'c, 'a> Walker<'w, 'c, 'a> {
                 let expression = if matches!(node.kind(), "call_expression" | "func_literal") {
                     Some(node)
                 } else {
-                    node.named_child(0)
+                    first_item(node)
                 };
                 if let Some(expression) = expression {
                     self.eval(expression);
                 }
             }
             _ => {
-                let mut children = named_children(node);
+                let mut children = items(node);
                 children.reverse();
                 stack.extend(children.into_iter().map(Step::Read));
                 return;
@@ -1731,11 +1731,11 @@ impl<'w, 'c, 'a> Walker<'w, 'c, 'a> {
     fn binding(&mut self, node: Node<'a>, define: bool) {
         let names = node
             .child_by_field_name("left")
-            .map(named_children)
+            .map(items)
             .unwrap_or_default();
         let values = node
             .child_by_field_name("right")
-            .map(named_children)
+            .map(items)
             .unwrap_or_default();
         self.bind_values(&names, &values, define);
     }
@@ -1832,7 +1832,7 @@ impl<'w, 'c, 'a> Walker<'w, 'c, 'a> {
     fn eval_inner(&mut self, node: Node<'a>) -> Option<Value> {
         match node.kind() {
             "identifier" => self.lookup(self.text(node)).flatten(),
-            "parenthesized_expression" | "variadic_argument" => self.eval(node.named_child(0)?),
+            "parenthesized_expression" | "variadic_argument" => self.eval(first_item(node)?),
             "unary_expression" => {
                 let operand = node.child_by_field_name("operand")?;
                 let value = self.eval(operand);
@@ -1853,12 +1853,11 @@ impl<'w, 'c, 'a> Walker<'w, 'c, 'a> {
                 if kind.kind() == "slice_type" {
                     let guards = node
                         .child_by_field_name("body")
-                        .map(named_children)
+                        .map(items)
                         .unwrap_or_default()
                         .into_iter()
                         .map(|element| match element.kind() {
-                            "literal_element" => element
-                                .named_child(0)
+                            "literal_element" => first_item(element)
                                 .map_or_else(Guard::unread, |value| self.guard_of(value)),
                             _ => Guard::unread(),
                         })
@@ -1886,7 +1885,7 @@ impl<'w, 'c, 'a> Walker<'w, 'c, 'a> {
                 None
             }
             _ => {
-                for child in named_children(node) {
+                for child in items(node) {
                     self.eval(child);
                 }
                 None
@@ -1899,7 +1898,7 @@ impl<'w, 'c, 'a> Walker<'w, 'c, 'a> {
         while let Some(current) = pending.pop() {
             match current.kind() {
                 "literal_value" | "literal_element" | "keyed_element" => {
-                    pending.extend(named_children(current));
+                    pending.extend(items(current));
                 }
                 _ => {
                     self.eval(current);
@@ -2127,7 +2126,7 @@ impl<'w, 'c, 'a> Walker<'w, 'c, 'a> {
                 items.push(Item::Argument(argument));
                 continue;
             }
-            let Some(inner) = argument.named_child(0) else {
+            let Some(inner) = first_item(argument) else {
                 items.push(Item::Guards(vec![Guard::unread()]));
                 continue;
             };
@@ -2170,7 +2169,7 @@ impl<'w, 'c, 'a> Walker<'w, 'c, 'a> {
                 "identifier" | "selector_expression" => return Some(self.text(node).to_string()),
                 "call_expression" => node.child_by_field_name("function")?,
                 "index_expression" => node.child_by_field_name("operand")?,
-                "parenthesized_expression" => node.named_child(0)?,
+                "parenthesized_expression" => first_item(node)?,
                 _ => return None,
             };
         }
@@ -2815,10 +2814,8 @@ impl WrapperRoutes {
                             (method, path, parameters)
                         }
                     };
-                    let path = if unresolved && path == "/" {
-                        UNRESOLVED_PREFIX.to_string()
-                    } else if unresolved {
-                        format!("{UNRESOLVED_PREFIX}{path}")
+                    let path = if unresolved {
+                        unresolved_path(&path)
                     } else {
                         path
                     };
@@ -3067,6 +3064,45 @@ func main() {
                 "chi GET /direct [mw] Home",
                 "chi GET /wrapped [reqSignIn] Home",
             ]
+        );
+    }
+
+    #[test]
+    fn a_comment_does_not_move_an_argument_or_a_value() {
+        let expected = [
+            "chi GET /direct [mw] Home",
+            "chi GET /wrapped [reqSignIn] Home",
+        ];
+        // The registration in the method of the router type.
+        let method = PROBE_ROUTER.replace(
+            "r.chiRouter.Get(pattern, h[0].(http.HandlerFunc))",
+            "r.chiRouter.Get(/* path */ pattern, /* handler */ h[0].(http.HandlerFunc))",
+        );
+        // The declaration between the parameter and the registration.
+        let taint = PROBE_ROUTER.replace(
+            "r.chiRouter.Get(pattern, h[0].(http.HandlerFunc))",
+            "path, /* c */ all := /* d */ pattern, h\n\tr.chiRouter.Get(path, all[0].(http.HandlerFunc))",
+        );
+        let one_side = PROBE_ROUTER.replace(
+            "r.chiRouter.Get(pattern, h[0].(http.HandlerFunc))",
+            "path, all := pattern, /* d */ h\n\tr.chiRouter.Get(path, all[0].(http.HandlerFunc))",
+        );
+        for router in [&method, &taint, &one_side] {
+            assert_ne!(router, PROBE_ROUTER);
+            assert_eq!(
+                routes(&[("main.go", PROBE_MAIN), ("web/router.go", router)]),
+                expected,
+                "{router}"
+            );
+        }
+        // The call of the router type, and a router that a call gives to a parameter.
+        let main = PROBE_MAIN.replace(
+            "m.Get(\"/wrapped\", reqSignIn, Home)",
+            "inner(1, /* c */ m)",
+        ) + "\nfunc inner(n int, m *web.Router) {\n\tm.Get(\"/wrapped\", /* auth */ reqSignIn, /* handler */ Home)\n}\n";
+        assert_eq!(
+            routes(&[("main.go", &main), ("web/router.go", PROBE_ROUTER)]),
+            expected
         );
     }
 

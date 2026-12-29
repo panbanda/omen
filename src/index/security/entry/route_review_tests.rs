@@ -2809,3 +2809,548 @@ fn a_method_call_on_a_local_type_that_hides_the_receiver_reaches_the_file() {
     );
     assert_all_conditional(SORT_SYNC, &source);
 }
+
+// Go: a comment is not an argument, a name, or a value.
+
+#[test]
+fn a_comment_does_not_move_the_names_and_the_values_of_a_go_declaration() {
+    for (imports, body, expected) in [
+        (
+            CHI,
+            "func main() {\n\tr, /* c */ s := /* d */ chi.NewRouter(), 1\n\tr.Get(\"/x\", first)\n\t_ = s\n}",
+            "chi GET /x first",
+        ),
+        (
+            CHI,
+            "func main() {\n\tr, s := chi.NewRouter(), /* d */ 1\n\tr.Get(\"/x\", first)\n\t_ = s\n}",
+            "chi GET /x first",
+        ),
+        (
+            CHI,
+            "var r, /* c */ s = /* d */ chi.NewRouter(), 1\n\nfunc main() {\n\tr.Get(\"/x\", first)\n}",
+            "chi GET /x first",
+        ),
+        (
+            CHI,
+            "func main() {\n\tr := (/* c */ chi.NewRouter())\n\tr.Get(\"/x\", first)\n}",
+            "chi GET /x first",
+        ),
+        (
+            CHI,
+            "func routes() chi.Router {\n\tr := chi.NewRouter()\n\treturn r, /* c */ nil\n}\n\nfunc main() {\n\tr := chi.NewRouter()\n\tr.Get(\"/x\", first)\n}",
+            "chi GET /x first",
+        ),
+        (
+            "",
+            "func main() {\n\tm, /* c */ s := /* d */ http.NewServeMux(), 1\n\tm.HandleFunc(\"/x\", first)\n\t_ = s\n}",
+            "net/http ANY /x first",
+        ),
+        (
+            "",
+            "func main() {\n\tm, s := http.NewServeMux(), /* d */ 1\n\tm.HandleFunc(\"/x\", first)\n\t_ = s\n}",
+            "net/http ANY /x first",
+        ),
+        (
+            "",
+            "var m, s = http.NewServeMux(), /* d */ 1\n\nfunc main() {\n\tm.HandleFunc(\"/x\", first)\n}",
+            "net/http ANY /x first",
+        ),
+    ] {
+        assert_eq!(go_rows(imports, body), [expected], "{body}");
+    }
+}
+
+#[test]
+fn a_comment_does_not_move_the_arguments_of_a_go_factory_use() {
+    // The call of the factory in the other file is the second value.
+    let factory = go(
+        CHI,
+        "func newAPI() *chi.Mux {\n\tr := chi.NewRouter()\n\tr.Get(\"/x\", first)\n\treturn r\n}",
+    );
+    let main = "package p\n\nimport \"net/http\"\n\nfunc main() {\n\tn, r := 1, /* c */ newAPI()\n\t_ = n\n\thttp.ListenAndServe(\":80\", r)\n}\n";
+    assert_eq!(
+        http_rows(Language::Go, &[("a.go", &factory), ("main.go", main)]),
+        ["chi GET /x first"]
+    );
+}
+
+// Go: a factory whose router a call mounts, or whose router omen cannot place.
+
+fn unresolved_rows(files: &[(&str, &str)]) -> Vec<String> {
+    let found = entries(Language::Go, files);
+    for entry in &found {
+        let path = entry.route.as_ref().map_or("-", |route| route.path_text());
+        let reason = entry.guards_unknown_reason;
+        assert_eq!(
+            path.starts_with("<unresolved>"),
+            reason == Some(GuardsUnknownReason::UnresolvedRouter),
+            "{path}: {reason:?}"
+        );
+    }
+    http_rows(Language::Go, files)
+}
+
+const NEW_API: &str =
+    "func newAPI() *chi.Mux {\n\tr := chi.NewRouter()\n\tr.Get(\"/in\", first)\n\treturn r\n}";
+
+fn factory_rows(body: &str) -> Vec<String> {
+    let source = go(CHI, &format!("{NEW_API}\n\n{body}"));
+    unresolved_rows(&[("main.go", &source)])
+}
+
+#[test]
+fn the_routes_of_a_chi_factory_that_one_call_mounts_have_the_path_of_the_mount() {
+    for body in [
+        "func main() {\n\tapi := newAPI()\n\troot := chi.NewRouter()\n\troot.Mount(\"/api\", api)\n}",
+        "func main() {\n\troot := chi.NewRouter()\n\tapi := newAPI()\n\troot.Mount(\"/api\", (api))\n}",
+        "func main() {\n\troot := chi.NewRouter()\n\troot.Mount(\"/api\", newAPI())\n}",
+        "func main() {\n\troot := chi.NewRouter()\n\troot.Mount(\"/api\", /* api */ newAPI())\n}",
+        "func main() {\n\troot := chi.NewRouter()\n\troot.Route(\"/api\", func(s chi.Router) {\n\t\ts.Mount(\"/\", newAPI())\n\t})\n}",
+        "func newRoot() *chi.Mux {\n\tr := chi.NewRouter()\n\tr.Mount(\"/api\", newAPI())\n\treturn r\n}",
+        // `docs` can add a route only when it runs, and it returns.
+        "func main() {\n\troot := chi.NewRouter()\n\troot.Mount(\"/api\", newAPI())\n\tif os.Getenv(\"DOCS\") != \"\" {\n\t\tdocs.Write(root)\n\t\treturn\n\t}\n}",
+    ] {
+        assert_eq!(factory_rows(body), ["chi GET /api/in first"], "{body}");
+    }
+    // A chain of mounts, with the functions in the order of the calls and in the other order.
+    let version = "func newVersion() *chi.Mux {\n\tr := chi.NewRouter()\n\tr.Mount(\"/v1\", newAPI())\n\tr.Get(\"/v\", second)\n\treturn r\n}";
+    let main = "func main() {\n\troot := chi.NewRouter()\n\troot.Mount(\"/api\", newVersion())\n}";
+    for body in [
+        format!("{version}\n\n{main}"),
+        format!("{main}\n\n{version}"),
+    ] {
+        assert_eq!(
+            factory_rows(&body),
+            ["chi GET /api/v second", "chi GET /api/v1/in first"],
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn the_routes_of_a_mounted_chi_factory_have_the_guards_of_each_router() {
+    let source = go(
+        CHI,
+        "func log(next http.Handler) http.Handler { return next }\n\nfunc newAPI() *chi.Mux {\n\tr := chi.NewRouter()\n\tr.Use(auth)\n\tr.Get(\"/in\", first)\n\treturn r\n}\n\nfunc main() {\n\troot := chi.NewRouter()\n\troot.Use(log)\n\tapi := newAPI()\n\tapi.Get(\"/own\", second)\n\troot.Mount(\"/api\", api)\n\tapi.Group(func(g chi.Router) {\n\t\tg.Get(\"/late\", third)\n\t})\n}",
+    );
+    let found = entries(Language::Go, &[("main.go", &source)]);
+    let mut rows: Vec<String> = found
+        .iter()
+        .filter(|entry| entry.route.is_some())
+        .map(|entry| {
+            format!(
+                "{} {:?} {}",
+                row(entry),
+                entry.guards,
+                entry.guards_complete
+            )
+        })
+        .collect();
+    rows.sort();
+    assert_eq!(
+        rows,
+        [
+            "chi GET /api/in first [\"log\", \"auth\"] true",
+            "chi GET /api/late third [\"log\", \"auth\"] true",
+            "chi GET /api/own second [\"log\", \"auth\"] true",
+        ]
+    );
+}
+
+#[test]
+fn a_mounted_factory_and_its_caller_keep_two_routes_with_one_key() {
+    // The walk trusts the order of two registrations only in one function body.
+    assert_eq!(
+        factory_rows("func main() {\n\troot := chi.NewRouter()\n\tapi := newAPI()\n\tapi.Get(\"/in\", second)\n\troot.Mount(\"/api\", api)\n}"),
+        ["chi GET /api/in first", "chi GET /api/in second"]
+    );
+}
+
+#[test]
+fn the_routes_of_a_factory_with_more_than_one_place_have_no_resolved_path() {
+    for body in [
+        // Two calls, two mounts, and a mount and a server.
+        "func main() {\n\troot := chi.NewRouter()\n\troot.Mount(\"/v1\", newAPI())\n\troot.Mount(\"/v2\", newAPI())\n}",
+        "func main() {\n\troot := chi.NewRouter()\n\tapi := newAPI()\n\troot.Mount(\"/v1\", api)\n\troot.Mount(\"/v2\", api)\n}",
+        "func main() {\n\troot := chi.NewRouter()\n\troot.Mount(\"/v1\", newAPI())\n\thttp.ListenAndServe(\":80\", newAPI())\n}",
+        "func main() {\n\troot := chi.NewRouter()\n\tapi := newAPI()\n\troot.Mount(\"/v1\", api)\n\thold(api)\n}\n\nfunc hold(h http.Handler) {}",
+        // The parent or the prefix is not known.
+        "func mount(root chi.Router) {\n\troot.Mount(\"/api\", newAPI())\n}\n\nfunc main() { mount(chi.NewRouter()) }",
+        "func main() {\n\troot := chi.NewRouter()\n\troot.Mount(prefix(), newAPI())\n}\n\nfunc prefix() string { return \"/x\" }",
+        "func main() {\n\troot := chi.NewRouter()\n\troot.Mount(\"/api\", newAPI())\n\tadd(root)\n}\n\nfunc add(r chi.Router) {}",
+        "func main() {\n\troot := other()\n\troot.Mount(\"/api\", newAPI())\n}\n\nfunc other() interface{ Mount(string, http.Handler) } { return nil }",
+        "func main() {\n\thttp.Handle(\"/\", newAPI())\n}",
+        "func main() {\n\tapi := newAPI()\n\thttp.HandleFunc(\"/\", api.ServeHTTP)\n}",
+        "func main() {\n\tmake := newAPI\n\troot := chi.NewRouter()\n\troot.Mount(\"/api\", make())\n}",
+        "func wrap() http.Handler { return newAPI() }",
+    ] {
+        let rows = factory_rows(body);
+        assert!(
+            rows.contains(&"chi GET <unresolved>/in first".to_string()),
+            "{body}: {rows:?}"
+        );
+        assert!(!rows.contains(&"chi GET /in first".to_string()), "{body}: {rows:?}");
+    }
+}
+
+#[test]
+fn a_mount_in_another_file_gives_the_routes_of_the_factory_without_a_resolved_path() {
+    let api = go(CHI, NEW_API);
+    let main = "package p\n\nimport \"github.com/go-chi/chi/v5\"\n\nfunc main() {\n\troot := chi.NewRouter()\n\troot.Mount(\"/api\", newAPI())\n}\n";
+    assert_eq!(
+        unresolved_rows(&[("api.go", &api), ("main.go", main)]),
+        ["chi GET <unresolved>/in first"]
+    );
+    // One mount in the file of the factory and one in another file.
+    let both = go(
+        CHI,
+        &format!("{NEW_API}\n\nfunc local() {{\n\troot := chi.NewRouter()\n\troot.Mount(\"/local\", newAPI())\n}}"),
+    );
+    assert_eq!(
+        unresolved_rows(&[("api.go", &both), ("main.go", main)]),
+        ["chi GET <unresolved>/in first"]
+    );
+}
+
+#[test]
+fn a_factory_of_each_library_that_omen_cannot_place_gives_its_routes() {
+    for (imports, body, expected) in [
+        (
+            ECHO,
+            "func newAPI() *echo.Echo {\n\te := echo.New()\n\te.GET(\"/in\", nil)\n\treturn e\n}\n\nfunc main() { hold(newAPI()) }\n\nfunc hold(any) {}",
+            "echo GET <unresolved>/in -",
+        ),
+        (
+            GIN,
+            "func newAPI() *gin.Engine {\n\tg := gin.New()\n\tg.GET(\"/in\", nil)\n\treturn g\n}\n\nfunc main() { hold(newAPI()) }\n\nfunc hold(any) {}",
+            "gin GET <unresolved>/in -",
+        ),
+        (
+            MUX,
+            "func newAPI() *mux.Router {\n\tr := mux.NewRouter()\n\tr.HandleFunc(\"/in\", first)\n\treturn r\n}\n\nfunc main() { hold(newAPI()) }\n\nfunc hold(any) {}",
+            "gorilla/mux ANY <unresolved>/in first",
+        ),
+        (
+            CHI,
+            "func newAPI() *chi.Mux {\n\tr := chi.NewRouter()\n\tr.Get(\"/in\", first)\n\treturn r\n}\n\nfunc main() { hold(newAPI()) }\n\nfunc hold(any) {}",
+            "chi GET <unresolved>/in first",
+        ),
+    ] {
+        let source = go(imports, body);
+        assert_eq!(unresolved_rows(&[("main.go", &source)]), [expected]);
+    }
+}
+
+#[test]
+fn a_chi_factory_that_returns_a_sub_router_gives_its_routes_and_the_routes_of_the_caller() {
+    let main = "func main() {\n\ta := outer()\n\ta.Get(\"/r\", first)\n}";
+    for outer in [
+        "func outer() chi.Router {\n\tr := chi.NewRouter()\n\treturn r.Route(\"/sub\", func(s chi.Router) {\n\t\ts.Get(\"/in\", first)\n\t})\n}",
+        "func outer() chi.Router {\n\tr := inner()\n\treturn r.Route(\"/sub\", func(s chi.Router) {\n\t\ts.Get(\"/in\", first)\n\t})\n}\n\nfunc inner() chi.Router {\n\treturn chi.NewRouter()\n}",
+        "func outer() chi.Router {\n\tr := chi.NewRouter()\n\ts := chi.NewRouter()\n\ts.Get(\"/in\", first)\n\tr.Mount(\"/sub\", s)\n\treturn s\n}",
+        "func outer() chi.Router {\n\tr := chi.NewRouter()\n\treturn r.Route(\"/sub\", func(s chi.Router) {\n\t\ts.Get(\"/in\", first)\n\t}).With(auth)\n}",
+    ] {
+        for body in [format!("{outer}\n\n{main}"), format!("{main}\n\n{outer}")] {
+            let source = go(CHI, &body);
+            assert_eq!(
+                unresolved_rows(&[("main.go", &source)]),
+                [
+                    "chi GET <unresolved>/in first",
+                    "chi GET <unresolved>/r first"
+                ],
+                "{body}"
+            );
+        }
+    }
+    // The factory has no route of its own.
+    let source = go(CHI, &format!("func outer() chi.Router {{\n\tr := chi.NewRouter()\n\treturn r.Route(\"/sub\", func(s chi.Router) {{}})\n}}\n\n{main}"));
+    assert_eq!(
+        unresolved_rows(&[("main.go", &source)]),
+        ["chi GET <unresolved>/r first"]
+    );
+}
+
+#[test]
+fn a_chi_sub_router_that_a_factory_returns_does_not_have_the_guards_of_its_parent() {
+    // `Route` gives the sub-router, which does not run the middleware of `r`.
+    let source = go(CHI, "func log(next http.Handler) http.Handler { return next }\n\nfunc outer() chi.Router {\n\tr := chi.NewRouter()\n\tr.Use(log)\n\treturn r.Route(\"/sub\", func(s chi.Router) {\n\t\ts.Use(auth)\n\t\ts.Get(\"/in\", first)\n\t})\n}\n\nfunc main() {\n\ta := outer()\n\ta.Get(\"/r\", first)\n}");
+    let found: Vec<EntryPoint> = entries(Language::Go, &[("main.go", &source)])
+        .into_iter()
+        .filter(|entry| entry.route.is_some())
+        .collect();
+    assert_eq!(found.len(), 2);
+    for entry in found {
+        assert_eq!(entry.guards, ["auth"], "{}", row(&entry));
+        assert!(!entry.guards_complete);
+    }
+}
+
+/// `count` factories, each of which returns the router of the next one, and a caller that
+/// registers `/x` on the router of the first. `step` is the body of a factory, with `NEXT` in
+/// place of the call of the next one.
+fn factory_chain(count: usize, step: &str, last: &str) -> String {
+    let mut body = String::from("func main() {\n\ta := f0()\n\ta.Get(\"/x\", first)\n}\n\n");
+    for index in 0..count {
+        let step = step.replace("NEXT", &format!("f{}()", index + 1));
+        writeln!(body, "func f{index}() chi.Router {{\n{step}\n}}\n").unwrap();
+    }
+    writeln!(body, "func f{count}() chi.Router {{\n{last}\n}}").unwrap();
+    body
+}
+
+#[test]
+fn a_chain_of_chi_factories_of_any_length_gives_the_route_of_the_caller() {
+    for count in [998, 999, 1_000, 2_500] {
+        for (step, last) in [
+            (
+                "\tr := NEXT\n\treturn r",
+                "\tr := chi.NewRouter()\n\treturn r",
+            ),
+            ("\treturn (NEXT)", "\treturn chi.NewRouter()"),
+        ] {
+            let body = factory_chain(count, step, last);
+            assert_eq!(go_rows(CHI, &body), ["chi GET /x first"], "{count} {step}");
+        }
+    }
+    // The guard of the last factory reaches the caller.
+    let body = factory_chain(
+        1_500,
+        "\treturn NEXT",
+        "\tr := chi.NewRouter()\n\tr.Use(auth)\n\treturn r",
+    );
+    let entry = only_rows(CHI, &body)
+        .into_iter()
+        .find(|entry| entry.framework == "chi")
+        .expect("the route of the caller");
+    assert_eq!(row(&entry), "chi GET /x first");
+    assert_eq!(entry.guards, ["auth"]);
+    assert!(entry.guards_complete);
+}
+
+#[test]
+fn a_cycle_of_factories_gives_no_router_at_each_length() {
+    // Each factory calls the next one, and the last one calls the first one or a factory in the
+    // middle. No call returns, so no route exists.
+    for count in [2, 1_100, 2_500] {
+        for back in [0, count / 2] {
+            let last = format!("\treturn f{back}()");
+            let body = factory_chain(count, "\tr := NEXT\n\treturn r", &last);
+            assert_eq!(go_rows(CHI, &body), Vec::<String>::new(), "{count} {back}");
+        }
+    }
+}
+
+#[test]
+fn a_long_chain_of_parentheses_or_method_calls_gives_its_route() {
+    let count = 1_500;
+    let nested = format!(
+        "func main() {{\n\tr := {}chi.NewRouter(){}\n\tr.Get(\"/x\", first)\n}}",
+        "(".repeat(count),
+        ")".repeat(count)
+    );
+    assert_eq!(go_rows(CHI, &nested), ["chi GET /x first"]);
+    let with = format!(
+        "func main() {{\n\tr := chi.NewRouter()\n\tr{}.Get(\"/x\", first)\n}}",
+        ".With()".repeat(count)
+    );
+    assert_eq!(go_rows(CHI, &with), ["chi GET /x first"]);
+    let mux = format!(
+        "func main() {{\n\tr := mux.NewRouter()\n\ts := r{}\n\ts.HandleFunc(\"/x\", first)\n}}",
+        ".PathPrefix(\"/a\").Subrouter()".repeat(count)
+    );
+    assert_eq!(
+        go_rows(MUX, &mux),
+        [format!("gorilla/mux ANY {}/x first", "/a".repeat(count))]
+    );
+}
+
+#[test]
+#[ignore = "timing: run in release"]
+fn timing_a_chain_of_chi_factories_costs_linear_time() {
+    assert_scales_linearly("chain of factories", 2_000, |size| {
+        let body = factory_chain(size, "\tr := NEXT\n\treturn r", "\treturn chi.NewRouter()");
+        search_time(Language::Go, "main.go", &go(CHI, &body))
+    });
+}
+
+#[test]
+#[ignore = "timing: run in release"]
+fn timing_a_chain_of_factories_that_each_add_a_prefix_costs_linear_time() {
+    assert_scales_linearly("chain of prefixes", 2_000, |size| {
+        let mut body = String::new();
+        for index in 0..size {
+            writeln!(
+                body,
+                "func f{index}() *gin.RouterGroup {{\n\treturn f{}().Group(\"/a\")\n}}\n",
+                index + 1
+            )
+            .unwrap();
+        }
+        writeln!(
+            body,
+            "func f{size}() *gin.RouterGroup {{\n\treturn gin.New().Group(\"/a\")\n}}"
+        )
+        .unwrap();
+        search_time(Language::Go, "main.go", &go(GIN, &body))
+    });
+}
+
+#[test]
+#[ignore = "timing: run in release"]
+fn timing_a_chain_of_mounted_factories_costs_linear_time() {
+    assert_scales_linearly("chain of mounted factories", 2_000, |size| {
+        let mut body = String::new();
+        for index in 0..size {
+            writeln!(
+                body,
+                "func f{index}() chi.Router {{\n\tr := chi.NewRouter()\n\tr.Mount(\"/\", f{}())\n\treturn r\n}}\n",
+                index + 1
+            )
+            .unwrap();
+        }
+        writeln!(
+            body,
+            "func f{size}() chi.Router {{\n\tr := chi.NewRouter()\n\tr.Get(\"/x\", first)\n\treturn r\n}}"
+        )
+        .unwrap();
+        search_time(Language::Go, "main.go", &go(CHI, &body))
+    });
+}
+
+// Go: a `defer` in a handler literal runs at the time of a request.
+
+/// The guard state of the route `/home` of `setup`, with a guard that a function of the file
+/// adds.
+fn assert_state_with_literal(imports: &str, make: &str, literal: &str, home: &str, complete: bool) {
+    let body = format!("var app = {make}\n\nfunc done() func() {{ return func() {{}} }}\n\nfunc main() {{\n\tsetup()\n\tapp.Use(auth)\n\t{home}\n}}\n\nfunc setup() {{\n\t{literal}\n}}");
+    let found: Vec<EntryPoint> = only_rows(imports, &body)
+        .into_iter()
+        .filter(|entry| {
+            entry
+                .route
+                .as_ref()
+                .is_some_and(|route| route.path_text() == "/home")
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "{body}");
+    assert_eq!(found[0].guards, ["auth"], "{body}");
+    assert_eq!(found[0].guards_complete, complete, "{body}");
+    assert_eq!(
+        found[0].guards_unknown_reason,
+        (!complete).then_some(GuardsUnknownReason::ConditionalMiddleware),
+        "{body}"
+    );
+}
+
+const HTTP_LITERAL: &str =
+    "func(w http.ResponseWriter, req *http.Request) {\n\t\tdefer done()()\n\t\thttp.NotFound(w, req)\n\t}";
+const GIN_LITERAL: &str = "func(c *gin.Context) {\n\t\tdefer done()()\n\t\tc.Abort()\n\t}";
+const ECHO_LITERAL: &str =
+    "func(c echo.Context) error {\n\t\tdefer done()()\n\t\treturn c.NoContent(204)\n\t}";
+
+#[test]
+fn a_defer_in_a_go_handler_literal_does_not_make_the_guards_conditional() {
+    let http = |form: &str| form.replace('@', HTTP_LITERAL);
+    let gin = |form: &str| form.replace('@', GIN_LITERAL);
+    let echo = |form: &str| form.replace('@', ECHO_LITERAL);
+    let mut cases: Vec<(&str, &str, String, &str)> = Vec::new();
+    for form in [
+        "app.NotFound(@)",
+        "app.MethodNotAllowed(@)",
+        "app.Get(\"/a\", @)",
+        "app.Get(\"/a\", (@))",
+        "app.HandleFunc(\"/a\", /* c */ @)",
+        "app.MethodFunc(\"GET\", \"/a\", @)",
+        "app.Handle(\"/a\", http.HandlerFunc(@))",
+        "_ = http.HandlerFunc(@)",
+        "app.Group(func(r chi.Router) { r.Post(\"/a\", @) })",
+        "http.HandleFunc(\"/a\", @)",
+        "mux := http.NewServeMux(); mux.HandleFunc(\"/a\", @)",
+        "layer := func(next http.Handler) http.Handler { return http.HandlerFunc(@) }; _ = layer",
+    ] {
+        cases.push((
+            CHI,
+            "chi.NewRouter()",
+            http(form),
+            "app.Get(\"/home\", first)",
+        ));
+    }
+    for form in [
+        "app.GET(\"/a\", @)",
+        "app.Any(\"/a\", @)",
+        "app.Handle(\"GET\", \"/a\", @)",
+        "app.Match([]string{\"GET\"}, \"/a\", @)",
+        "app.NoRoute(@)",
+        "app.NoMethod(@)",
+        "app.GET(\"/a\", gin.WrapF(HTTP))",
+    ] {
+        let literal = gin(form).replace("HTTP", HTTP_LITERAL);
+        cases.push((GIN, "gin.New()", literal, "app.GET(\"/home\", first)"));
+    }
+    for form in [
+        "app.GET(\"/a\", @)",
+        "app.Any(\"/a\", @)",
+        "app.Add(\"GET\", \"/a\", @)",
+        "app.Match([]string{\"GET\"}, \"/a\", @)",
+        "app.RouteNotFound(\"/a\", @)",
+    ] {
+        cases.push((ECHO, "echo.New()", echo(form), "app.GET(\"/home\", first)"));
+    }
+    for form in [
+        "app.HandleFunc(\"/a\", @)",
+        "app.Path(\"/a\").HandlerFunc(@)",
+        "app.Path(\"/a\").Methods(\"GET\").Handler(http.HandlerFunc(@))",
+        "app.NotFoundHandler = http.HandlerFunc(@)",
+    ] {
+        cases.push((
+            MUX,
+            "mux.NewRouter()",
+            http(form),
+            "app.HandleFunc(\"/home\", first)",
+        ));
+    }
+    for (imports, make, literal, home) in cases {
+        assert_state_with_literal(imports, make, &literal, home, true);
+    }
+}
+
+#[test]
+fn a_defer_in_a_go_literal_that_runs_during_the_setup_keeps_the_guards_conditional() {
+    let http = |form: &str| form.replace('@', HTTP_LITERAL);
+    for form in [
+        // chi runs these literals at once.
+        "app.Route(\"/a\", func(r chi.Router) {\n\t\tdefer done()()\n\t\tr.Get(\"/b\", first)\n\t\thttp.CanonicalHeaderKey(\"a\")\n\t})".to_string(),
+        "app.Group(func(r chi.Router) {\n\t\tdefer done()()\n\t\tr.Get(\"/b\", first)\n\t\thttp.CanonicalHeaderKey(\"a\")\n\t})".to_string(),
+        // The code calls these literals.
+        http("http.HandlerFunc(@)(nil, nil)"),
+        http("http.HandlerFunc(@).ServeHTTP(nil, nil)"),
+        http("(http.HandlerFunc(@)).ServeHTTP(nil, nil)"),
+        http("@(nil, nil)"),
+        http("each(@)"),
+        // The parameters are not the parameters of a handler.
+        "app.Get(\"/a\", func(w http.ResponseWriter) {\n\t\tdefer done()()\n\t\thttp.CanonicalHeaderKey(\"a\")\n\t})".to_string(),
+        // The code of the setup after the `defer` runs during the setup.
+        http("defer done()(); app.NotFound(@); http.CanonicalHeaderKey(\"a\")"),
+    ] {
+        let body = format!("{form}\n}}\n\nfunc each(f func(http.ResponseWriter, *http.Request)) {{\n\tf(nil, nil)");
+        assert_state_with_literal(
+            CHI,
+            "chi.NewRouter()",
+            &body,
+            "app.Get(\"/home\", first)",
+            false,
+        );
+    }
+}
+
+#[test]
+fn a_router_that_a_handler_literal_makes_after_a_recovering_defer_has_a_conditional_guard() {
+    let entry = only_rows(
+        CHI,
+        "func main() {\n\thttp.HandleFunc(\"/\", func(w http.ResponseWriter, req *http.Request) {\n\t\tdefer func() { recover() }()\n\t\tr := chi.NewRouter()\n\t\tr.Use(auth)\n\t\tr.Get(\"/in\", first)\n\t\tr.ServeHTTP(w, req)\n\t})\n}",
+    )
+    .into_iter()
+    .find(|entry| entry.framework == "chi")
+    .expect("the route of the literal");
+    assert_conditional_guard(&entry);
+}

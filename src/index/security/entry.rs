@@ -4220,11 +4220,11 @@ func makeHandler(callback func(error)) http.Handler { return nil }
         assert!(!small.is_empty());
     }
 
-    /// `eval`, `call_function`, and `walk_declared` read a chain of more factories than the
-    /// limit of the evaluation.
+    /// `call_function` and `walk_declared` read a chain of more factories than the limit of the
+    /// recursion.
     #[test]
     fn go_routes_from_a_chain_of_factories_longer_than_the_limit() {
-        let count = super::go_routes::EVAL_DEPTH_LIMIT + 100;
+        let count = super::go_routes::FACTORY_DEPTH_LIMIT + 100;
         let mut body = String::new();
         for index in 0..count {
             body.push_str(&format!(
@@ -4237,6 +4237,7 @@ func makeHandler(callback func(error)) http.Handler { return nil }
         ));
         let (small, large) = go_routes_on_small_and_large_stack(go_source(&[CHI], &body));
         assert_eq!(small, large);
+        assert_eq!(small, ["chi GET /x [] list"]);
     }
     const ECHO: &str = "\"github.com/labstack/echo/v4\"";
     const MUX: &str = "\"github.com/gorilla/mux\"";
@@ -4365,7 +4366,10 @@ func subRouter() chi.Router {
         );
         assert_eq!(
             go_routes(&[("main.go", &source)]),
-            ["chi GET /inline/ [logger] show"]
+            [
+                "chi GET /inline/ [logger] show",
+                "chi GET /sub/ [logger] list"
+            ]
         );
     }
 
@@ -4931,7 +4935,7 @@ func routes() {
     }
 
     #[test]
-    fn a_call_in_another_file_that_mounts_a_factory_removes_its_routes() {
+    fn a_call_in_another_file_that_mounts_a_factory_leaves_its_path_unresolved() {
         let router = factory_file("NewRouter", "/x");
         let main = go_file(
             &[CHI],
@@ -4939,7 +4943,7 @@ func routes() {
         );
         assert_eq!(
             go_routes(&[("router.go", &router), ("main.go", &main)]),
-            Vec::<String>::new()
+            ["chi GET <unresolved>/x [] list"]
         );
     }
     #[test]
@@ -4954,7 +4958,7 @@ func routes() {
         );
         assert_eq!(
             go_routes(&[("a_main.go", &main), ("b_router.go", &router)]),
-            Vec::<String>::new()
+            ["chi GET <unresolved>/x [] list"]
         );
     }
 
@@ -4970,7 +4974,10 @@ func routes() {
         );
         assert_eq!(
             go_routes(&[("a_main.go", &main), ("b_router.go", &router)]),
-            Vec::<String>::new()
+            [
+                "chi GET <unresolved>/a [] list",
+                "chi GET <unresolved>/b [] list"
+            ]
         );
     }
 
@@ -5013,7 +5020,7 @@ func routes() {
     }
 
     #[test]
-    fn a_caller_that_adds_middleware_to_the_result_of_a_factory_blocks_its_routes() {
+    fn a_caller_that_adds_middleware_to_the_result_of_a_factory_leaves_its_routes_unresolved() {
         let source = go_source(
             &[CHI, ECHO, GIN, MUX],
             r#"func NewEcho() *echo.Echo {
@@ -5052,7 +5059,15 @@ func serve() {
 }
 "#,
         );
-        assert_eq!(go_routes(&[("main.go", &source)]), Vec::<String>::new());
+        assert_eq!(
+            go_routes(&[("main.go", &source)]),
+            [
+                "echo GET <unresolved>/e [] show",
+                "gin GET <unresolved>/g [] show",
+                "chi GET <unresolved>/c [] show",
+                "gorilla/mux ANY <unresolved>/m [] show"
+            ]
+        );
     }
 
     #[test]
@@ -5112,7 +5127,7 @@ func outside() {
         );
         assert_eq!(
             go_routes(&[("a_main.go", &main), ("b_server.go", &server)]),
-            Vec::<String>::new()
+            ["chi GET <unresolved>/x [] list"]
         );
     }
 
@@ -5280,7 +5295,7 @@ func routes() {
     }
 
     #[test]
-    fn a_wrapper_type_with_a_method_of_the_framework_gives_no_entry_for_its_factory() {
+    fn a_wrapper_type_with_a_method_of_the_framework_leaves_the_path_of_its_factory_unresolved() {
         let source = go_source(
             &[CHI],
             r#"type Server struct{ *chi.Mux }
@@ -5322,7 +5337,11 @@ func serve() {
         );
         assert_eq!(
             go_routes(&[("main.go", &source)]),
-            ["chi GET /real [] list"]
+            [
+                "chi GET <unresolved>/ghost [] list",
+                "chi GET /real [] list",
+                "chi GET <unresolved>/hidden [] list"
+            ]
         );
     }
 
@@ -5474,7 +5493,7 @@ func routes() {
     }
 
     #[test]
-    fn a_generic_wrapper_type_with_a_serve_method_gives_no_entry_for_its_factory() {
+    fn a_generic_wrapper_type_with_a_serve_method_leaves_the_path_of_its_factory_unresolved() {
         let source = go_source(
             &[CHI],
             r#"type Server[T any] struct{ *chi.Mux }
@@ -5505,7 +5524,10 @@ func serve() {
         );
         assert_eq!(
             go_routes(&[("main.go", &source)]),
-            ["chi GET /real [] list"]
+            [
+                "chi GET <unresolved>/ghost [] list",
+                "chi GET /real [] list"
+            ]
         );
     }
 
@@ -5628,7 +5650,12 @@ func serve() {
         );
         assert_eq!(
             go_routes(&[("main.go", &source)]),
-            ["chi GET /real [] list"]
+            [
+                "chi GET <unresolved>/ghost-a [] list",
+                "chi GET <unresolved>/ghost-b [] list",
+                "chi GET /real [] list",
+                "chi GET <unresolved>/ghost-c [] list"
+            ]
         );
     }
 
@@ -5647,7 +5674,11 @@ func serve() {
                 ("c/twice.go", twice),
                 ("c/again.go", twice_again),
             ]),
-            ["chi GET /real [] show"]
+            [
+                "chi GET <unresolved>/ghost [] show",
+                "chi GET /real [] show",
+                "chi GET <unresolved>/twice [] show"
+            ]
         );
     }
 
@@ -6389,7 +6420,7 @@ func main() {
         );
         assert_eq!(
             go_routes(&[("api.go", &api), ("main.go", &main)]),
-            Vec::<String>::new()
+            ["chi GET <unresolved>/x [] show"]
         );
         let mux = go_source(
             &[MUX],
@@ -6440,7 +6471,13 @@ func main() {
 }
 "#,
         );
-        assert_eq!(go_routes(&[("main.go", &twice)]), Vec::<String>::new());
+        assert_eq!(
+            go_routes(&[("main.go", &twice)]),
+            [
+                "chi GET <unresolved>/x [] show",
+                "chi GET <unresolved>/y [] list"
+            ]
+        );
     }
 
     #[test]
@@ -6907,7 +6944,7 @@ func routes() {
         timing_many_factories_with_one_name_that_are_mentioned_are_read_in_linear_time,
         600,
         5_000,
-        |_| 0,
+        |count| count,
         start = 2_400
     );
 
@@ -7327,7 +7364,8 @@ func routes() {
     );
 
     #[test]
-    fn documented_gap_a_caller_in_another_file_that_registers_on_a_factory_result_gives_no_entry() {
+    fn documented_gap_a_caller_in_another_file_that_registers_on_a_factory_result_has_no_entry_of_its_own(
+    ) {
         let router = factory_file("NewRouter", "/x");
         let main = go_file(
             &["\"net/http\"", CHI],
@@ -7335,12 +7373,12 @@ func routes() {
         );
         assert_eq!(
             go_routes(&[("router.go", &router), ("main.go", &main)]),
-            Vec::<String>::new()
+            ["chi GET <unresolved>/x [] list"]
         );
     }
 
     #[test]
-    fn a_call_in_another_file_that_passes_the_result_on_gives_no_entry() {
+    fn a_call_in_another_file_that_passes_the_result_on_leaves_the_path_unresolved() {
         let router = factory_file("NewRouter", "/x");
         let other = factory_file("OtherRouter", "/z");
         let main = go_file(
@@ -7353,7 +7391,10 @@ func routes() {
                 ("other.go", &other),
                 ("router.go", &router)
             ]),
-            Vec::<String>::new()
+            [
+                "chi GET <unresolved>/z [] list",
+                "chi GET <unresolved>/x [] list"
+            ]
         );
     }
 
@@ -7377,7 +7418,10 @@ func routes() {
                 ("b_alias.go", &alias),
                 ("c_wrapper.go", &wrapper)
             ]),
-            Vec::<String>::new()
+            [
+                "chi GET <unresolved>/x [] list",
+                "chi GET <unresolved>/y [] list"
+            ]
         );
         let served = go_file(
             &["\"net/http\"", CHI],
@@ -7394,7 +7438,7 @@ func routes() {
     }
 
     #[test]
-    fn a_mention_of_a_factory_that_is_not_a_call_blocks_its_routes() {
+    fn a_mention_of_a_factory_that_is_not_a_call_leaves_its_path_unresolved() {
         let router = factory_file("NewRouter", "/x");
         let other = factory_file("OtherRouter", "/z");
         let main = go_file(
@@ -7407,7 +7451,10 @@ func routes() {
                 ("b_router.go", &router),
                 ("c_other.go", &other)
             ]),
-            Vec::<String>::new()
+            [
+                "chi GET <unresolved>/x [] list",
+                "chi GET <unresolved>/z [] list"
+            ]
         );
     }
 
@@ -7420,7 +7467,7 @@ func routes() {
         );
         assert_eq!(
             go_routes(&[("api/router.go", &router), ("main.go", &main)]),
-            Vec::<String>::new()
+            ["chi GET <unresolved>/x [] list"]
         );
     }
 
@@ -7446,7 +7493,7 @@ func routes() {
         );
         assert_eq!(
             go_routes(&[("server.go", &server), ("main.go", &main)]),
-            Vec::<String>::new()
+            ["chi GET <unresolved>/m [] list"]
         );
     }
 
@@ -7473,11 +7520,17 @@ func never() {
 }
 "#,
         );
-        assert_eq!(go_routes(&[("main.go", &source)]), Vec::<String>::new());
+        assert_eq!(
+            go_routes(&[("main.go", &source)]),
+            [
+                "chi GET <unresolved>/root [] list",
+                "chi GET <unresolved>/extra [] show"
+            ]
+        );
     }
 
     #[test]
-    fn the_routes_of_a_factory_give_no_entry_when_a_call_attaches_the_result() {
+    fn the_routes_of_a_factory_have_no_resolved_path_when_a_call_attaches_the_result() {
         let source = go_source(
             &[CHI],
             r#"type holder struct{ router chi.Router }
@@ -7537,11 +7590,21 @@ func routes() {
 }
 "#,
         );
-        assert_eq!(go_routes(&[("main.go", &source)]), Vec::<String>::new());
+        assert_eq!(
+            go_routes(&[("main.go", &source)]),
+            [
+                "chi GET <unresolved>/a [] list",
+                "chi GET <unresolved>/b [] list",
+                "chi GET <unresolved>/c [] list",
+                "chi GET <unresolved>/d [] list",
+                "chi GET <unresolved>/e [] list",
+                "chi GET <unresolved>/f [] list"
+            ]
+        );
     }
 
     #[test]
-    fn a_factory_that_is_called_twice_gives_no_entry_when_one_call_mounts_it() {
+    fn a_factory_that_is_called_twice_has_no_resolved_path_when_one_call_mounts_it() {
         let source = go_source(
             &[CHI],
             r#"func api() chi.Router {
@@ -7558,11 +7621,17 @@ func routes() {
 }
 "#,
         );
-        assert_eq!(go_routes(&[("main.go", &source)]), Vec::<String>::new());
+        assert_eq!(
+            go_routes(&[("main.go", &source)]),
+            [
+                "chi GET <unresolved>/x [] list",
+                "chi GET <unresolved>/own [] show"
+            ]
+        );
     }
 
     #[test]
-    fn a_factory_without_a_summary_that_returns_a_router_gives_no_entry() {
+    fn a_factory_without_a_summary_that_returns_a_router_has_no_resolved_path() {
         let source = go_source(
             &[CHI],
             r#"var shared = chi.NewRouter()
@@ -7579,7 +7648,10 @@ func routes() {
 }
 "#,
         );
-        assert_eq!(go_routes(&[("main.go", &source)]), Vec::<String>::new());
+        assert_eq!(
+            go_routes(&[("main.go", &source)]),
+            ["chi GET <unresolved>/x [] list"]
+        );
     }
 
     #[test]

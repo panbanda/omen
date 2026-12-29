@@ -20,6 +20,11 @@ pub enum Predicate {
         name: &'static str,
         value: &'static str,
     },
+    /// A keyword argument or an object property has the name, and its value is a literal that
+    /// counts as true: `true`, an integer that is not zero, or a string that is not empty.
+    KeywordTrue {
+        name: &'static str,
+    },
     /// The argument at the index is one of the values, without its quotation marks.
     ArgIn {
         index: usize,
@@ -38,8 +43,14 @@ pub enum Predicate {
         index: usize,
     },
     AnyArgIn(&'static [&'static str]),
-    /// An argument is one of the values, with the case of the source.
-    AnyArgExact(&'static [&'static str]),
+    /// An argument is the option `long`, or a group of short options, such as `-sk`, that has the
+    /// option `short`. An option of `with_value` takes the rest of its group, or the next
+    /// argument when the group ends, as its value.
+    CommandOption {
+        long: &'static str,
+        short: char,
+        with_value: &'static str,
+    },
     AnyArgStartsWith(&'static [&'static str]),
     /// The loader argument is missing, or the imports resolve it to a loader that is not safe.
     /// A loader that the imports cannot resolve is not a sink.
@@ -152,6 +163,11 @@ pub enum Target {
         key: &'static str,
     },
     UnsafeBlock,
+    /// A string that a shell runs, as Ruby and PHP have between backticks. `name` is the name of
+    /// the same operation in the language. The predicate gets the string as its only argument.
+    ShellString {
+        name: &'static str,
+    },
     /// A string literal that is a token with a provider prefix.
     SecretLiteral,
 }
@@ -197,9 +213,7 @@ const ALL: &[Language] = &[
     Language::Bash,
 ];
 
-use Predicate::{
-    All, Always, AnyArgExact, AnyArgIn, AnyArgStartsWith, ArgContains, ArgIn, ArgStartsWith,
-};
+use Predicate::{All, Always, AnyArgIn, AnyArgStartsWith, ArgContains, ArgIn, ArgStartsWith};
 use SinkCategory::{
     CodeEvaluation, CommandExecution, HardcodedCredential, MemoryUnsafe, SqlStringConstruction,
     TlsVerificationDisabled, UnsafeDeserialization, UnsafeHtmlOutput, WeakCipher, WeakHash,
@@ -295,8 +309,14 @@ const fn assignment(
     }
 }
 
-const fn keyword(name: &'static str, value: &'static str) -> Predicate {
-    Predicate::Keyword { name, value }
+/// A string that a shell runs.
+const fn shell_string(languages: &'static [Language], name: &'static str) -> SinkSpec {
+    SinkSpec {
+        category: CommandExecution,
+        languages,
+        target: Target::ShellString { name },
+        predicate: command(0, 1),
+    }
 }
 
 const fn built(index: usize) -> Predicate {
@@ -317,6 +337,8 @@ const FIRST_IS_TRUE_OR_UNKNOWN: Predicate = Predicate::ArgSetting {
 
 const WEAK_DIGESTS: &[&str] = &["md5", "sha1", "sha-1", "md2", "md4"];
 const WEAK_CIPHERS: &[&str] = &["des", "rc4", "rc2", "bf", "blowfish", "arcfour"];
+/// The short options of curl that take a value.
+const CURL_OPTIONS_WITH_VALUE: &str = "AbcCdDeEFhHKmoPQrtTuUwxXyYz";
 const CURL_VERIFY: &[&str] = &["curlopt_ssl_verifypeer", "curlopt_ssl_verifyhost"];
 
 /// Each row of the table, in the order in which a sink of a category is chosen.
@@ -328,7 +350,7 @@ pub const SPECS: &[SinkSpec] = &[
         PYTHON,
         "subprocess",
         "run|call|check_call|check_output|Popen",
-        All(&[keyword("shell", "true"), command(0, 1)]),
+        All(&[Predicate::KeywordTrue { name: "shell" }, command(0, 1)]),
     ),
     path(
         CommandExecution,
@@ -419,7 +441,7 @@ pub const SPECS: &[SinkSpec] = &[
         ECMA,
         "child_process|node:child_process",
         "spawn|spawnSync|execFile|execFileSync",
-        All(&[keyword("shell", "true"), command(0, 2)]),
+        All(&[Predicate::KeywordTrue { name: "shell" }, command(0, 2)]),
     ),
     path(
         CommandExecution,
@@ -832,6 +854,7 @@ pub const SPECS: &[SinkSpec] = &[
         command(0, REST),
     ),
     path(CommandExecution, RUBY, "IO", "popen", command(0, REST)),
+    shell_string(RUBY, "%x"),
     path(CodeEvaluation, RUBY, "", "eval", Always),
     path(
         CodeEvaluation,
@@ -880,6 +903,7 @@ pub const SPECS: &[SinkSpec] = &[
         command(0, 1),
     ),
     path(CommandExecution, PHP, "", "pcntl_exec", command(0, 2)),
+    shell_string(PHP, "shell_exec"),
     path(CodeEvaluation, PHP, "", "eval|assert|create_function", Always),
     path(UnsafeDeserialization, PHP, "", "unserialize", Always),
     path(
@@ -998,7 +1022,17 @@ pub const SPECS: &[SinkSpec] = &[
         "openssl",
         AnyArgStartsWith(&["-des", "-rc4", "-rc2", "-bf"]),
     ),
-    path(TlsVerificationDisabled, BASH, "", "curl", AnyArgExact(&["-k", "--insecure"])),
+    path(
+        TlsVerificationDisabled,
+        BASH,
+        "",
+        "curl",
+        Predicate::CommandOption {
+            long: "--insecure",
+            short: 'k',
+            with_value: CURL_OPTIONS_WITH_VALUE,
+        },
+    ),
     path(
         TlsVerificationDisabled,
         BASH,
@@ -1115,6 +1149,8 @@ pub struct LanguageSyntax {
     pub property_kinds: &'static [&'static str],
     /// The node kinds of an attribute of a markup element, such as a JSX attribute.
     pub attribute_kinds: &'static [&'static str],
+    /// The node kinds of a string that a shell runs.
+    pub shell_kinds: &'static [&'static str],
     /// The node kind of a block that the language marks as unsafe.
     pub unsafe_kinds: &'static [&'static str],
     /// The modules that the language gives without an import. A callee in one of them can be written without the module.
@@ -1136,6 +1172,7 @@ pub fn syntax_of(language: Language) -> LanguageSyntax {
         assignment_kinds: &[],
         attribute_kinds: &[],
         property_kinds: &[],
+        shell_kinds: &[],
         unsafe_kinds: &[],
         implicit_modules: &[],
         global_namespace: false,
@@ -1198,12 +1235,14 @@ pub fn syntax_of(language: Language) -> LanguageSyntax {
         },
         Language::Ruby => LanguageSyntax {
             mention_kinds: &["scope_resolution"],
+            shell_kinds: &["subshell"],
             implicit_modules: &["Kernel"],
             global_namespace: true,
             ..base
         },
         Language::Php => LanguageSyntax {
             string_kinds: &["string", "encapsed_string"],
+            shell_kinds: &["shell_command_expression"],
             global_namespace: true,
             ..base
         },
