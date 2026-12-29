@@ -353,3 +353,65 @@ Each cell has hit@1, hit@5, hit@10, and MRR (all results), in this order.
 | typescript | natural_language | 7 | 0.143 / 0.571 / 0.571 / 0.310 | 0.143 / 0.571 / 0.571 / 0.333 |
 
 To reproduce, run `git cherry-pick 6896825`, and then run `cargo test --test retrieval -- --nocapture`.
+
+## Experiments D and E: the parts of identifiers, and the types
+
+We write this section before a run of either experiment on the corpus. The text
+of "Pre-registration of experiments D and E" does not change after the first
+run. The results go in a later section.
+
+### Pre-registration of experiments D and E
+
+The base is commit `ffa6e48`. The data is the retrieval corpus
+`tests/fixtures/retrieval/corpus.json`, with the ledger and the rank baseline
+of the base. We do not move a query to `retired`. We do not tune a constant
+after the first run.
+
+The reason: experiment C found 12 queries that have a part of an identifier,
+and it changed the rank of queries that the base answers. Experiment A found
+the types, and it changed the rank of functions. D and E keep the two gains
+apart from the results of the base.
+
+Experiment D, the parts of identifiers:
+
+- The search first uses the engine of the base, without a change.
+- Only when no document of the engine has a term of the query, the search fits
+  a second engine on the same documents. This engine tokenizes the documents
+  and the query with `semantic::tokenize::tokenize`. All the constants, the
+  bigrams, and the order of the results are the same.
+- The filters do not start the second engine.
+- The output has `match`: `words`, `identifier_parts`, or `null`.
+- There is no stemmer.
+
+Experiment E, the types as a separate list:
+
+- A type is a class, a struct, an interface, a trait, an enum, a type alias, or
+  a Ruby module. It has one document: the path, the container, the name, the
+  documentation comment, the declaration without the bodies of the functions
+  and of the nested types, and the names of the members that are out of the
+  declaration, such as the methods of a Rust `impl` block. The declaration has
+  the signature and the names of the members.
+- The engine for types has only the documents of types, and the engine for
+  functions has only the documents of functions. `--kind type` (MCP: `kind`)
+  selects the engine for types. The default is `function`.
+- A search for functions gives the types that agree in the key `types`, and
+  only when no function has a word of the query. `results` never has a type.
+- The search for types uses the rule of D too.
+
+The corpus gets new queries with `"kind": "type"` for each language that has
+types. An author writes them from the source files before the first run. Bash
+has no types. 24 of the 76 new queries have the text of a query of the base for
+the same language.
+
+The adoption rule for the queries of the base, for D and for E:
+
+- No query has a rank worse than its rank on the base.
+- Each negative query gives an empty `results` and no `types`, also with
+  `--kind type`.
+- `ledger_never_grows` passes against a copy of `tests/fixtures` of the base,
+  with no new accepted entry.
+- The ranks of E alone are the ranks of the base for each query of the base: E
+  does not change `results`.
+
+A gain does not pay for a loss. A new query for a type that fails goes into the
+ledger as a failure. We do not remove it, and we do not change its text.
