@@ -4,7 +4,7 @@ use super::testing::rows;
 
 /// The rows of `file` without the line and the key of the caller:
 /// `callee status basis [candidate keys]`.
-fn calls(files: &[(&str, &str)], file: &str) -> Vec<String> {
+pub(super) fn calls(files: &[(&str, &str)], file: &str) -> Vec<String> {
     rows(files, file)
         .into_iter()
         .map(|row| match row.split_once('>') {
@@ -16,7 +16,7 @@ fn calls(files: &[(&str, &str)], file: &str) -> Vec<String> {
 
 /// The certain edges of `file`: `callee -> key`, and `callee` alone for a call
 /// without one certain callee.
-fn edges(files: &[(&str, &str)], file: &str) -> Vec<String> {
+pub(super) fn edges(files: &[(&str, &str)], file: &str) -> Vec<String> {
     calls(files, file)
         .into_iter()
         .map(|row| {

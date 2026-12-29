@@ -403,6 +403,8 @@ struct Resolver<'a> {
     partial_parents: RwLock<HashMap<Id, Vec<Arc<Vec<Id>>>>>,
     /// The results of `has_external_base`.
     external_bases: RwLock<HashMap<Id, bool>>,
+    /// The results of `alias_target` for the definitions that are an alias.
+    alias_targets: RwLock<HashMap<Id, Option<Id>>>,
     /// The result of `php_spellings`.
     php_spellings: OnceLock<HashMap<String, BTreeSet<&'a str>>>,
     /// The traits of each Rust type. See `rust_traits`.
@@ -883,6 +885,7 @@ impl<'a> Resolver<'a> {
             packages: OnceLock::new(),
             partial_parents: RwLock::default(),
             external_bases: RwLock::default(),
+            alias_targets: RwLock::new(HashMap::new()),
             php_spellings: OnceLock::new(),
             rust_traits: OnceLock::new(),
             partials: OnceLock::new(),
@@ -4826,42 +4829,114 @@ impl<'a> Resolver<'a> {
     /// The method to which the definition gives a second name, or the
     /// definition itself when exactly one such method is not known.
     fn alias_target(&self, id: Id) -> Id {
-        let mut current = id;
+        // The aliases of a chain have one target, thus each one is read one time.
+        let mut chain: Vec<Id> = Vec::new();
         let mut seen = HashSet::new();
-        while let Some(alias) = &self.facts(current).alias_of {
-            let owner = self.enclosing_type(&self.chain(current.0, Some(current.1)));
-            let Some(owner) = owner.filter(|_| seen.insert(current)) else {
-                return id;
+        let mut current = id;
+        let target = loop {
+            if self.facts(current).alias_of.is_none() {
+                break Some(current);
+            }
+            if let Some(known) = self.alias_targets.read().get(&current) {
+                break *known;
+            }
+            if !seen.insert(current) {
+                break None;
+            }
+            chain.push(current);
+            match self.aliased_method(current) {
+                Some(next) => current = next,
+                None => break None,
+            }
+        };
+        let mut targets = self.alias_targets.write();
+        targets.extend(chain.into_iter().map(|alias| (alias, target)));
+        target.unwrap_or(id)
+    }
+
+    /// The one method that the alias `id` names. It can be an alias too.
+    fn aliased_method(&self, id: Id) -> Option<Id> {
+        let alias = self.facts(id).alias_of.as_ref()?;
+        let owner = self.enclosing_type(&self.chain(id.0, Some(id.1)))?;
+        let mut found: Vec<Id> = if self.family(id.0) == Family::Php {
+            let is_named = |used: &Id| {
+                let named = alias.owner.as_deref().map(|named| split_type(named).1);
+                named.is_none_or(|named| self.symbol(*used).name.eq_ignore_ascii_case(&named))
             };
-            let mut found: Vec<Id> = if self.family(id.0) == Family::Php {
-                let is_named = |used: &Id| {
-                    let named = alias.owner.as_deref().map(|named| split_type(named).1);
-                    named.is_none_or(|named| self.symbol(*used).name.eq_ignore_ascii_case(&named))
-                };
-                self.parents(owner)
-                    .into_iter()
-                    .filter(|used| self.symbol(*used).kind == SymbolKind::Trait)
-                    .filter(is_named)
-                    .flat_map(|used| self.members(used, &alias.name, 0))
-                    .collect()
-            } else {
-                // A definition after the alias is a different method, which
-                // replaces the first one.
-                let start = self.symbol(current).range.start_byte;
-                let mut found = self.members(owner, &alias.name, 0);
-                found.retain(|method| {
-                    method.0 != current.0 || self.symbol(*method).range.start_byte < start
-                });
-                found
-            };
-            found.sort_unstable();
-            found.dedup();
-            let [target] = found[..] else {
-                return id;
-            };
-            current = target;
+            self.parents(owner)
+                .into_iter()
+                .filter(|used| self.symbol(*used).kind == SymbolKind::Trait)
+                .filter(is_named)
+                .flat_map(|used| self.members(used, &alias.name, 0))
+                .collect()
+        } else {
+            self.ruby_aliased_methods(id, owner, &alias.name)
+        };
+        found.sort_unstable();
+        found.dedup();
+        match found[..] {
+            [only] => Some(only),
+            _ => None,
         }
-        current
+    }
+
+    /// The methods `name` that a Ruby alias can name. `alias` takes the method
+    /// that the class has at that statement. A later definition is a
+    /// different method, which replaces the first one.
+    fn ruby_aliased_methods(&self, id: Id, owner: Id, name: &str) -> Vec<Id> {
+        let start = self.symbol(id).range.start_byte;
+        let is_before =
+            |method: &Id| method.0 != id.0 || self.symbol(*method).range.start_byte < start;
+        let is_own = |method: &Id| {
+            self.symbol(*method).container == self.symbol(id).container
+                && self.facts(*method).container_path == self.facts(id).container_path
+        };
+        // An alias in `class << self` is a generated method of the type.
+        let is_singleton = |method: Id| {
+            let facts = self.facts(method);
+            facts.singleton || facts.generated == Some(GeneratedFor::Type)
+        };
+        let singleton = is_singleton(id);
+        let mut found = self.members(owner, name, 0);
+        found.retain(|method| is_before(method) && (singleton || !is_singleton(*method)));
+        // The class body runs from the start, thus the last definition before
+        // the alias is the method.
+        let last = found
+            .iter()
+            .filter(|method| method.0 == id.0 && is_own(method))
+            .filter(|method| is_singleton(**method) == singleton)
+            .max_by_key(|method| self.symbol(**method).range.start_byte);
+        if let Some(last) = last {
+            return vec![*last];
+        }
+        // The alias in a core class or module, as in `Kernel`, can name the
+        // method of the core.
+        let path = self.member_path(owner);
+        if path.len() == 1 && path.last().is_some_and(external::is_ruby_core_class) {
+            return Vec::new();
+        }
+        // Then each file that opens the class again, and then the parents.
+        let openers = self.ruby_constants().get(&path);
+        let openers = openers.map_or(&[][..], |ids| ids.as_slice());
+        let own: Vec<Id> = openers
+            .iter()
+            .filter(|opener| opener.0 != id.0)
+            .flat_map(|opener| self.members(*opener, name, 0))
+            .filter(|method| method.0 != id.0 && is_own(method))
+            .filter(|method| is_singleton(*method) == singleton)
+            .collect();
+        if !own.is_empty() {
+            return own;
+        }
+        if found.is_empty() {
+            for opener in openers {
+                for parent in self.parents(*opener) {
+                    found.extend(self.members(parent, name, 0));
+                }
+            }
+            found.retain(|method| singleton || !is_singleton(*method));
+        }
+        found
     }
 
     /// Resolves a PHP name that no definition has with the same case. PHP does
@@ -6054,6 +6129,8 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod binding_tests;
+#[cfg(test)]
+mod dynamic_tests;
 
 #[cfg(test)]
 mod false_edge_tests {

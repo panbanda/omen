@@ -300,6 +300,11 @@ interface of the repository that has the name of the method.
   method give candidates and no edge.
 - Ruby `alias` and `alias_method`, and PHP `use Logs { log as write; }`, define a
   method. A call of the second name has an edge to the method with the first name.
+  In Ruby this is the method at the place of the alias: the last definition before
+  the alias in the class body, then the definition in a different file that opens
+  the class, and then the method of a parent. When more than one definition is
+  possible, the edge stays on the alias. This is also so in a Ruby core class or
+  module, as `Kernel`, when no definition is before the alias.
   Dead code does not report a second name. Ruby `define_method` with a literal
   name defines a method.
 - Each name of a Go field declaration, as `a, b *Service`, is a field.
