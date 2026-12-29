@@ -299,6 +299,7 @@ interface of the repository that has the name of the method.
 - The parts of a C# `partial` type are one type. The parts are in one project
   and have one namespace, one name, the same containing types, and the same
   number of type parameters. Each declaration must have `partial`.
+  `namespace Name;` and `namespace Name { }` are the same namespace.
 - A PHP type has the methods of the traits that it uses. The order is the
   methods of the type, of its traits, and of the base class. Two traits with one
   method give candidates and no edge.

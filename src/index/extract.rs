@@ -959,6 +959,26 @@ pub trait LanguageSpec: Sync {
         Vec::new()
     }
 
+    /// The names that stand at the type arguments of the type that contains
+    /// the member, in order. A name that is not a type parameter is no problem.
+    fn owner_parameters<'tree>(
+        &self,
+        _draft: &Draft<'tree>,
+        context: &Context<'_, 'tree>,
+    ) -> Vec<String> {
+        context
+            .container()
+            .and_then(|scope| type_parameter_list(scope.node))
+            .map(|list| type_argument_names(list, context))
+            .unwrap_or_default()
+    }
+
+    /// Tells if the namespace at `node` has no body and contains each type of
+    /// the file, as C# `namespace Name;` does.
+    fn is_file_namespace(&self, _node: Node<'_>) -> bool {
+        false
+    }
+
     /// The package or the namespace that a node declares for the file.
     fn module_name(&self, _node: Node<'_>, _context: &Context<'_, '_>) -> Option<String> {
         None
@@ -1379,6 +1399,8 @@ struct Extractor<'a, 'tree> {
     /// The node of the definition that contains each import.
     import_owners: Vec<Option<usize>>,
     modules: Vec<String>,
+    /// See `FileSymbols::file_namespace`.
+    file_namespace: Option<String>,
     /// For each scope, the node ID of the definition that opened it.
     scope_owners: Vec<Option<usize>>,
     /// The depths of the function values that have no name and contain the current node.
@@ -1752,7 +1774,11 @@ impl<'tree> Extractor<'_, 'tree> {
                     .extend(self.spec.export_aliases(node, &context));
             }
             if module {
-                self.modules.extend(self.spec.module_name(node, &context));
+                let name = self.spec.module_name(node, &context);
+                if self.spec.is_file_namespace(node) {
+                    self.file_namespace.clone_from(&name);
+                }
+                self.modules.extend(name);
             }
         }
         if call || local || value {
@@ -2052,12 +2078,27 @@ pub struct FileSymbols {
     /// The directory of the nearest `.csproj` file above a C# file. `None` is the part of the
     /// repository that no project file covers.
     pub csharp_project: Option<String>,
+    /// The namespace of a C# file that has `namespace Name;`. It contains
+    /// each type of the file, and the container path of a type does not have it.
+    pub file_namespace: Option<String>,
     /// The namespaces of the `global using` directives of a C# file. They
     /// apply to each file of the project.
     pub global_usings: Vec<String>,
     /// The Rust traits that a type implements: the type and the trait of each
     /// `impl Trait for Type`, with their paths given from the file.
     pub implementations: Vec<(String, String)>,
+}
+
+/// The namespace and the types that contain a C# definition, as one path.
+/// `file_namespace` is `FileSymbols::file_namespace`, and `containers` is the
+/// container path of the definition, which has only a namespace with a body.
+pub fn csharp_scope(file_namespace: Option<&str>, containers: &NamePath) -> String {
+    let containers = containers.join(".");
+    match file_namespace {
+        Some(namespace) if containers.is_empty() => namespace.to_string(),
+        Some(namespace) => format!("{namespace}.{containers}"),
+        None => containers,
+    }
 }
 
 impl FileSymbols {
@@ -2540,6 +2581,7 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
         imports: Vec::new(),
         import_owners: Vec::new(),
         modules: Vec::new(),
+        file_namespace: None,
         scope_owners: Vec::new(),
         closure_depths: Vec::new(),
         decorators: Vec::new(),
@@ -2578,6 +2620,7 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
     let mut imports = extractor.imports;
     let import_owners = extractor.import_owners;
     let modules = extractor.modules;
+    let file_namespace = extractor.file_namespace;
     let implementations = extractor.implementations;
     let export_aliases = extractor.export_aliases;
     let mut found = extractor.found;
@@ -3007,6 +3050,7 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
         barrel_not_resolved: false,
         component: parsed.component.clone(),
         csharp_project: None,
+        file_namespace,
         global_usings: if parsed.language == Language::CSharp {
             crate::index::lang::csharp::global_usings(parsed.root_node(), &parsed.source)
         } else {

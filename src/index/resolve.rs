@@ -1929,25 +1929,14 @@ impl<'a> Resolver<'a> {
                 if !facts.link_facts.iter().any(|link| link.partial) {
                     continue;
                 }
-                // `namespace Name;` contains each type of its file, and the
-                // path of a type does not have it.
-                let namespace = match facts.modules.as_slice() {
-                    [only] => segments(only),
-                    _ => Vec::new(),
-                };
-                let has_body = (0..facts.symbols.len())
-                    .any(|position| self.containers((file, position)).starts_with(&namespace));
                 for (position, link) in facts.link_facts.iter().enumerate() {
                     if link.partial {
-                        let id = (file, position);
-                        let mut path = match has_body {
-                            true => Vec::new(),
-                            false => namespace.clone(),
-                        };
-                        path.extend(self.containers(id));
-                        path.push(&facts.symbols[position].name);
-                        let key = (&facts.csharp_project, path, link.type_parameters.len());
-                        groups.entry(key).or_default().push(id);
+                        let namespace = facts.file_namespace.as_deref();
+                        let scope = super::extract::csharp_scope(namespace, &link.container_path);
+                        let name = facts.symbols[position].name.as_str();
+                        let count = link.type_parameters.len();
+                        let key = (&facts.csharp_project, scope, name, count);
+                        groups.entry(key).or_default().push((file, position));
                     }
                 }
             }

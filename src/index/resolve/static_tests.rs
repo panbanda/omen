@@ -306,3 +306,52 @@ def other():
         ["5 helper -> near.py#helper", "9 helper Ambiguous"]
     );
 }
+
+/// The two parts of a partial type are one type when one file has
+/// `namespace Name;` and the other file has `namespace Name { }`, also when
+/// the files have more than one partial type. The class has the name of the
+/// namespace here, thus the names of the containers do not tell the form.
+#[test]
+fn test_csharp_partial_type_with_two_forms_of_the_namespace() {
+    let code = r#"namespace Calc;
+public partial class Calc : Form {
+    void OnX() { Init(); }
+    partial class Inner {
+        void OnY() { Fill(); }
+    }
+}
+public partial record Total {
+    void OnZ() { Sum(); }
+}
+partial class Other {
+    void OnW() { Hidden(); }
+}
+"#;
+    let designer = r#"namespace Calc {
+    partial class Calc {
+        private void Init() {}
+        partial class Inner {
+            private void Fill() {}
+        }
+    }
+    partial record Total {
+        private void Sum() {}
+    }
+}
+namespace Calc.View {
+    partial class Other {
+        private void Hidden() {}
+    }
+}
+"#;
+    let files = [("App.xaml.cs", code), ("App.Designer.cs", designer)];
+    assert_eq!(
+        edges(&files, "App.xaml.cs"),
+        [
+            "3 Init -> App.Designer.cs#Calc.Calc.Init",
+            "5 Fill -> App.Designer.cs#Calc.Calc.Inner.Fill",
+            "9 Sum -> App.Designer.cs#Calc.Total.Sum",
+            "12 Hidden Unresolved",
+        ]
+    );
+}

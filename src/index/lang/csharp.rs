@@ -535,6 +535,10 @@ impl LanguageSpec for CSharp {
         vec![NAMESPACE_DECLARATION, FILE_SCOPED_NAMESPACE_DECLARATION]
     }
 
+    fn is_file_namespace(&self, node: Node<'_>) -> bool {
+        node.kind() == FILE_SCOPED_NAMESPACE_DECLARATION
+    }
+
     /// The full name of a namespace includes the namespaces that contain it.
     fn module_name(&self, node: Node<'_>, context: &Context<'_, '_>) -> Option<String> {
         let name = context.text(node.child_by_field_name("name")?);

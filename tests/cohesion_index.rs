@@ -611,6 +611,23 @@ fn test_the_parts_of_a_class_are_one_class_of_the_hierarchy() {
     assert_eq!(depth_and_children(&analysis, "b.cs", "Base"), (1, 1));
     assert_eq!(depth_and_children(&analysis, "b.cs", "Leaf"), (2, 0));
     assert_eq!(depth_and_children(&analysis, "c.cs", "Base"), (0, 0));
+
+    // The class has the name of the namespace, and a part is in this class.
+    let analysis = analyze(&[
+        (
+            "a.cs",
+            "namespace Shop\n{\n    class Root {}\n    partial class Shop : Root\n    {\n        partial class Base : Root {}\n    }\n}\n",
+        ),
+        (
+            "b.cs",
+            "namespace Shop;\n\npartial class Shop\n{\n    void Run() {}\n    partial class Base\n    {\n        void Go() {}\n    }\n    class Leaf : Base {}\n}\n",
+        ),
+    ]);
+    for file in ["a.cs", "b.cs"] {
+        assert_eq!(depth_and_children(&analysis, file, "Shop"), (1, 0));
+        assert_eq!(depth_and_children(&analysis, file, "Base"), (1, 1));
+    }
+    assert_eq!(depth_and_children(&analysis, "b.cs", "Leaf"), (2, 0));
 }
 
 #[test]
