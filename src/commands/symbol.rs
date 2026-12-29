@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use super::lookup::{selected_name, write_failure, CommandLine};
 use super::scope::{inputs, Scope};
 use crate::config::Config;
-use crate::core::Result;
+use crate::core::{NotAnalyzed, Result};
 use crate::index::model::ResolutionBasis;
 use crate::index::view::CallView;
 use crate::output::{truncate_field, Format};
@@ -61,6 +61,9 @@ pub fn run(
         &report.qualified_name,
     )?);
     let mut value = serde_json::to_value(&report)?;
+    // The filters select the definition. Its callers come from all the files.
+    let not_analyzed = NotAnalyzed::of_index(&inputs.files, &view.syntax_errors);
+    super::not_analyzed::report(&not_analyzed, &mut value);
     // `--top` and `--offset` page only the callers, as the MCP tool does.
     let scope = &request.scope;
     if !matches!(format, Format::Sarif) && (scope.top.is_some() || scope.offset.is_some()) {

@@ -375,6 +375,7 @@ impl McpServer {
         }
         let result = context.run(&analyzer)?;
         let mut value = serde_json::to_value(result)?;
+        let not_analyzed = Box::new(context.not_analyzed());
         crate::commands::test_rows::mark(
             &mut value,
             analyzer.name(),
@@ -383,6 +384,7 @@ impl McpServer {
         );
         Ok(ToolOutput::Data(ToolData {
             git_skipped_reason,
+            not_analyzed,
             ..ToolData::new(value)
         }))
     }

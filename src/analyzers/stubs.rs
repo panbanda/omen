@@ -43,7 +43,7 @@ use tree_sitter::Node;
 
 use crate::core::{AnalysisContext, Analyzer as AnalyzerTrait, Language, Result, SourceFile};
 use crate::parser::queries::get_comment_node_types;
-use crate::parser::Parser as TsParser;
+use crate::parser::{ParseResult, Parser as TsParser};
 
 /// Unambiguous "skipped work" phrasing: always treated as a stub when found
 /// in a comment inside a function body, regardless of what else is in that
@@ -111,11 +111,13 @@ impl Analyzer {
 
     /// Analyze a single file for stubs.
     pub fn analyze_file(&self, file: &SourceFile) -> Vec<Stub> {
-        let parser = TsParser::new();
-        let Ok(parsed) = parser.parse(&file.content, file.language, &file.path) else {
-            return Vec::new();
-        };
+        TsParser::new()
+            .parse_source(file)
+            .map(|parsed| self.analyze_tree(file, &parsed))
+            .unwrap_or_default()
+    }
 
+    fn analyze_tree(&self, file: &SourceFile, parsed: &ParseResult) -> Vec<Stub> {
         let mut raws = Vec::new();
         walk(
             parsed.root_node(),
@@ -150,7 +152,13 @@ impl AnalyzerTrait for Analyzer {
                 let language = Language::detect(path)?;
                 Some(SourceFile::from_content(*path, language, content))
             })
-            .map(|file| self.analyze_file(&file))
+            .map(|file| match TsParser::new().parse_source(&file) {
+                Ok(parsed) => {
+                    ctx.note_tree(&file.path, &parsed);
+                    self.analyze_tree(&file, &parsed)
+                }
+                Err(_) => Vec::new(),
+            })
             .reduce(Vec::new, |mut acc, items| {
                 acc.extend(items);
                 acc

@@ -58,12 +58,16 @@ impl Analyzer {
 
     /// Analyze a single file for SATD.
     pub fn analyze_file(&self, file: &SourceFile) -> Vec<SatdItem> {
-        let Ok(parsed) = Parser::new().parse_source(file) else {
-            return Vec::new();
-        };
+        Parser::new()
+            .parse_source(file)
+            .map(|parsed| self.analyze_tree(file, &parsed))
+            .unwrap_or_default()
+    }
+
+    fn analyze_tree(&self, file: &SourceFile, parsed: &ParseResult) -> Vec<SatdItem> {
         let lines: Vec<&[u8]> = parsed.source.split(|byte| *byte == b'\n').collect();
         let mut items: Vec<SatdItem> = Vec::new();
-        for comment in comment_lines(&parsed) {
+        for comment in comment_lines(parsed) {
             // One item for each line, also when the line has two comments.
             if items.last().is_some_and(|item| item.line == comment.line) {
                 continue;
@@ -570,7 +574,13 @@ impl AnalyzerTrait for Analyzer {
             })
             .map(|file| {
                 let loc = file.lines_of_code();
-                let file_items = self.analyze_file(&file);
+                let file_items = match Parser::new().parse_source(&file) {
+                    Ok(parsed) => {
+                        ctx.note_tree(&file.path, &parsed);
+                        self.analyze_tree(&file, &parsed)
+                    }
+                    Err(_) => Vec::new(),
+                };
                 (file_items, loc)
             })
             .reduce(

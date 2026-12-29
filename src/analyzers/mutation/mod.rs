@@ -333,6 +333,9 @@ impl Analyzer {
                 // A changed value in a test fails the test, thus such a mutant
                 // tells nothing about the quality of the tests.
                 if let Some(symbols) = index.get(path.to_string_lossy().as_ref()) {
+                    if symbols.syntax_error {
+                        ctx.note_syntax_error(path);
+                    }
                     mutants.retain(|mutant| !symbols.is_test_at(mutant.byte_range.0));
                 }
                 let current = counter.fetch_add(1, Ordering::Relaxed) + 1;

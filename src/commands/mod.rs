@@ -26,6 +26,7 @@ pub mod impact;
 pub mod lookup;
 #[cfg(feature = "mutation")]
 pub mod mutation;
+mod not_analyzed;
 pub mod outline;
 pub mod report;
 pub mod repository;

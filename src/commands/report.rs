@@ -487,6 +487,7 @@ fn generate_with(
         }
     }
 
+    super::not_analyzed::tell(&ctx.not_analyzed());
     if let Some(error) = changed_file
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

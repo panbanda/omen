@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use super::scope::{build_context_from, scoped_inputs, Scope};
 use crate::config::Config;
-use crate::core::Result;
+use crate::core::{NotAnalyzed, Result};
 use crate::output::{format_with_limits, Format};
 
 pub struct OutlineRequest {
@@ -25,6 +25,7 @@ pub fn run(
     use crate::analyzers::outline::{outline_file_in, Analyzer as OutlineAnalyzer, OutlineResult};
     use crate::core::Analyzer;
 
+    let mut not_analyzed = NotAnalyzed::default();
     let mut result = if let Some(file) = request
         .file
         .as_ref()
@@ -53,7 +54,9 @@ pub fn run(
             }
         }
         let ctx = build_context_from(path, &file_set, config, source);
-        OutlineAnalyzer.analyze(&ctx)?
+        let result = OutlineAnalyzer.analyze(&ctx)?;
+        not_analyzed = ctx.not_analyzed();
+        result
     };
 
     // `--top` and `--offset` page the `files` list in each format. The shared
@@ -71,6 +74,7 @@ pub fn run(
         omitted = after_offset - result.files.len();
     }
 
+    super::not_analyzed::tell(&not_analyzed);
     match format {
         Format::Markdown | Format::Text => write!(out, "{}", result.to_markdown())?,
         _ => {
@@ -78,6 +82,7 @@ pub fn run(
             if omitted > 0 {
                 value["files_omitted"] = omitted.into();
             }
+            not_analyzed.add_to(&mut value);
             let mut out = out;
             format_with_limits(value, format, None, None, &mut out)?;
         }

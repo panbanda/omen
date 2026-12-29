@@ -64,6 +64,105 @@ pub fn is_dot_h(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("h"))
 }
 
+/// The programming languages that omen knows by name and does not support: the
+/// extension of a file, and the name of its language.
+///
+/// The table has no markup, style, query, data, or build language, because an
+/// analysis of the source code does not concern them. When two languages use
+/// one extension, the name has the two languages. An extension that is also
+/// common for a file that is not source code is not in the table.
+const UNSUPPORTED: &[(&str, &str)] = &[
+    ("adb", "Ada"),
+    ("ads", "Ada"),
+    ("asm", "Assembly"),
+    ("s", "Assembly"),
+    ("astro", "Astro"),
+    ("clj", "Clojure"),
+    ("cljc", "Clojure"),
+    ("cljs", "Clojure"),
+    ("cob", "COBOL"),
+    ("cbl", "COBOL"),
+    ("coffee", "CoffeeScript"),
+    ("lisp", "Common Lisp"),
+    ("cr", "Crystal"),
+    ("cu", "CUDA"),
+    ("cuh", "CUDA"),
+    ("dart", "Dart"),
+    ("el", "Emacs Lisp"),
+    ("ex", "Elixir"),
+    ("exs", "Elixir"),
+    ("elm", "Elm"),
+    ("erl", "Erlang"),
+    ("hrl", "Erlang"),
+    ("fs", "F# or GLSL"),
+    ("fsi", "F#"),
+    ("fsx", "F#"),
+    ("fish", "Fish"),
+    ("f", "Fortran"),
+    ("f03", "Fortran"),
+    ("f08", "Fortran"),
+    ("f90", "Fortran"),
+    ("f95", "Fortran"),
+    ("for", "Fortran"),
+    ("gleam", "Gleam"),
+    ("glsl", "GLSL"),
+    ("groovy", "Groovy"),
+    ("hack", "Hack"),
+    ("hs", "Haskell"),
+    ("lhs", "Haskell"),
+    ("hx", "Haxe"),
+    ("hlsl", "HLSL"),
+    ("jl", "Julia"),
+    ("kt", "Kotlin"),
+    ("kts", "Kotlin"),
+    ("lua", "Lua"),
+    ("metal", "Metal"),
+    ("mojo", "Mojo"),
+    ("nim", "Nim"),
+    ("m", "Objective-C or MATLAB"),
+    ("mm", "Objective-C++"),
+    ("ml", "OCaml"),
+    ("mli", "OCaml"),
+    ("odin", "Odin"),
+    ("pas", "Pascal"),
+    ("pl", "Perl or Prolog"),
+    ("pm", "Perl"),
+    ("ps1", "PowerShell"),
+    ("psm1", "PowerShell"),
+    ("purs", "PureScript"),
+    ("pyx", "Cython"),
+    ("pxd", "Cython"),
+    ("r", "R"),
+    ("rkt", "Racket"),
+    ("res", "ReScript"),
+    ("sc", "Scala"),
+    ("scala", "Scala"),
+    ("scm", "Scheme"),
+    ("sol", "Solidity"),
+    ("sml", "Standard ML"),
+    ("svelte", "Svelte"),
+    ("swift", "Swift"),
+    ("sv", "SystemVerilog"),
+    ("tcl", "Tcl"),
+    ("vala", "Vala"),
+    ("vb", "Visual Basic"),
+    ("vhd", "VHDL"),
+    ("vhdl", "VHDL"),
+    ("wgsl", "WGSL"),
+    ("zig", "Zig"),
+    ("zsh", "Zsh"),
+];
+
+/// The name of the programming language of a file, when omen does not support
+/// it. `None` for each other file.
+pub fn unsupported_language(path: &Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?;
+    UNSUPPORTED
+        .iter()
+        .find(|(known, _)| extension.eq_ignore_ascii_case(known))
+        .map(|(_, language)| *language)
+}
+
 impl Language {
     /// Detect language from file path based on extension.
     ///
@@ -207,6 +306,20 @@ impl std::fmt::Display for Language {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_language_without_support_has_no_support() {
+        let mut seen = std::collections::HashSet::new();
+        for (extension, _) in UNSUPPORTED {
+            assert!(seen.insert(extension), "{extension}");
+            let path = format!("a.{extension}");
+            assert!(!Language::is_source_path(Path::new(&path)), "{extension}");
+        }
+        assert_eq!(unsupported_language(Path::new("a.KT")), Some("Kotlin"));
+        for other in ["a.go", "a.vue", "a.md", "a.sql", "Makefile", ".kt"] {
+            assert_eq!(unsupported_language(Path::new(other)), None, "{other}");
+        }
+    }
 
     #[test]
     fn test_detect_language() {

@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use super::gate::{gate_dispatch, resolve_gate_mode};
+use super::not_analyzed::nothing_measured;
 use super::scope::{inputs, Scope};
 use crate::analyzers::security::{
     basis_of, category_of, mermaid, sarif, Analyzer as SecurityAnalyzer, Report, Section,
@@ -96,6 +97,8 @@ pub fn run(
         Some(SecuritySection::Surface) => Section::Surface,
         Some(SecuritySection::Paths) => Section::Paths,
     };
+    let not_analyzed = ctx.not_analyzed();
+    super::not_analyzed::tell(&not_analyzed);
     let mut out = out;
     match format {
         Format::Sarif => {
@@ -110,18 +113,26 @@ pub fn run(
             }
             write!(out, "{}", mermaid(&report, 25))?;
         }
-        _ => format_with_limits(
-            report.section(section),
-            format,
-            request.scope.top,
-            request.scope.offset,
-            &mut out,
-        )?,
+        _ => {
+            let mut value = report.section(section);
+            not_analyzed.add_to(&mut value);
+            format_with_limits(
+                value,
+                format,
+                request.scope.top,
+                request.scope.offset,
+                &mut out,
+            )?;
+        }
     }
 
     let gate = resolve_gate_mode(request.gate, config.security.gate);
     if gate == GateMode::Off {
         return Ok(());
+    }
+    let files_read = inputs.selected().index_files().len();
+    if let Some(verdict) = nothing_measured(gate, files_read, &not_analyzed) {
+        return verdict;
     }
     let categories = if request.gate_categories.is_empty() {
         config.security.gate_categories.clone()

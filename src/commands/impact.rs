@@ -7,7 +7,7 @@ use super::lookup::{selected_name, write_failure, CommandLine};
 use super::scope::{inputs, Scope};
 use crate::analyzers::impact::{analyze_view, Direction};
 use crate::config::Config;
-use crate::core::Result;
+use crate::core::{NotAnalyzed, Result};
 use crate::index::model::ResolutionBasis;
 use crate::index::view::CallView;
 use crate::output::{format_with_limits, Format};
@@ -68,9 +68,13 @@ pub fn run(
         &view,
         &report.resolved[0],
     )?);
+    // The filters select the definition. Its callers come from all the files.
+    let not_analyzed = NotAnalyzed::of_index(&inputs.files, &view.syntax_errors);
+    let mut value = serde_json::to_value(&report)?;
+    super::not_analyzed::report(&not_analyzed, &mut value);
     let mut out = out;
     format_with_limits(
-        serde_json::to_value(&report)?,
+        value,
         format,
         request.scope.top,
         request.scope.offset,

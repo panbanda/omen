@@ -8,7 +8,7 @@ use super::{
     Arguments, HandlerResult, Pagination, Param, ParamDefault, ToolData, ToolOutput, ToolSpec,
     COMPACT, MAX_COUNT, PATH,
 };
-use crate::core::{AnalysisContext, Analyzer, FileSet};
+use crate::core::{AnalysisContext, Analyzer, FileSet, NotAnalyzed};
 use crate::git::GitRepo;
 use crate::mcp::envelope::{Hint, IndexInfo, Truncation};
 use crate::mcp::error::{ErrorCode, ToolError};
@@ -106,6 +106,7 @@ fn context(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
     }
     Ok(ToolOutput::Data(ToolData {
         truncated,
+        not_analyzed: Box::new(totals.not_analyzed),
         ..ToolData::new(serde_json::to_value(&context)?)
     }))
 }
@@ -142,6 +143,7 @@ fn outline(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
     use crate::analyzers::outline::{outline_file_in, Analyzer as OutlineAnalyzer, OutlineResult};
 
     let path = server.requested_path(arguments)?;
+    let mut not_analyzed = NotAnalyzed::default();
     let mut result = if let Some(file) = arguments.string("file") {
         // A relative file path starts at `path`, not at the server root.
         let file = server.resolve_confined_path("file", Path::new(file), Some(&path))?;
@@ -161,7 +163,9 @@ fn outline(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
         if let Some(git_root) = &git_root {
             analysis = analysis.with_git_path(git_root);
         }
-        OutlineAnalyzer.analyze(&analysis)?
+        let result = OutlineAnalyzer.analyze(&analysis)?;
+        not_analyzed = analysis.not_analyzed();
+        result
     };
     // The analyzer gives absolute paths. The other tools give and accept
     // paths from `path`, thus give the same form here.
@@ -175,7 +179,10 @@ fn outline(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
             file.file = relative.to_string_lossy().replace('\\', "/");
         }
     }
-    Ok(ToolOutput::data(serde_json::to_value(&result)?))
+    Ok(ToolOutput::Data(ToolData {
+        not_analyzed: Box::new(not_analyzed),
+        ..ToolData::new(serde_json::to_value(&result)?)
+    }))
 }
 
 pub(super) static GET_SYMBOL: ToolSpec = ToolSpec {
@@ -348,6 +355,10 @@ fn get_symbol(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
                 truncated,
                 hints,
                 index: index_info(index),
+                not_analyzed: Box::new(NotAnalyzed::of_index(
+                    &scope.file_set,
+                    &index.syntax_errors,
+                )),
                 ..ToolData::new(serde_json::to_value(&report)?)
             }))
         }
@@ -489,6 +500,10 @@ fn task_context(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult 
     Ok(ToolOutput::Data(ToolData {
         truncated,
         item_count: Some(symbols),
+        not_analyzed: Box::new(NotAnalyzed::of_index(
+            &scope.file_set,
+            &snapshot.index.syntax_errors,
+        )),
         index: Some(IndexInfo {
             fingerprint: snapshot.fingerprint.clone(),
             sources: snapshot.sources.len(),
@@ -652,6 +667,7 @@ fn impact(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
         truncated,
         hints,
         index: index_info(&view),
+        not_analyzed: Box::new(NotAnalyzed::of_index(&scope.file_set, &view.syntax_errors)),
         ..ToolData::new(serde_json::to_value(&report)?)
     }))
 }

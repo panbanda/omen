@@ -30,8 +30,8 @@ use crate::core::{
 };
 use crate::index::test_code::test_ranges_of_tree;
 use crate::parser::{
-    function_body_byte_range, get_function_node_types, walk_preorder, Parser as TreeSitterParser,
-    Walk,
+    function_body_byte_range, get_function_node_types, walk_preorder, ParseResult,
+    Parser as TreeSitterParser, Walk,
 };
 
 /// Clone type classification.
@@ -182,19 +182,24 @@ impl Analyzer {
     }
 
     /// Extract code fragments from file content.
+    #[cfg(test)]
     fn extract_fragments(&self, path: &str, content: &[u8]) -> Vec<CodeFragment> {
+        self.fragments_of(path, content, parse_file(path, content).as_ref())
+    }
+
+    /// The fragments of a file. A file without a tree has no functions.
+    fn fragments_of(
+        &self,
+        path: &str,
+        content: &[u8],
+        parsed: Option<&ParseResult>,
+    ) -> Vec<CodeFragment> {
         let content_str = match std::str::from_utf8(content) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
 
-        // A file without a language, or that does not parse, has no functions.
-        let parsed = Language::detect(Path::new(path)).and_then(|language| {
-            TreeSitterParser::new()
-                .parse(content, language, Path::new(path))
-                .ok()
-        });
-        let comments = match &parsed {
+        let comments = match parsed {
             _ if !self.config.ignore_comments => CommentSyntax::default(),
             Some(parsed) => CommentSyntax::of(parsed.language),
             None => CommentSyntax::SLASHES,
@@ -202,7 +207,7 @@ impl Analyzer {
 
         let mut fragments = Vec::new();
         let mut excluded_as_test = false;
-        if let Some(parsed) = &parsed {
+        if let Some(parsed) = parsed {
             let mut functions = Vec::new();
             let file = Block { byte: 0, row: 0 };
             file.functions(
@@ -521,7 +526,11 @@ impl AnalyzerTrait for Analyzer {
                     return None;
                 }
                 let file = path.to_string_lossy().into_owned();
-                let fragments = self.extract_fragments(&file, &content);
+                let parsed = parse_file(&file, &content);
+                if let Some(parsed) = &parsed {
+                    ctx.note_tree(path, parsed);
+                }
+                let fragments = self.fragments_of(&file, &content, parsed.as_ref());
                 Some((file, fragments))
             })
             .collect();
@@ -600,6 +609,14 @@ impl AnalyzerTrait for Analyzer {
             lines_of_file,
         })
     }
+}
+
+/// The tree of a file. `None` for a file without a language, or for a content
+/// that does not parse.
+fn parse_file(path: &str, content: &[u8]) -> Option<ParseResult> {
+    let path = Path::new(path);
+    let language = Language::detect(path)?;
+    TreeSitterParser::new().parse(content, language, path).ok()
 }
 
 /// The numbers of the clones, and of the lines of the files in `lines_of_file`.

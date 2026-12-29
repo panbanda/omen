@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use globset::{Glob, GlobMatcher, GlobSet, GlobSetBuilder};
 use ignore::{WalkBuilder, WalkState};
 
+use super::language::unsupported_language;
 use super::progress::{create_spinner, is_tty};
 use super::{Error, Language, Result};
 use crate::config::Config;
@@ -20,6 +21,9 @@ pub struct FileSet {
     /// The Vue components, in path order. Only the index reads them, see
     /// `index_files`. The other analyses read the files of a language.
     components: Vec<PathBuf>,
+    /// The files of a programming language that omen does not support, in path
+    /// order. No analysis reads them, and a report gives their number.
+    unsupported: Vec<PathBuf>,
     /// Excluded patterns.
     #[allow(dead_code)]
     exclude_patterns: Vec<String>,
@@ -47,22 +51,42 @@ impl FileSet {
     }
 
     fn new(root: PathBuf, all: Vec<PathBuf>, exclude_patterns: Vec<String>) -> Self {
-        let (mut components, mut files): (Vec<PathBuf>, Vec<PathBuf>) = all
+        let (mut unsupported, supported): (Vec<PathBuf>, Vec<PathBuf>) = all
+            .into_iter()
+            .partition(|path| unsupported_language(path).is_some());
+        let (mut components, mut files): (Vec<PathBuf>, Vec<PathBuf>) = supported
             .into_iter()
             .partition(|path| crate::parser::vue::is_component(path));
         files.sort();
         components.sort();
+        unsupported.sort();
         Self {
             root,
             files,
             components,
+            unsupported,
             exclude_patterns,
         }
     }
 
-    /// The files and the components.
-    fn all(&self) -> impl Iterator<Item = &PathBuf> {
+    /// The files that the index reads: the files of a language and the
+    /// components.
+    fn indexed(&self) -> impl Iterator<Item = &PathBuf> {
         self.files.iter().chain(&self.components)
+    }
+
+    /// The set of the files for which `keep` is true.
+    fn retain(&self, keep: impl Fn(&Path) -> bool) -> Self {
+        let kept = |files: &[PathBuf]| -> Vec<PathBuf> {
+            files.iter().filter(|file| keep(file)).cloned().collect()
+        };
+        Self {
+            root: self.root.clone(),
+            files: kept(&self.files),
+            components: kept(&self.components),
+            unsupported: kept(&self.unsupported),
+            exclude_patterns: self.exclude_patterns.clone(),
+        }
     }
 
     /// Create a file set from a TreeSource (git tree at a specific commit).
@@ -77,8 +101,8 @@ impl FileSet {
         let files: Vec<PathBuf> = all_files
             .into_iter()
             .filter(|path| {
-                // Only include files with recognized languages
-                if !Language::is_source_path(path) {
+                // Only include files with a language that omen knows
+                if !is_known_source(path) {
                     return false;
                 }
                 // The walk skips hidden entries, so the tree must too.
@@ -145,7 +169,7 @@ impl FileSet {
 
                 let path = entry.path();
 
-                if !Language::is_source_path(path) {
+                if !is_known_source(path) {
                     return WalkState::Continue;
                 }
 
@@ -208,10 +232,15 @@ impl FileSet {
         &self.components
     }
 
+    /// The files of a programming language that omen does not support.
+    pub fn unsupported(&self) -> &[PathBuf] {
+        &self.unsupported
+    }
+
     /// The files that the index reads: the files of a language and the Vue
     /// components, in path order.
     pub fn index_files(&self) -> Vec<PathBuf> {
-        let mut files: Vec<PathBuf> = self.all().cloned().collect();
+        let mut files: Vec<PathBuf> = self.indexed().cloned().collect();
         files.sort();
         files
     }
@@ -243,58 +272,31 @@ impl FileSet {
     /// pattern that is not a glob is an error.
     pub fn filter_by_glob(&self, pattern: &str) -> Result<Self> {
         let glob = flag_glob("--glob", pattern)?;
-
-        let files: Vec<PathBuf> = self
-            .all()
-            .filter(|f| {
-                let path_str = f.to_string_lossy();
-                glob.is_match(&*path_str)
-                    || f.file_name()
-                        .map(|n| glob.is_match(n.to_string_lossy().as_ref()))
-                        .unwrap_or(false)
-            })
-            .cloned()
-            .collect();
-
-        Ok(Self::new(
-            self.root.clone(),
-            files,
-            self.exclude_patterns.clone(),
-        ))
+        Ok(self.retain(|file| agrees_with(&glob, file)))
     }
 
     /// Filter files by exact relative paths, returning a new FileSet.
     pub fn filter_by_paths(&self, paths: &[PathBuf]) -> Self {
         let wanted: std::collections::HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
-        let files: Vec<PathBuf> = self
-            .all()
-            .filter(|f| wanted.contains(f.as_path()))
-            .cloned()
-            .collect();
-
-        Self::new(self.root.clone(), files, self.exclude_patterns.clone())
+        self.retain(|file| wanted.contains(file))
     }
 
     /// The files that the filters of a command select.
     pub fn select(&self, selection: &super::Selection) -> Self {
-        let files = self
-            .all()
-            .filter(|file| selection.contains(file))
-            .cloned()
-            .collect();
-        Self::new(self.root.clone(), files, self.exclude_patterns.clone())
+        self.retain(|file| selection.contains(file))
     }
 
-    /// The filters select a file of the set.
+    /// The filters select a source file of the set.
     pub fn has_selected(&self, selection: &super::Selection) -> bool {
-        self.all().any(|file| selection.contains(file))
+        self.indexed().any(|file| selection.contains(file))
     }
 
     /// The set with `file`, a path from the root. A caller that names one file
     /// reads it also when the walk ignores it.
     pub fn with_file(mut self, file: PathBuf) -> Self {
-        if !self.all().any(|known| *known == file) {
-            let files = self.all().cloned().chain([file]).collect();
+        let known = || self.indexed().chain(&self.unsupported);
+        if !known().any(|known| *known == file) {
+            let files = known().cloned().chain([file]).collect();
             self = Self::new(self.root.clone(), files, self.exclude_patterns.clone());
         }
         self
@@ -304,25 +306,7 @@ impl FileSet {
     /// FileSet. A pattern that is not a glob is an error.
     pub fn exclude_by_glob(&self, pattern: &str) -> Result<Self> {
         let glob = flag_glob("--exclude", pattern)?;
-
-        let files: Vec<PathBuf> = self
-            .all()
-            .filter(|f| {
-                let path_str = f.to_string_lossy();
-                !glob.is_match(&*path_str)
-                    && !f
-                        .file_name()
-                        .map(|n| glob.is_match(n.to_string_lossy().as_ref()))
-                        .unwrap_or(false)
-            })
-            .cloned()
-            .collect();
-
-        Ok(Self::new(
-            self.root.clone(),
-            files,
-            self.exclude_patterns.clone(),
-        ))
+        Ok(self.retain(|file| !agrees_with(&glob, file)))
     }
 
     /// Get files grouped by language.
@@ -422,6 +406,20 @@ fn is_default_ignored_path(path: &Path) -> bool {
             .to_str()
             .is_some_and(|name| DEFAULT_IGNORED_DIRS.contains(&name))
     })
+}
+
+/// The file has a language that omen supports, or a programming language that
+/// omen knows only by name.
+fn is_known_source(path: &Path) -> bool {
+    Language::is_source_path(path) || unsupported_language(path).is_some()
+}
+
+/// A glob of a flag agrees with the path of a file or with its name.
+pub(super) fn agrees_with(glob: &GlobMatcher, file: &Path) -> bool {
+    glob.is_match(file)
+        || file
+            .file_name()
+            .is_some_and(|name| glob.is_match(Path::new(name)))
 }
 
 /// The matcher of the value of a flag.

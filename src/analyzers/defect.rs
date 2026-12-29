@@ -906,6 +906,7 @@ mod tests {
             total_files_scanned: 4,
             min_lines: 6,
             threshold: 0.9,
+            lines_of_file: Default::default(),
         };
         let lines = duplicated_lines_per_file(&analysis);
         assert_eq!(lines["a.go"], 15);
@@ -945,6 +946,7 @@ mod tests {
     fn test_complexity_metric_is_the_most_complex_function() {
         let analysis = complexity::Analysis {
             files: vec![complexity::FileResult {
+                syntax_error: false,
                 file: "a.go".to_string(),
                 language: "go".to_string(),
                 functions: vec![function(2), function(6), function(4)],

@@ -236,7 +236,10 @@ fn diff(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
     let max_callers = arguments
         .count("max_callers")
         .unwrap_or(crate::commands::diff::DEFAULT_MAX_CALLERS);
-    let report = crate::commands::diff::analyze(&scope.path, target, &server.config, max_callers)?;
+    let mut report =
+        crate::commands::diff::analyze(&scope.path, target, &server.config, max_callers)?;
+    // The envelope has the block.
+    let not_analyzed = report.not_analyzed.take().unwrap_or_default();
 
     let limit = arguments.count("limit").unwrap_or(0);
     let page = report
@@ -251,6 +254,7 @@ fn diff(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
         )
     });
     let mut data = super::ToolData::new(serde_json::to_value(&report)?);
+    data.not_analyzed = Box::new(not_analyzed);
     if omitted > 0 {
         data.truncated.push(crate::mcp::envelope::Truncation {
             path: format!("/{}/*/direct_callers", crate::commands::diff::PAGED_LIST),
@@ -273,7 +277,8 @@ pub(super) static TDG: ToolSpec = ToolSpec {
 
 pub(super) static GRAPH: ToolSpec = ToolSpec {
     name: "graph",
-    description: "Gives the dependency graph of the modules, with a Mermaid diagram. \
+    description:
+        "Gives the dependency graph of the modules, with a Mermaid diagram. \
         The limit applies to the members of the cycles.",
     params: &[PATH, EXCLUDE_TESTS],
     paginated: Pagination::Children("cycles"),

@@ -1477,6 +1477,7 @@ mod tests {
             total_files_scanned: 10,
             min_lines: 6,
             threshold: 0.8,
+            lines_of_file: Default::default(),
         };
         assert_eq!(calculate_duplicates_score(&result), 100.0);
     }
@@ -1504,6 +1505,7 @@ mod tests {
             total_files_scanned: 10,
             min_lines: 6,
             threshold: 0.8,
+            lines_of_file: Default::default(),
         };
         let score = calculate_duplicates_score(&result);
         assert!((90.0..=100.0).contains(&score));
@@ -1532,6 +1534,7 @@ mod tests {
             total_files_scanned: 10,
             min_lines: 6,
             threshold: 0.8,
+            lines_of_file: Default::default(),
         };
         let score = calculate_duplicates_score(&result);
         assert!(score < 50.0);

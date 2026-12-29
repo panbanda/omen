@@ -63,17 +63,27 @@ fn run_with_source(
     /// The entry of one analyzer in the report. An analyzer that reads the
     /// result of a different one needs all the rows, thus `full` has them
     /// when a filter selected the rows of the entry.
-    struct Collected {
+    struct Collected<'a> {
         entry: Value,
         full: Option<Value>,
+        /// The context of the section. It knows the files that the analyzer
+        /// did not read.
+        context: AnalysisContext<'a>,
     }
 
-    fn collect<A: Analyzer>(
-        ctx: &AnalysisContext<'_>,
+    /// `inputs` are the sections whose results the analyzer uses.
+    fn collect<'a, A: Analyzer>(
+        ctx: &AnalysisContext<'a>,
         analyzer: &A,
         name: &str,
+        inputs: &[Option<&Collected<'a>>],
         changed_file: &parking_lot::Mutex<Option<crate::core::Error>>,
-    ) -> Collected {
+    ) -> Collected<'a> {
+        let context = ctx.section();
+        for input in inputs.iter().flatten() {
+            context.absorb(&input.context);
+        }
+        let ctx = &context;
         let run = || -> Result<(Value, Option<Value>)> {
             let (Some(selection), Some(select)) = (ctx.selection(), analyzer.row_filter()) else {
                 return Ok((serde_json::to_value(ctx.run(analyzer)?)?, None));
@@ -87,24 +97,32 @@ fn run_with_source(
             Ok((result, full)) => Collected {
                 entry: json!({ "analyzer": name, "result": result }),
                 full,
+                context,
             },
             Err(error) => {
                 let entry = json!({ "analyzer": name, "error": error.to_string() });
                 keep_if_changed(changed_file, error);
-                Collected { entry, full: None }
+                Collected {
+                    entry,
+                    full: None,
+                    context,
+                }
             }
         }
     }
 
     macro_rules! run_and_collect {
         ($ctx:expr, $analyzer:ty, $name:expr) => {
-            collect($ctx, &<$analyzer>::default(), $name, &changed_file)
+            collect($ctx, &<$analyzer>::default(), $name, &[], &changed_file)
         };
     }
 
     macro_rules! run_instance_and_collect {
         ($ctx:expr, $analyzer:expr, $name:expr) => {
-            collect($ctx, &$analyzer, $name, &changed_file)
+            run_instance_and_collect!($ctx, $analyzer, $name, &[])
+        };
+        ($ctx:expr, $analyzer:expr, $name:expr, $inputs:expr) => {
+            collect($ctx, &$analyzer, $name, $inputs, &changed_file)
         };
     }
 
@@ -119,7 +137,7 @@ fn run_with_source(
     // Group C (analyzers that internally depend on git + file data)
     // and score run sequentially.
     let (group_a, group_b) = std::thread::scope(|s| {
-        let handle_a = s.spawn(|| -> Vec<Collected> {
+        let handle_a = s.spawn(|| -> Vec<Collected<'_>> {
             vec![
                 run_and_collect!(&ctx, crate::analyzers::complexity::Analyzer, "complexity"),
                 run_and_collect!(&ctx, crate::analyzers::satd::Analyzer, "satd"),
@@ -135,7 +153,7 @@ fn run_with_source(
             ]
         });
 
-        let handle_b = s.spawn(|| -> Vec<Collected> {
+        let handle_b = s.spawn(|| -> Vec<Collected<'_>> {
             vec![
                 run_and_collect!(&ctx, crate::analyzers::churn::Analyzer, "churn"),
                 run_and_collect!(&ctx, crate::analyzers::temporal::Analyzer, "temporal"),
@@ -149,21 +167,24 @@ fn run_with_source(
         )
     });
 
-    let mut results: Vec<Collected> = Vec::with_capacity(18);
+    let mut results: Vec<Collected<'_>> = Vec::with_capacity(18);
     results.extend(group_a);
     results.extend(group_b);
 
-    fn result_of<'a>(results: &'a [Collected], name: &str) -> Option<&'a Collected> {
+    fn result_of<'r, 'a>(results: &'r [Collected<'a>], name: &str) -> Option<&'r Collected<'a>> {
         results
             .iter()
             .find(|collected| collected.entry["analyzer"] == name)
     }
 
-    fn selected<T: serde::de::DeserializeOwned>(results: &[Collected], name: &str) -> Option<T> {
+    fn selected<T: serde::de::DeserializeOwned>(
+        results: &[Collected<'_>],
+        name: &str,
+    ) -> Option<T> {
         parsed(result_of(results, name)?.entry.get("result"), name)
     }
 
-    fn full<T: serde::de::DeserializeOwned>(results: &[Collected], name: &str) -> Option<T> {
+    fn full<T: serde::de::DeserializeOwned>(results: &[Collected<'_>], name: &str) -> Option<T> {
         let collected = result_of(results, name)?;
         parsed(
             collected.full.as_ref().or(collected.entry.get("result")),
@@ -185,7 +206,13 @@ fn run_with_source(
     if let Some(complexity) = complexity.clone() {
         hotspot_analyzer = hotspot_analyzer.with_precomputed_complexity(complexity);
     }
-    results.push(run_instance_and_collect!(&ctx, hotspot_analyzer, "hotspot"));
+    let hotspot = run_instance_and_collect!(
+        &ctx,
+        hotspot_analyzer,
+        "hotspot",
+        &[result_of(&results, "complexity")]
+    );
+    results.push(hotspot);
     let mut tdg_analyzer = crate::analyzers::tdg::Analyzer::default();
     if let Some(hotspot) = full(&results, "hotspot") {
         tdg_analyzer = tdg_analyzer.with_precomputed_hotspot(hotspot);
@@ -193,7 +220,16 @@ fn run_with_source(
     if let Some(temporal) = full(&results, "temporal") {
         tdg_analyzer = tdg_analyzer.with_precomputed_temporal(temporal);
     }
-    results.push(run_instance_and_collect!(&ctx, tdg_analyzer, "tdg"));
+    let tdg = run_instance_and_collect!(
+        &ctx,
+        tdg_analyzer,
+        "tdg",
+        &[
+            result_of(&results, "hotspot"),
+            result_of(&results, "temporal")
+        ]
+    );
+    results.push(tdg);
     let mut defect_analyzer = crate::analyzers::defect::Analyzer::from_config(config);
     if let Some(complexity) = complexity {
         defect_analyzer = defect_analyzer.with_precomputed_complexity(complexity);
@@ -204,7 +240,17 @@ fn run_with_source(
     if let Some(graph) = full(&results, "graph") {
         defect_analyzer = defect_analyzer.with_precomputed_graph(graph);
     }
-    results.push(run_instance_and_collect!(&ctx, defect_analyzer, "defect"));
+    let defect = run_instance_and_collect!(
+        &ctx,
+        defect_analyzer,
+        "defect",
+        &[
+            result_of(&results, "complexity"),
+            result_of(&results, "clones"),
+            result_of(&results, "graph")
+        ]
+    );
+    results.push(defect);
     results.push(run_instance_and_collect!(
         &ctx,
         super::analyzers::changes_analyzer(config.changes.since.days()),
@@ -238,11 +284,29 @@ fn run_with_source(
         },
         Err(error) => json!({ "analyzer": "score", "error": error.to_string() }),
     };
-    let mut results: Vec<Value> = results
+    let score_context = ctx.section();
+    for name in [
+        "complexity",
+        "satd",
+        "stubs",
+        "clones",
+        "cohesion",
+        "tdg",
+        "graph",
+        "smells",
+    ] {
+        if let Some(component) = result_of(&results, name) {
+            score_context.absorb(&component.context);
+        }
+    }
+    for collected in &results {
+        ctx.absorb(&collected.context);
+    }
+    let (mut results, not_analyzed): (Vec<Value>, Vec<_>) = results
         .into_iter()
-        .map(|collected| collected.entry)
-        .chain([score])
-        .collect();
+        .map(|collected| (collected.entry, collected.context.not_analyzed()))
+        .chain([(score, score_context.not_analyzed())])
+        .unzip();
 
     if let Some(error) = changed_file.into_inner() {
         return Err(error);
@@ -296,7 +360,13 @@ fn run_with_source(
         }
     }
 
-    let combined = match format {
+    for (entry, block) in results.iter_mut().zip(&not_analyzed) {
+        if let Some(result) = entry.get_mut("result") {
+            block.add_to(result);
+        }
+    }
+
+    let mut combined = match format {
         Format::Json | Format::JsonCompact | Format::Sarif | Format::Mermaid => {
             json!({ "analyzers": results })
         }
@@ -316,6 +386,7 @@ fn run_with_source(
                 .collect(),
         ),
     };
+    super::not_analyzed::report(&ctx.not_analyzed(), &mut combined);
     format_with_limits(combined, format, None, None, &mut out)?;
     Ok(())
 }

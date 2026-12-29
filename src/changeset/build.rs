@@ -14,6 +14,7 @@ use crate::config::Config;
 use crate::core::{
     is_test_file, AnalysisContext, Analyzer as _, ContentSource, FileSet, Result, TreeSource,
 };
+use crate::core::{NotAnalyzed, Selection};
 use crate::git::GitRepo;
 use crate::index::build::CodeIndex;
 use crate::index::extract::FileSymbols;
@@ -311,6 +312,14 @@ pub fn compute(directory: &Path, target: Option<&str>, config: &Config) -> Resul
         &hotspots,
     );
     let summary = summarize(&symbols, &files, &new_findings, &file_changes);
+    let changed = Selection::default().with_paths(changed_files.iter().map(PathBuf::from));
+    let errors = head.index.files.iter().filter(|file| file.syntax_error);
+    let not_analyzed = NotAnalyzed::of_index(
+        &head.file_set.select(&changed),
+        errors
+            .map(|file| &file.file)
+            .filter(|file| changed_files.contains(*file)),
+    );
 
     Ok(ChangeSet {
         target,
@@ -320,6 +329,7 @@ pub fn compute(directory: &Path, target: Option<&str>, config: &Config) -> Resul
         symbols,
         files,
         notes,
+        not_analyzed: (!not_analyzed.is_empty()).then_some(not_analyzed),
         new_findings,
         graph,
         security: None,

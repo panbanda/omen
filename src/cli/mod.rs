@@ -318,15 +318,17 @@ pub struct OutputArgs {
 
 #[derive(Args)]
 pub struct AnalyzerArgs {
-    /// Filter by file glob pattern
+    /// Give only the rows of the files that agree with the glob pattern. An
+    /// analyzer that needs the other files still reads them
     #[arg(short, long)]
     pub glob: Option<String>,
 
-    /// Exclude files matching pattern
+    /// Do not give the rows of the files that agree with the glob pattern
     #[arg(short, long, action = clap::ArgAction::Append)]
     pub exclude: Vec<String>,
 
-    /// Analyze only files changed since the given git ref
+    /// Give only the rows of the files that changed since the git ref. A new
+    /// file that git does not track is one of them
     #[arg(long)]
     pub changed_since: Option<String>,
 

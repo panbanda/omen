@@ -194,8 +194,16 @@ impl AnalyzerTrait for Analyzer {
 
                 let file = path.to_string_lossy().to_string();
                 match result {
-                    Ok(result) => Some(Ok(FileResult { file, ..result })),
-                    Err(Error::FileTooLarge { .. }) => Some(Err(file)),
+                    Ok(result) => {
+                        if result.syntax_error {
+                            ctx.note_syntax_error(path);
+                        }
+                        Some(Ok(FileResult { file, ..result }))
+                    }
+                    Err(Error::FileTooLarge { .. }) => {
+                        ctx.note_over_size_limit(path);
+                        Some(Err(file))
+                    }
                     Err(_) => None,
                 }
             })
@@ -299,6 +307,9 @@ pub struct FileResult {
     pub language: String,
     /// Per-function results.
     pub functions: Vec<FunctionResult>,
+    /// The tree of the file has a syntax error.
+    #[serde(skip)]
+    pub syntax_error: bool,
     /// Total cyclomatic complexity.
     pub total_cyclomatic: u32,
     /// Total cognitive complexity.
@@ -383,6 +394,7 @@ fn analyze_parse_result(result: &ParseResult) -> FileResult {
         file: result.path.to_string_lossy().to_string(),
         language: result.language.to_string(),
         functions: Vec::with_capacity(measures.functions.len()),
+        syntax_error: result.root_node().has_error(),
         total_cyclomatic: 0,
         total_cognitive: 0,
         avg_cyclomatic: 0.0,
@@ -1278,6 +1290,7 @@ mod tests {
     fn test_check_thresholds_passes_when_under() {
         let analysis = Analysis {
             files: vec![FileResult {
+                syntax_error: false,
                 file: "test.rs".to_string(),
                 language: "rust".to_string(),
                 functions: vec![FunctionResult {
@@ -1308,6 +1321,7 @@ mod tests {
     fn test_check_thresholds_fails_when_cyclomatic_exceeded() {
         let analysis = Analysis {
             files: vec![FileResult {
+                syntax_error: false,
                 file: "test.rs".to_string(),
                 language: "rust".to_string(),
                 functions: vec![FunctionResult {
@@ -1342,6 +1356,7 @@ mod tests {
     fn test_check_thresholds_fails_when_cognitive_exceeded() {
         let analysis = Analysis {
             files: vec![FileResult {
+                syntax_error: false,
                 file: "test.rs".to_string(),
                 language: "rust".to_string(),
                 functions: vec![FunctionResult {
@@ -1375,6 +1390,7 @@ mod tests {
     fn test_check_thresholds_multiple_violations() {
         let analysis = Analysis {
             files: vec![FileResult {
+                syntax_error: false,
                 file: "test.rs".to_string(),
                 language: "rust".to_string(),
                 functions: vec![

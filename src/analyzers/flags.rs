@@ -608,6 +608,7 @@ impl Analyzer {
                     Ok(result) => result,
                     Err(_) => return file_refs,
                 };
+                ctx.note_tree(Path::new(&rel_path), &parse_result);
 
                 let root = parse_result.root_node();
                 for query in queries.get(&parse_result.language).into_iter().flatten() {
