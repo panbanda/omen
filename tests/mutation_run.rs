@@ -657,3 +657,64 @@ fn the_gate_does_not_fail_a_change_without_mutants() {
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert!(stderr.contains("does not apply"), "{stderr}");
 }
+
+/// Without a tested mutant, the score 0.0 is not a result.
+#[test]
+fn the_gate_does_not_read_the_score_of_a_run_without_a_tested_mutant() {
+    let repository = repository(&[
+        (".gitignore", ".omen/\n"),
+        ("calc.py", ADD),
+        ("log.py", "def f():\n    print(41 + 7)\n"),
+    ]);
+    let run = |arguments: &[&str]| {
+        let output = omen_mutation_with(repository.path(), arguments, &[]);
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status.code(), stderr)
+    };
+    // The tests kill each mutant.
+    let kill = ["--test-command", "test -z \"$(git status --porcelain)\""];
+    let calc = ["--glob", "calc.py", "--gate", "error"];
+    let (code, stderr) = run(&[&kill[..], &calc, &["--record"]].concat());
+    assert_eq!(code, Some(0), "{stderr}");
+    let (code, stderr) = run(&["train"]);
+    assert_eq!(code, Some(0), "{stderr}");
+
+    let log = ["--glob", "log.py", "--gate", "error", "--skip-equivalent"];
+    for (arguments, reason) in [
+        (vec!["--dry-run", "--gate", "error"], "dry run"),
+        (
+            [&kill[..], &calc, &["--skip-predicted", "0.8"]].concat(),
+            "--skip-predicted",
+        ),
+        ([&kill[..], &log].concat(), "--skip-equivalent"),
+    ] {
+        let (code, stderr) = run(&arguments);
+        assert_eq!(code, Some(0), "{arguments:?}: {stderr}");
+        assert!(stderr.contains("does not apply"), "{stderr}");
+        assert!(stderr.contains(reason), "{stderr}");
+    }
+
+    // A run in which each mutant is a build error has no good result.
+    let build = ["--build-command", kill[1]];
+    let (code, stderr) = run(&[&kill[..], &calc, &build].concat());
+    assert_eq!(code, Some(2), "{stderr}");
+    // One tested mutant is a result.
+    let two = ["--exclude", "none", "--skip-equivalent", "--gate", "error"];
+    let (code, stderr) = run(&[&["--test-command", "true"], &two[..]].concat());
+    assert_eq!(code, Some(2), "{stderr}");
+}
+
+#[test]
+fn the_gate_fails_when_no_changed_line_has_coverage() {
+    let repository = repository(&[("calc.py", ADD)]);
+    let directory = TempDir::new().unwrap();
+    write(
+        directory.path(),
+        "empty.json",
+        r#"{"files": {"calc.py": {"executed_lines": [], "missing_lines": [1, 2, 5, 6]}}}"#,
+    );
+    let coverage = directory.path().join("empty.json");
+    let arguments = ["--gate", "error", "--coverage", coverage.to_str().unwrap()];
+    let output = omen_mutation(repository.path(), &arguments);
+    assert_eq!(output.status.code(), Some(2));
+}

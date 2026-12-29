@@ -728,7 +728,10 @@ impl AnalyzerTrait for Analyzer {
         }
 
         // Check threshold if in check mode
-        if let Some(min_score) = self.min_score {
+        if let Some(min_score) = self
+            .min_score
+            .filter(|_| summary.reason_without_result().is_none())
+        {
             if summary.mutation_score < min_score {
                 return Err(Error::threshold_violation(
                     format!(
@@ -818,6 +821,24 @@ pub struct Summary {
     pub duration_ms: u64,
     /// Mutants by operator.
     pub by_operator: HashMap<String, OperatorStats>,
+}
+
+impl Summary {
+    /// The reason why the options of the run left no mutant to test. The score
+    /// then has no meaning, and a gate must not read it. A run in which each
+    /// mutant is a build error or a timeout, or has no coverage, gives no reason.
+    pub fn reason_without_result(&self) -> Option<String> {
+        if self.total_mutants == 0
+            || self.uncovered > 0
+            || self.skipped + self.equivalent != self.total_mutants
+        {
+            return None;
+        }
+        Some(format!(
+            "no mutant ran, because --skip-predicted removed {} of {} mutants and --skip-equivalent removed {}",
+            self.skipped, self.total_mutants, self.equivalent
+        ))
+    }
 }
 
 /// Statistics for a single operator.

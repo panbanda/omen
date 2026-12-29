@@ -875,6 +875,10 @@ omen mutation --incremental --skip-predicted 0.95
 > [!NOTE]
 > The `.omen/` directory is gitignored by default. If you want to share the trained model across your team, remove `.omen/mutation-model.json` from your `.gitignore`.
 
+**Gate:**
+
+`--gate error` fails when the mutation score is below `--min-score`. The gate does not apply when no mutant ran because of the options: a `--dry-run`, an `--incremental` run without mutants, or a run in which `--skip-predicted` and `--skip-equivalent` removed each mutant. Omen writes the reason to stderr. The gate fails when each mutant is a build error or a timeout, or has no coverage.
+
 **Mutation Score:**
 
 The mutation score measures test suite effectiveness. A timeout, a build error, and a mutant that did not run have no effect on it:
