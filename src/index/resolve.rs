@@ -15,6 +15,7 @@ mod function_references;
 mod go_calls;
 mod local_blocks;
 mod python_bases;
+mod supertypes;
 mod type_graph;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -424,6 +425,11 @@ struct Resolver<'a> {
     implementations_cache: RwLock<HashMap<Id, Arc<ImplementationsByName>>>,
     /// The results of `types`, `package_files`, and `visible_files`. The
     /// resolution of one call asks for the same facts many times.
+    /// See `supertypes`.
+    placed_types: OnceLock<supertypes::PlacedTypes<'a>>,
+    imported_types: RwLock<HashMap<supertypes::ImportedName, Arc<Vec<Id>>>>,
+    interned_types: RwLock<HashSet<Arc<Vec<Id>>>>,
+    key_lists: RwLock<supertypes::KeyLists>,
     /// The results of `ruby_superclass`.
     ruby_superclasses: RwLock<HashMap<Id, Arc<Vec<Id>>>>,
     types_cache: RwLock<HashMap<TypeQuery, Arc<Vec<Id>>>>,
@@ -840,6 +846,10 @@ impl<'a> Resolver<'a> {
             test_runners: OnceLock::new(),
             implementations_cache: RwLock::new(HashMap::new()),
             types_cache: RwLock::new(HashMap::new()),
+            placed_types: OnceLock::new(),
+            imported_types: RwLock::new(HashMap::new()),
+            interned_types: RwLock::new(HashSet::new()),
+            key_lists: RwLock::new(HashMap::new()),
             ruby_superclasses: RwLock::new(HashMap::new()),
             enclosing_types: RwLock::new(HashMap::new()),
             types_anywhere: RwLock::new(HashMap::new()),
@@ -1672,27 +1682,6 @@ impl<'a> Resolver<'a> {
             .map(|parent| {
                 let (qualifier, name) = split_type(parent);
                 self.types(&name, qualifier.as_deref(), owner.0)
-            })
-            .collect()
-    }
-
-    /// For each name in the `bases` of a type, the types that it can refer to.
-    fn base_types(&self, owner: Id) -> Vec<Arc<Vec<Id>>> {
-        let bases = &self.facts(owner).bases;
-        if self.family(owner.0) == Family::Ruby {
-            // A Ruby class has a maximum of one base, its superclass.
-            return bases.iter().map(|_| self.ruby_superclass(owner)).collect();
-        }
-        let mut qualifiers: HashMap<String, Option<String>> = HashMap::new();
-        for text in &self.symbol(owner).supertypes {
-            let (qualifier, name) = split_type(text);
-            qualifiers.entry(name).or_insert(qualifier);
-        }
-        bases
-            .iter()
-            .map(|base| match qualifiers.get(base) {
-                Some(qualifier) => self.types(base, qualifier.as_deref(), owner.0),
-                None => Arc::default(),
             })
             .collect()
     }
@@ -4605,8 +4594,8 @@ pub fn resolve_references_with(files: &mut [FileSymbols], manifests: &Manifests)
     struct Resolutions {
         calls: Vec<Resolution>,
         values: Option<Vec<Reference>>,
-        /// The `base_types` of each symbol that has a base.
-        bases: Vec<(usize, Vec<Vec<SharedStr>>)>,
+        /// The `supertype_keys` of each type that has a supertype.
+        supertypes: Vec<(usize, Vec<Arc<[SharedStr]>>)>,
     }
     let (resolutions, not_resolved): (Vec<Resolutions>, Vec<usize>) = {
         let resolver = Resolver::new(files, manifests);
@@ -4651,17 +4640,18 @@ pub fn resolve_references_with(files: &mut [FileSymbols], manifests: &Manifests)
                         })
                         .collect()
                 });
-                let bases = (0..facts.symbols.len())
-                    .filter(|position| !facts.link_facts[*position].bases.is_empty())
+                let supertypes = (0..facts.symbols.len())
+                    .filter(|position| !facts.symbols[*position].supertypes.is_empty())
                     .map(|position| {
-                        let types = resolver.base_types((file, position));
-                        (position, types.iter().map(|ids| keys(ids)).collect())
+                        let types = resolver.supertypes((file, position));
+                        let keys = types.iter().map(|ids| resolver.shared_keys(ids));
+                        (position, keys.collect())
                     })
                     .collect();
                 Resolutions {
                     calls,
                     values,
-                    bases,
+                    supertypes,
                 }
             })
             .collect();
@@ -4680,8 +4670,8 @@ pub fn resolve_references_with(files: &mut [FileSymbols], manifests: &Manifests)
         if let Some(values) = resolved.values {
             file.function_references = values;
         }
-        for (position, types) in resolved.bases {
-            file.link_facts[position].base_types = types;
+        for (position, keys) in resolved.supertypes {
+            file.link_facts[position].supertype_keys = keys;
         }
         file.value_sites = ValueSites::default();
     }

@@ -8,6 +8,9 @@
 //! The analyzer does not examine variables, classes, constants, type
 //! aliases, or the statements of a function.
 
+mod macros;
+mod overrides;
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
@@ -188,7 +191,9 @@ impl AnalyzerTrait for Analyzer {
         let mut path_uses: Vec<PathUse> = Vec::new();
         let mut keys_by_name: HashMap<String, Vec<SharedStr>> = HashMap::new();
 
+        let mut class_notes: HashMap<String, overrides::ClassNotes> = HashMap::new();
         for fdc in file_results {
+            class_notes.insert(fdc.path, fdc.class_notes);
             for def in fdc.definitions {
                 keys_by_name
                     .entry(def.name.clone())
@@ -203,8 +208,9 @@ impl AnalyzerTrait for Analyzer {
         for keys in keys_by_name.values_mut() {
             keys.sort();
         }
-        for key in overrides_of_outside_types(&index.files) {
-            if let Some(def) = all_definitions.get_mut(&key) {
+        let overrides = overrides::Overrides::new(&index.files, &class_notes);
+        for key in overrides.of_outside_types() {
+            if let Some(def) = all_definitions.get_mut(key) {
                 def.runtime_entry = true;
             }
         }
@@ -215,9 +221,10 @@ impl AnalyzerTrait for Analyzer {
         // name it: the index gives each candidate of an ambiguous call, and a
         // call that the index cannot resolve, or that it marks external, counts
         // for each definition with that name. A wrong external mark must not
-        // make a definition dead.
-        let mut call_graph: HashMap<SharedStr, Vec<SharedStr>> = HashMap::new();
-        let mut roots: Vec<SharedStr> = Vec::new();
+        // make a definition dead. The flag of an edge tells if the call can run
+        // an override of its target.
+        let mut call_graph: HashMap<SharedStr, Vec<(SharedStr, bool)>> = HashMap::new();
+        let mut roots: Vec<(SharedStr, bool)> = Vec::new();
         let mut candidate_keys: HashSet<SharedStr> = HashSet::new();
         let mut unresolved_names: HashSet<String> = HashSet::new();
         let manifests = crate::index::imports::Manifests::default();
@@ -310,6 +317,9 @@ impl AnalyzerTrait for Analyzer {
                     );
                 }
             }
+            // `super.step()` runs the method of the base type itself.
+            let is_direct = matches!(reference.receiver, Some(Receiver::Super));
+            let targets = targets.into_iter().map(|key| (key, !is_direct));
             // Code that is not in a known function runs when the file loads, or
             // when a callback in it runs. Such a reference is a root.
             match reference
@@ -328,7 +338,15 @@ impl AnalyzerTrait for Analyzer {
         // through the interface, also when no call names it.
         let interface_methods = go_interface_methods(&index.files);
         candidate_keys.extend(interface_methods.iter().cloned());
-        roots.extend(interface_methods);
+        let dispatched = |key: SharedStr| (key, true);
+        roots.extend(interface_methods.into_iter().map(dispatched));
+        roots.extend(
+            overrides
+                .exported_declarations()
+                .iter()
+                .cloned()
+                .map(dispatched),
+        );
         let rust_paths = RustPaths {
             modules: RustModules::new(&index.files, &manifests),
             files: index
@@ -353,7 +371,7 @@ impl AnalyzerTrait for Analyzer {
         for path_use in &path_uses {
             let found = rust_paths.resolve(path_use);
             if !found.is_empty() {
-                roots.extend(found);
+                roots.extend(found.into_iter().map(dispatched));
                 continue;
             }
             // The path does not resolve. A function with the last name can be the one.
@@ -363,7 +381,7 @@ impl AnalyzerTrait for Analyzer {
                 .last()
                 .and_then(|name| keys_by_name.get(name))
             {
-                roots.extend(keys.iter().cloned());
+                roots.extend(keys.iter().cloned().map(dispatched));
             }
         }
         for call in &value_references {
@@ -389,7 +407,7 @@ impl AnalyzerTrait for Analyzer {
                 None => Vec::new(),
             };
             if call.from_module_scope {
-                roots.extend(callees);
+                roots.extend(callees.into_iter().map(dispatched));
                 continue;
             }
             let callers: Vec<&SharedStr> = keys_by_name
@@ -406,48 +424,41 @@ impl AnalyzerTrait for Analyzer {
                 call_graph
                     .entry(caller.clone())
                     .or_default()
-                    .extend(callees.iter().cloned());
+                    .extend(callees.iter().cloned().map(dispatched));
             }
         }
 
-        // Phase 4: Mark reachable from entry points
-        let mut reachable: HashSet<SharedStr> = HashSet::new();
-        let mut queue: Vec<SharedStr> = Vec::new();
-
-        roots.extend(entry_keys.iter().cloned());
-        for root in roots {
-            if all_definitions.contains_key(&root) && reachable.insert(root.clone()) {
-                queue.push(root);
-            }
-        }
-
+        // Phase 4: Mark reachable from entry points. A method without a body has
+        // no definition, but a call of it runs the methods that override it.
+        roots.extend(entry_keys.iter().cloned().map(dispatched));
         // A barrel that the index did not resolve can export each exported
         // definition of a file that it re-exports with a wildcard.
         let mut definitions_behind_barrels_not_resolved = 0;
         for (key, def) in &all_definitions {
-            if def.exported && behind_barrels.contains(def.file.as_str()) {
-                definitions_behind_barrels_not_resolved += 1;
-                if reachable.insert(key.clone()) {
-                    queue.push(key.clone());
+            let is_behind_barrel = def.exported && behind_barrels.contains(def.file.as_str());
+            definitions_behind_barrels_not_resolved += usize::from(is_behind_barrel);
+            if is_behind_barrel || is_entry_point(&def.name, def) {
+                roots.push(dispatched(key.clone()));
+            }
+        }
+        let mut reached: HashSet<SharedStr> = HashSet::new();
+        let mut dispatch = overrides::Dispatch::new(&overrides);
+        let mut queue = roots;
+        while let Some((current, runs_overrides)) = queue.pop() {
+            if runs_overrides {
+                for key in dispatch.of(&current) {
+                    candidate_keys.insert(key.clone());
+                    queue.push((key, true));
                 }
             }
-        }
-
-        for (key, def) in &all_definitions {
-            if is_entry_point(&def.name, def) && reachable.insert(key.clone()) {
-                queue.push(key.clone());
+            if reached.insert(current.clone()) {
+                queue.extend(call_graph.get(&current).into_iter().flatten().cloned());
             }
         }
-
-        while let Some(current) = queue.pop() {
-            if let Some(callees) = call_graph.get(&current) {
-                for callee in callees {
-                    if all_definitions.contains_key(callee) && reachable.insert(callee.clone()) {
-                        queue.push(callee.clone());
-                    }
-                }
-            }
-        }
+        let reachable: HashSet<SharedStr> = reached
+            .into_iter()
+            .filter(|key| all_definitions.contains_key(key))
+            .collect();
 
         // Phase 5: Classify dead code (using qualified names)
         let mut items = Vec::new();
@@ -640,6 +651,7 @@ fn collect_file_data(result: &parser::ParseResult, facts: &FileSymbols) -> FileD
         usages: HashSet::new(),
         calls: Vec::new(),
         path_uses: Vec::new(),
+        class_notes: overrides::class_notes(result, facts),
     };
 
     // The index holds only definitions that have a name. An anonymous callback
@@ -785,11 +797,11 @@ fn has_word(symbol: &Symbol, word: &str) -> bool {
 }
 
 /// The start bytes of the names of the methods that the source marks as
-/// overrides: `@Override` in Java, and `override` or an explicit interface in
-/// C# and TypeScript. The caller of such a method can have only the base type.
+/// overrides: `@Override` in Java, `#[Override]` in PHP, and `override` or an
+/// explicit interface in C# and TypeScript. The caller of such a method can have only the base type.
 fn marked_overrides(result: &parser::ParseResult) -> HashSet<usize> {
     let method_kind = match result.language {
-        Language::Java | Language::CSharp => "method_declaration",
+        Language::Java | Language::CSharp | Language::Php => "method_declaration",
         Language::TypeScript | Language::Tsx => "method_definition",
         _ => return HashSet::new(),
     };
@@ -804,6 +816,22 @@ fn marked_overrides(result: &parser::ParseResult) -> HashSet<usize> {
                     .is_some_and(|name| name == "Override" || name == "java.lang.Override")
             });
             marked
+        }
+        "attribute_list" if result.language == Language::Php => {
+            let mut cursor = child.walk();
+            let mut groups = child.named_children(&mut cursor);
+            groups.any(|group| {
+                let mut cursor = group.walk();
+                let marked = group
+                    .named_children(&mut cursor)
+                    .filter_map(|attribute| attribute.named_child(0))
+                    .filter_map(|name| name.utf8_text(source).ok())
+                    .any(|name| {
+                        name.trim_start_matches('\\')
+                            .eq_ignore_ascii_case("override")
+                    });
+                marked
+            })
         }
         "modifier" => child.utf8_text(source) == Ok("override"),
         "explicit_interface_specifier" | "override_modifier" => true,
@@ -930,95 +958,6 @@ fn is_called_by_name(symbol: &Symbol, language: Language) -> bool {
         _ => false,
     };
     by_convention || by_syntax || is_method && runtime_methods(language).contains(&name)
-}
-
-/// The keys of the methods that can override a member of a type outside the
-/// repository. That type, for example `Runnable`, `IDisposable`, or
-/// `HTMLElement`, can call the method, and omen cannot read it. A type has
-/// such a base when a name in its bases, or in the bases of its bases, is not
-/// a type of the repository.
-fn overrides_of_outside_types(files: &[FileSymbols]) -> Vec<SharedStr> {
-    let applies = |language: Language| {
-        matches!(
-            language,
-            Language::Java
-                | Language::CSharp
-                | Language::Cpp
-                | Language::JavaScript
-                | Language::Jsx
-                | Language::TypeScript
-                | Language::Tsx
-        )
-    };
-    let files: Vec<&FileSymbols> = files
-        .iter()
-        .filter(|facts| applies(facts.language))
-        .collect();
-    // A type and its name. The key has the group of languages of the name.
-    let types = || {
-        files.iter().flat_map(|facts| {
-            let group = language_group(facts.language);
-            facts
-                .symbols
-                .iter()
-                .filter(|symbol| !symbol.is_callable())
-                .map(move |symbol| (group, symbol))
-        })
-    };
-    let known: HashSet<(u8, &str)> = types()
-        .map(|(group, symbol)| (group, symbol.name.as_str()))
-        .collect();
-    let mut derived: HashMap<(u8, String), Vec<&str>> = HashMap::new();
-    for (group, symbol) in types() {
-        for supertype in &symbol.supertypes {
-            let (_, base) = crate::index::calls::split_type(supertype);
-            // Each type has the members of `Object`, and they are not a
-            // reason to keep a different method.
-            if !["", "Object", "object"].contains(&base.as_str()) {
-                derived.entry((group, base)).or_default().push(&symbol.name);
-            }
-        }
-    }
-    let mut pending: Vec<(u8, String)> = derived
-        .keys()
-        .filter(|(group, base)| !known.contains(&(*group, base.as_str())))
-        .cloned()
-        .collect();
-    let mut outside: HashSet<(u8, &str)> = HashSet::new();
-    while let Some(base) = pending.pop() {
-        for name in derived.get(&base).into_iter().flatten() {
-            if outside.insert((base.0, name)) {
-                pending.push((base.0, name.to_string()));
-            }
-        }
-    }
-    let mut found = Vec::new();
-    for facts in files {
-        let group = language_group(facts.language);
-        for (symbol, link) in facts.symbols.iter().zip(&facts.link_facts) {
-            let in_outside_type = symbol.is_callable()
-                && link
-                    .container_path
-                    .last()
-                    .is_some_and(|container| outside.contains(&(group, container)));
-            if in_outside_type && can_override(symbol, facts.language) {
-                found.push(symbol.key.clone());
-            }
-        }
-    }
-    found
-}
-
-/// Tells if the modifiers of a method permit that it overrides a member of a
-/// type outside the repository. In Java and C#, such a method is `public` or
-/// `protected`. C++ code marks the method with `virtual`.
-fn can_override(symbol: &Symbol, language: Language) -> bool {
-    let has = |word: &str| has_word(symbol, word);
-    match language {
-        Language::Java | Language::CSharp => (has("public") || has("protected")) && !has("static"),
-        Language::Cpp => has("virtual"),
-        _ => !has("private") && !has("static") && !symbol.name.starts_with('#'),
-    }
 }
 
 /// Info about a Rust function extracted from the AST.
@@ -1551,6 +1490,12 @@ fn collect_usages_and_calls(result: &parser::ParseResult, fdc: &mut FileDeadCode
     // quadratic in a deep tree.
     let mut ancestors: Vec<tree_sitter::Node<'_>> = Vec::new();
 
+    // The macro can expand in each file, thus its names are uses at module scope.
+    for name in macros::names_in_macro_bodies(source, lang) {
+        fdc.usages.insert(name.clone());
+        value_uses.insert((MODULE_SCOPE.to_string(), name, true, true));
+    }
+
     // Iterative pre-order traversal
     loop {
         let node = cursor.node();
@@ -1670,17 +1615,6 @@ fn collect_usages_and_calls(result: &parser::ParseResult, fdc: &mut FileDeadCode
             }
         }
 
-        // The body of a C macro is one text. The macro can expand in each
-        // file, thus its names are uses at module scope.
-        if matches!(lang, Language::C | Language::Cpp)
-            && matches!(kind, "preproc_def" | "preproc_function_def")
-        {
-            for name in macro_body_names(node, source) {
-                fdc.usages.insert(name.to_string());
-                value_uses.insert((MODULE_SCOPE.to_string(), name.to_string(), true, true));
-            }
-        }
-
         // `Util.replacer` reads the function `replacer` as a property.
         if kind == "property_identifier" && is_read_as_property(&node, &ancestors) {
             if let Ok(name) = node.utf8_text(source) {
@@ -1723,53 +1657,6 @@ fn collect_usages_and_calls(result: &parser::ParseResult, fdc: &mut FileDeadCode
             ancestors.pop();
         }
     }
-}
-
-/// The names in the body of a C macro: the identifiers that are not in a
-/// string or a comment, and that are not parameters of the macro.
-fn macro_body_names<'a>(definition: tree_sitter::Node<'_>, source: &'a [u8]) -> BTreeSet<&'a str> {
-    let text = |node: tree_sitter::Node<'_>| -> &'a str {
-        std::str::from_utf8(&source[node.byte_range()]).unwrap_or("")
-    };
-    let mut names = BTreeSet::new();
-    let Some(body) = definition.child_by_field_name("value").map(text) else {
-        return names;
-    };
-    let mut rest = body;
-    while let Some(first) = rest.chars().next() {
-        let length = if first.is_alphabetic() || first == '_' {
-            let is_part = |c: char| c.is_alphanumeric() || c == '_';
-            let end = rest.find(|c| !is_part(c)).unwrap_or(rest.len());
-            names.insert(&rest[..end]);
-            end
-        } else if first.is_ascii_digit() {
-            // `0xab` and `10UL` have letters that are not a name.
-            let is_part = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
-            rest.find(|c| !is_part(c)).unwrap_or(rest.len())
-        } else if first == '"' || first == '\'' {
-            let mut escaped = false;
-            let end = rest[1..].char_indices().find(|(_, c)| {
-                let ends = *c == first && !escaped;
-                escaped = *c == '\\' && !escaped;
-                ends
-            });
-            end.map_or(rest.len(), |(at, _)| at + 2)
-        } else if let Some(comment) = rest.strip_prefix("/*") {
-            comment.find("*/").map_or(rest.len(), |at| at + 4)
-        } else if rest.starts_with("//") {
-            rest.len()
-        } else {
-            first.len_utf8()
-        };
-        rest = &rest[length..];
-    }
-    if let Some(parameters) = definition.child_by_field_name("parameters") {
-        let mut cursor = parameters.walk();
-        for parameter in parameters.named_children(&mut cursor) {
-            names.remove(text(parameter));
-        }
-    }
-    names
 }
 
 /// The keys of a serde attribute whose string is the path of a function. For `with`, the
@@ -2635,6 +2522,7 @@ struct FileDeadCode {
     calls: Vec<CallReference>,
     /// The functions that a Rust attribute names with a path.
     path_uses: Vec<PathUse>,
+    class_notes: overrides::ClassNotes,
 }
 
 /// A function that a path names, such as the string of `#[serde(default = "paths::fallback")]`.
@@ -2852,6 +2740,7 @@ mod tests {
                 usages: HashSet::new(),
                 calls: Vec::new(),
                 path_uses: Vec::new(),
+                class_notes: Default::default(),
             };
             let started = crate::index::timing::Stopwatch::start();
             collect_usages_and_calls(&result, &mut fdc);
@@ -4406,7 +4295,7 @@ mod index_tests {
     use crate::core::FileSet;
 
     /// The names of the definitions that the analysis reports as dead.
-    fn dead_names(files: &[(&str, &str)]) -> Vec<String> {
+    pub(super) fn dead_names(files: &[(&str, &str)]) -> Vec<String> {
         let directory = tempfile::tempdir().unwrap();
         for (name, text) in files {
             let path = directory.path().join(name);
@@ -4574,6 +4463,29 @@ mod index_tests {
             ("m.c", "#include \"run.h\"\nstatic int helper(void) { return 0; }\nstatic int unused_one(void) { return 0; }\nint main(void) { return RUN(); }\n"),
         ]);
         assert_eq!(dead, ["unused_one"]);
+    }
+
+    /// A comment and a digit separator do not end the body of a macro.
+    #[test]
+    fn test_a_comment_in_the_body_of_a_macro_does_not_hide_a_name() {
+        let bodies = [
+            "#define RUN(m) do { other(m); /* idle() */ helper(m); } while (0)\n",
+            "#define RUN(m) do { \\\n  other(m); /* idle() */ \\\n  helper(m); \\\n} while (0)\n",
+            "#define RUN(m) (other(m) /* idle() */, helper(m))\n",
+            "#define RUN(m) other(m); 100'000; helper(m)\n",
+            "#define RUN(m) other(0xFF'FF), log('i', #m); helper(m)\n",
+            "#define RUN go /* idle() */ + helper + other\n#define GO(m) RUN\n",
+        ];
+        let rest = "static int other(int x) { return x; }\nstatic int helper(int x) { return x; }\nstatic int idle(void) { return 0; }\nstatic int i(void) { return 0; }\nint main(void) { RUN(1); return 0; }\n";
+        for body in bodies {
+            let one = format!("{body}{rest}");
+            let two = format!("#include \"run.h\"\n{rest}");
+            for file in ["m.c", "m.cpp"] {
+                assert_eq!(dead_names(&[(file, &one)]), ["i", "idle"], "{file} {body}");
+                let dead = dead_names(&[("run.h", body), (file, &two)]);
+                assert_eq!(dead, ["i", "idle"], "{file} and a header: {body}");
+            }
+        }
     }
 
     #[test]

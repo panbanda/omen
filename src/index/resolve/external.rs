@@ -1009,7 +1009,7 @@ const BASH_BUILTINS: &[&str] = &[
 ];
 
 /// A builtin of Python, or `object`, which can be a base class.
-pub(super) fn is_python_builtin_class(name: &str) -> bool {
+pub(crate) fn is_python_builtin_class(name: &str) -> bool {
     name == "object" || PYTHON_BUILTINS.contains(&name)
 }
 

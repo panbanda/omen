@@ -89,12 +89,10 @@ read calls them:
   the function, on its module, on its `impl` block, or an inner attribute of
   the file. The compiler does not report such a function, and omen agrees.
 - A method that the source marks as an override: `@Override` in Java,
-  `override` in C#, C++, and TypeScript, and an explicit interface
-  implementation in C#.
-- A method that can override a member of a type outside the repository, such as
-  `Runnable`, `IDisposable`, or `HTMLElement`. In Java and C#, the method is
-  `public` or `protected`. In C++, it is `virtual`. In the JavaScript family,
-  it is not private. The type can also be a base of a base.
+  `#[Override]` in PHP, `override` in C#, C++, and TypeScript, and an explicit
+  interface implementation in C#.
+- A method that can override a member of a type outside the repository. See
+  "Overrides".
 - A C++ destructor, operator, and conversion operator, and a C# finalizer.
 - A method that the runtime calls by a fixed name: `begin` and `end` in C++;
   `GetEnumerator`, `GetAsyncEnumerator`, `GetAwaiter`, and `Deconstruct` in C#;
@@ -114,6 +112,44 @@ read calls them:
 Each of these definitions is a root of the reachability. Thus a function that
 only a `#[ctor]` function calls is used.
 
+### Overrides
+
+A type outside the repository, such as `Runnable`, `IDisposable`, or
+`HTMLElement`, can call the methods of its subtypes. Omen cannot read that
+type, thus it does not report a method that can override one of its members:
+
+| Language | Methods |
+| --- | --- |
+| Java, C# | `public` and `protected` methods that are not `static`. |
+| C++ | `virtual` methods. |
+| JavaScript, TypeScript, PHP | Methods that are not private and not static. |
+| Python | Methods with a name that does not start with `__`. |
+
+- The type can also be a base of a base.
+- A type of the repository with the same name is not the type outside, when the
+  imports, the package, or the namespace give a different type.
+  `class Component extends React.Component` has a base outside the repository.
+- `Object` is not a reason. In Python, a builtin class and a class of `abc`,
+  `typing`, `typing_extensions`, or `enum` are not a reason too. In PHP, an
+  interface is not a reason, because its methods are public.
+- In the JavaScript family, a class with a call as its base, such as
+  `class Card extends Mixin(LitElement)`, has a base outside the repository.
+- The body of a Java `new Thread() { ... }`, and a class without a name in the
+  JavaScript family, are subtypes of the type that they name.
+
+A base type of the repository can call its own method, and a subtype can
+override that method. When a call names the method of the base type, each method
+that overrides it is used, at each level below the base. This includes a method
+of the base without a body. If nothing reaches the method of the base, the
+methods that override it are dead too.
+
+- A call through `super` runs only the method of the base.
+- In C++, only a virtual method can be overridden. In Java, C#, and C++, a
+  method overrides a method with the same number of parameters.
+- When the base can be more than one class, each of them counts.
+
+### Rules for one language
+
 Other rules for Rust:
 
 - A private function is visible in its module and in each module below it. A
@@ -129,10 +165,13 @@ Other rules for Rust:
   `#[schemars(schema_with = "path")]` names a function.
 
 An identifier in the body of a C or C++ macro is a use of each function with
-that name. A name in a string or a comment of the body is not a use.
+that name. A name in a string or a comment of the body is not a use, and the
+names after a comment are uses.
 
 A Ruby symbol such as `:authenticate` names the method `authenticate`. Thus
 `before_action :authenticate` and `send(:authenticate)` use the method.
+
+### Order of the items
 
 The items are in the order of `confidence`, the highest first. The file and
 the line break a tie. A definition in test code that nothing reaches has a

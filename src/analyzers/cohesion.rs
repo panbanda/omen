@@ -230,6 +230,8 @@ struct Classes<'a, 'v> {
     /// For each class, the name of its node in the class hierarchy.
     nodes: Vec<String>,
     class_of_key: HashMap<&'a str, usize>,
+    /// The candidates of each list of keys, by the address of the list.
+    candidates: HashMap<usize, Candidates>,
 }
 
 /// A base type of a class.
@@ -240,11 +242,24 @@ struct BaseType<'a> {
     node: Option<&'a str>,
 }
 
+/// What the classes that one supertype can be are for the hierarchy. The
+/// supertypes that can be the same classes share one list, and the list has
+/// one entry of this type. Thus the work is linear in the size of the lists.
+#[derive(Debug, Clone, Copy)]
+struct Candidates {
+    /// A class of the node, when all the classes are parts of one node.
+    class: Option<usize>,
+    is_empty: bool,
+    all_interfaces: bool,
+}
+
 /// The name of the node of a class in the class hierarchy. Two definitions
 /// with the same node are parts of one class: a Ruby class that a file opens
-/// again, and the parts of a C# partial class. In the other languages, a
-/// class has all its parts in one file.
-fn hierarchy_node(facts: &FileSymbols, position: usize) -> String {
+/// again, the parts of a C# partial class, and the declarations of a
+/// TypeScript interface in one file. In the other languages, each definition
+/// is a class. Two definitions can have one name and one path, because a
+/// callback without a name is not a part of the path.
+pub(crate) fn hierarchy_node(facts: &FileSymbols, position: usize) -> String {
     let symbol = &facts.symbols[position];
     let link = &facts.link_facts[position];
     let path = link.container_path.child(&symbol.name);
@@ -271,7 +286,10 @@ fn hierarchy_node(facts: &FileSymbols, position: usize) -> String {
                 link.type_parameters.len()
             )
         }
-        _ => format!("{}\u{1f}{path}", facts.file),
+        Language::TypeScript | Language::Tsx if symbol.kind == SymbolKind::Interface => {
+            format!("{}\u{1f}{path}", facts.file)
+        }
+        _ => symbol.key.to_string(),
     }
 }
 
@@ -352,7 +370,9 @@ impl<'a, 'v> Classes<'a, 'v> {
             interfaces,
             nodes,
             class_of_key,
+            candidates: HashMap::new(),
         };
+        classes.read_supertypes();
         classes.collect();
         classes
     }
@@ -363,16 +383,18 @@ impl<'a, 'v> Classes<'a, 'v> {
     fn class_of_path(&self, view: usize, path: &NamePath, at: usize) -> Option<usize> {
         let language = self.views[view].facts.language;
         let candidates = self.by_path.get(&(language, path.clone()))?;
-        // The classes are in the order of the files.
-        let first = candidates.partition_point(|class| self.slots[*class].view < view);
+        // The classes are in the order of the files and of the source, and
+        // two classes with one path do not contain each other.
+        let start = candidates.partition_point(|class| self.slots[*class].view < view);
         let end = candidates.partition_point(|class| self.slots[*class].view <= view);
-        let same_file = &candidates[first..end];
-        if !same_file.is_empty() {
-            let containing = same_file.iter().copied().find(|class| {
-                let range = &self.symbol_of(*class).range;
-                range.start_byte <= at && at < range.end_byte
-            });
-            return containing.or_else(|| same_file.first().copied());
+        let same_file = &candidates[start..end];
+        if let Some(first) = same_file.first() {
+            let after =
+                same_file.partition_point(|class| self.symbol_of(*class).range.start_byte <= at);
+            let containing = same_file[..after]
+                .last()
+                .filter(|class| at < self.symbol_of(**class).range.end_byte);
+            return Some(*containing.unwrap_or(first));
         }
         if !matches!(language, Language::Go | Language::Cpp) {
             return None;
@@ -560,37 +582,81 @@ impl<'a, 'v> Classes<'a, 'v> {
         }
     }
 
+    /// Reads the list of keys of each supertype one time.
+    fn read_supertypes(&mut self) {
+        let mut candidates = HashMap::new();
+        for slot in &self.slots {
+            let facts = self.views[slot.view].facts;
+            for keys in &facts.link_facts[slot.position].supertype_keys {
+                candidates
+                    .entry(keys.as_ptr() as usize)
+                    .or_insert_with(|| self.candidates_of(facts.language, keys));
+            }
+        }
+        self.candidates = candidates;
+    }
+
+    fn candidates_of(&self, language: Language, keys: &[SharedStr]) -> Candidates {
+        let is_interface = |class: &usize| self.symbol_of(*class).kind == SymbolKind::Interface;
+        let mut classes: Vec<usize> = keys
+            .iter()
+            .filter_map(|key| self.class_of_key.get(key.as_str()).copied())
+            .collect();
+        let all_interfaces = classes.iter().all(is_interface);
+        // A TypeScript class and an interface can have one name. A class
+        // extends the class.
+        if matches!(language, Language::TypeScript | Language::Tsx) && !all_interfaces {
+            classes.retain(|class| !is_interface(class));
+        }
+        let one_node = classes
+            .windows(2)
+            .all(|pair| self.nodes[pair[0]] == self.nodes[pair[1]]);
+        Candidates {
+            class: classes.first().copied().filter(|_| one_node),
+            is_empty: classes.is_empty(),
+            all_interfaces,
+        }
+    }
+
     /// The base types of a class. A C# interface is not a base type.
     fn base_types(&self, class: usize) -> Vec<BaseType<'_>> {
         let slot = self.slots[class];
         let facts = self.views[slot.view].facts;
         let link = &facts.link_facts[slot.position];
+        // The bases are some of the supertypes, in the same order.
+        let mut supertypes = facts.symbols[slot.position]
+            .supertypes
+            .iter()
+            .zip(&link.supertype_keys);
         let mut bases = Vec::new();
-        for (position, name) in link.bases.iter().enumerate() {
-            let types: &[SharedStr] = link.base_types.get(position).map_or(&[], Vec::as_slice);
-            let classes: Vec<usize> = types
-                .iter()
-                .filter_map(|key| self.class_of_key.get(key.as_str()).copied())
-                .collect();
-            let is_interface = if classes.is_empty() {
+        for name in &link.bases {
+            let mut rest = supertypes.clone();
+            let keys = rest
+                .find(|(text, _)| crate::index::calls::split_type(text).1 == *name)
+                .map(|(_, keys)| keys);
+            if keys.is_some() {
+                supertypes = rest;
+            }
+            let found = keys
+                .and_then(|keys| self.candidates.get(&(keys.as_ptr() as usize)))
+                .copied()
+                .unwrap_or(Candidates {
+                    class: None,
+                    is_empty: true,
+                    all_interfaces: true,
+                });
+            let is_interface = if found.is_empty {
                 self.interfaces.contains(name)
             } else {
-                classes
-                    .iter()
-                    .all(|class| self.symbol_of(*class).kind == SymbolKind::Interface)
+                found.all_interfaces
             };
             if facts.language == Language::CSharp && is_interface {
                 continue;
             }
-            let mut nodes: Vec<&str> = classes
-                .iter()
-                .map(|class| self.nodes[*class].as_str())
-                .collect();
-            nodes.dedup();
-            let node = match nodes.as_slice() {
-                [only] if *only != self.nodes[class] => Some(*only),
-                _ => None,
-            };
+            let node = found
+                .class
+                .map(|base| self.nodes[base].as_str())
+                .filter(|node| *node != self.nodes[class]);
             bases.push(BaseType { name, node });
         }
         bases

@@ -453,7 +453,7 @@ impl LanguageSpec for Python {
                     let mut cursor = bases.walk();
                     draft.supertypes = bases
                         .named_children(&mut cursor)
-                        .filter(|base| base.kind() != KEYWORD_ARGUMENT)
+                        .filter(|base| ![KEYWORD_ARGUMENT, "comment"].contains(&base.kind()))
                         .map(|base| context.text(base))
                         .collect();
                 }
