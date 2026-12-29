@@ -1,6 +1,9 @@
 //! Calls in the languages with declared types: Go, Rust, Java, C, C++, and C#.
 
 use super::testing::rows;
+use crate::index::extract::extract_file;
+use crate::index::timing::{assert_scales_linearly, on_one_thread, Stopwatch};
+use crate::parser::Parser;
 
 /// Each call of `file` in source order: `line callee -> key` for one certain
 /// callee, and `line callee status` for a call without one.
@@ -19,6 +22,17 @@ fn edges(files: &[(&str, &str)], file: &str) -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// The time of the extraction of one file, without the time of the parser.
+fn extract(file: &str, source: &str) -> std::time::Duration {
+    let language = crate::core::Language::detect(std::path::Path::new(file)).unwrap();
+    let parsed = Parser::new()
+        .parse(source.as_bytes(), language, std::path::Path::new(file))
+        .unwrap();
+    let watch = Stopwatch::start();
+    std::hint::black_box(extract_file(&parsed, file));
+    watch.elapsed()
 }
 
 /// The names of the parameters of a callback are not a part of its type.
@@ -353,5 +367,113 @@ namespace Calc.View {
             "9 Sum -> App.Designer.cs#Calc.Total.Sum",
             "12 Hidden Unresolved",
         ]
+    );
+}
+
+#[test]
+#[ignore = "timing: run in release"]
+fn timing_one_declaration_with_many_names_is_linear() {
+    let names = |size: usize| {
+        let names: Vec<String> = (0..size).map(|n| format!("a{n}")).collect();
+        names.join(", ")
+    };
+    assert_scales_linearly("C++ local names", 2_000, |size| {
+        let source = format!("void run() {{\n  const int {};\n}}\n", names(size));
+        extract("a.cpp", &source)
+    });
+    assert_scales_linearly("C local names", 2_000, |size| {
+        let source = format!("void run() {{\n  const int {};\n}}\n", names(size));
+        extract("a.c", &source)
+    });
+    assert_scales_linearly("Go fields", 2_000, |size| {
+        let source = format!("package a\n\ntype S struct {{\n\t{} int\n}}\n", names(size));
+        extract("a.go", &source)
+    });
+}
+
+/// The path of each module has the names of all the modules around it, thus
+/// the output has the square of the depth. The time must not have the cube.
+#[test]
+#[ignore = "timing: run in release"]
+fn timing_paths_in_deep_rust_modules_do_not_search_each_module() {
+    let source = |depth: usize| {
+        let mut source = String::new();
+        for level in 0..depth {
+            source.push_str(&format!(
+                "mod m{level} {{ pub struct S; pub fn f(a: super::S) {{ super::f(a); }}\n"
+            ));
+        }
+        source + &"}".repeat(depth)
+    };
+    let time = |depth: usize| {
+        let source = source(depth);
+        on_one_thread(|| {
+            let watch = Stopwatch::start();
+            std::hint::black_box(rows(&[("src/lib.rs", &source)], "src/lib.rs"));
+            watch.elapsed()
+        })
+    };
+    let (small, large) = (time(400), time(1_600));
+    assert!(
+        large < small.max(std::time::Duration::from_millis(20)) * 32,
+        "{small:?} at 400, {large:?} at 1600"
+    );
+}
+
+#[test]
+#[ignore = "timing: run in release"]
+fn timing_calls_through_many_rust_traits_of_one_type_are_linear() {
+    assert_scales_linearly("traits of one type", 500, |size| {
+        let mut source = String::from("pub struct S;\n");
+        let mut calls = String::new();
+        for n in 0..size {
+            source.push_str(&format!(
+                "pub trait T{n} {{ fn m{n}(&self) {{}} }}\nimpl T{n} for S {{}}\n"
+            ));
+            calls.push_str(&format!("    s.m{n}();\n"));
+        }
+        source.push_str(&format!("pub fn run(s: S) {{\n{calls}}}\n"));
+        let watch = Stopwatch::start();
+        let rows = rows(&[("src/lib.rs", &source)], "src/lib.rs");
+        let elapsed = watch.elapsed();
+        assert!(rows.iter().all(|row| row.contains("UniqueCandidate")));
+        elapsed
+    });
+}
+
+/// A type with many parents finds the member of each of them, and of a type
+/// above a parent.
+#[test]
+fn test_rust_type_with_many_traits_finds_the_member_of_each_trait() {
+    let mut source = String::from("pub struct S;\n");
+    let mut calls = String::new();
+    let mut expected = Vec::new();
+    for n in 0..20 {
+        source.push_str(&format!(
+            "pub trait T{n} {{ fn m{n}(&self) {{}} fn all(&self) {{}} }} impl T{n} for S {{}}\n"
+        ));
+        calls.push_str(&format!("s.m{n}();\n"));
+        expected.push(format!("{} s.m{n} -> src/lib.rs#T{n}.m{n}", n + 23));
+    }
+    source.push_str(&format!("pub fn run(s: S) {{\n{calls}s.all();\n}}\n"));
+    expected.push("43 s.all Ambiguous".to_string());
+    assert_eq!(edges(&[("src/lib.rs", &source)], "src/lib.rs"), expected);
+
+    // `Base` is above one of the ten interfaces.
+    let interfaces: Vec<String> = (0..10).map(|n| format!("I{n}")).collect();
+    let mut java = String::from("interface Base { default void base() {} }\n");
+    for name in &interfaces {
+        let above = if name == "I7" { " extends Base" } else { "" };
+        java.push_str(&format!(
+            "interface {name}{above} {{ default void run{name}() {{}} }}\n"
+        ));
+    }
+    java.push_str(&format!(
+        "class A implements {} {{\n    void run() {{\n        base();\n        runI3();\n    }}\n}}\n",
+        interfaces.join(", ")
+    ));
+    assert_eq!(
+        edges(&[("A.java", &java)], "A.java"),
+        ["14 base -> A.java#Base.base", "15 runI3 -> A.java#I3.runI3"]
     );
 }

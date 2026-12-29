@@ -1896,6 +1896,7 @@ impl<'a> Resolver<'a> {
     fn rust_traits(&self) -> &HashMap<Id, Vec<Id>> {
         self.rust_traits.get_or_init(|| {
             let mut found: HashMap<Id, Vec<Id>> = HashMap::new();
+            let mut seen: HashSet<(Id, Id)> = HashSet::new();
             for (file, facts) in self.files.iter().enumerate() {
                 for (name, implemented) in &facts.implementations {
                     let one = |text: &str| {
@@ -1908,9 +1909,8 @@ impl<'a> Resolver<'a> {
                     let implemented =
                         one(implemented).filter(|id| self.symbol(*id).kind == SymbolKind::Trait);
                     if let (Some(implemented), Some(owner)) = (implemented, one(name)) {
-                        let traits = found.entry(owner).or_default();
-                        if !traits.contains(&implemented) {
-                            traits.push(implemented);
+                        if seen.insert((owner, implemented)) {
+                            found.entry(owner).or_default().push(implemented);
                         }
                     }
                 }
@@ -3061,13 +3061,23 @@ impl<'a> Resolver<'a> {
         if *first != "self" || self.family(file) != Family::Rust {
             return None;
         }
-        let inline = |position: usize| {
-            self.named_in(modules[position], file).any(|id| {
-                self.symbol(id).kind == SymbolKind::Module
-                    && self.facts(id).container_path.is(&modules[..position])
-            })
+        self.is_inline_module(file, modules).then_some(modules)
+    }
+
+    /// Tells if `path` names an inline module of the Rust file, or the file
+    /// itself. The modules that contain the last module are the other names.
+    fn is_inline_module(&self, file: usize, path: &[&str]) -> bool {
+        let is_module = |id: Id| self.symbol(id).kind == SymbolKind::Module;
+        let Some((last, above)) = path.split_last() else {
+            return true;
         };
-        (0..modules.len()).all(inline).then_some(modules)
+        self.named_in(last, file).any(|id| {
+            let parent = |position: &usize| self.files[file].link_facts[*position].parent;
+            is_module(id)
+                && self.facts(id).container_path.is(above)
+                && std::iter::successors(parent(&id.1), parent)
+                    .all(|position| is_module((file, position)))
+        })
     }
 
     /// The definitions `name` directly in the inline modules `modules` of the file.
@@ -3097,14 +3107,7 @@ impl<'a> Resolver<'a> {
         if path.last() == Some(&name) {
             path.pop();
         }
-        let inline = |position: usize| {
-            self.named_in(path[position], file).any(|id| {
-                id.0 == file
-                    && self.symbol(id).kind == SymbolKind::Module
-                    && self.facts(id).container_path.is(&path[..position])
-            })
-        };
-        if path.is_empty() || !(0..path.len()).all(inline) {
+        if path.is_empty() || !self.is_inline_module(file, &path) {
             return None;
         }
         Some(

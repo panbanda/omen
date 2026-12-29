@@ -33,6 +33,11 @@ struct Node {
     /// The nodes of the Ruby modules that a type prepends. For more than one
     /// type, the types that prepend a module.
     prepends: Vec<usize>,
+    /// The parents that are one type without a parent of its own, in the order
+    /// of their numbers. Such a parent gives only its own members.
+    leaves: Vec<usize>,
+    /// The other parents, in source order.
+    branches: Vec<usize>,
     /// For more than one type, the number of types that have each parent.
     counts: Vec<usize>,
     /// The search from the node can come to a type that prepends a module.
@@ -55,6 +60,8 @@ impl Node {
             types,
             parents: Vec::new(),
             prepends: Vec::new(),
+            leaves: Vec::new(),
+            branches: Vec::new(),
             counts: Vec::new(),
             reaches_prepends: false,
             lists: Vec::new(),
@@ -111,6 +118,8 @@ pub(super) struct Holders<'a> {
     /// member. An entry has the first position to which it applies, and the
     /// last entry at or before a position is the one for the position.
     nearest: Vec<(usize, Option<usize>)>,
+    /// The nodes of the types that have the member, in the order of their numbers.
+    types: Vec<usize>,
     /// The nodes of the types that have the member, for each list of types.
     in_lists: HashMap<usize, Vec<usize>>,
 }
@@ -209,6 +218,36 @@ impl<'a> TypeGraph<'a> {
                 pending.extend(&before[node]);
             }
         }
+    }
+
+    /// Splits the parents of each node into the leaves and the other ones.
+    fn split_parents(&mut self) {
+        let is_leaf: Vec<bool> = self
+            .nodes
+            .iter()
+            .map(|node| {
+                let is_type = matches!(node.types, Types::One(_));
+                is_type && node.parents.is_empty() && node.prepends.is_empty()
+            })
+            .collect();
+        for node in &mut self.nodes {
+            let parents = node.parents.iter().copied();
+            (node.leaves, node.branches) = parents.partition(|parent| is_leaf[*parent]);
+            node.leaves.sort_unstable();
+        }
+    }
+
+    /// The parents of a type to which the search for a member goes, the last
+    /// one first. A leaf that does not have the member gives no result. Thus a
+    /// type with many parents does not cost all of them for each name.
+    fn next_parents(&self, node: usize, holders: &Holders<'_>) -> Vec<usize> {
+        let of = &self.nodes[node];
+        if self.has_prepends || holders.types.len() >= of.leaves.len() {
+            return of.parents.iter().rev().copied().collect();
+        }
+        let has_member = |node: &&usize| of.leaves.binary_search(node).is_ok();
+        let leaves = holders.types.iter().filter(has_member);
+        leaves.chain(&of.branches).rev().copied().collect()
     }
 
     /// Puts the nodes with exactly one parent below that parent, and gives
@@ -352,6 +391,7 @@ impl<'a> Resolver<'a> {
             }
         }
         graph.join_lists();
+        graph.split_parents();
         if graph.has_prepends {
             graph.mark_prepends();
         }
@@ -524,6 +564,7 @@ impl<'a> Resolver<'a> {
         let graph = self.type_graph();
         stops.sort_unstable();
         stops.dedup();
+        let types = stops.clone();
         let mut in_lists: HashMap<usize, Vec<usize>> = HashMap::new();
         for node in &stops {
             for list in &graph.nodes[*node].lists {
@@ -555,6 +596,7 @@ impl<'a> Resolver<'a> {
             name,
             members,
             nearest,
+            types,
             in_lists,
         }
     }
@@ -727,7 +769,11 @@ impl<'a> Resolver<'a> {
         if let Some(id) = graph.id(node) {
             let own = self.preferred(self.own(holders, id), arity);
             let next = match own.is_empty() {
-                true => of.parents.iter().rev().copied().collect(),
+                // The search in PHP counts the parents that it did not read.
+                true if self.family(id.0) == Family::Php => {
+                    of.parents.iter().rev().copied().collect()
+                }
+                true => graph.next_parents(node, holders),
                 false => Vec::new(),
             };
             return (own, next);
@@ -798,8 +844,8 @@ impl<'a> Resolver<'a> {
                 } else if graph.enter(from, node, graph.is_list(node), &mut seen) {
                     let next = match &graph.nodes[node].types {
                         Types::One(_) => {
-                            let parents = graph.nodes[node].parents.iter().rev();
-                            parents.map(|parent| (*parent, None)).collect()
+                            let parents = graph.next_parents(node, &holders).into_iter();
+                            parents.map(|parent| (parent, None)).collect()
                         }
                         Types::Many(types) => types
                             .iter()

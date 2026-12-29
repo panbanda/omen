@@ -149,6 +149,8 @@ pub struct Draft<'tree> {
     /// A method that a call defines without a body of its own, as Ruby
     /// `attr_reader :name` does. One node can define several of them.
     pub generated: Option<GeneratedFor>,
+    /// The signature, when it is not the first text of the span.
+    pub signature: Option<String>,
     /// The method to which the definition gives a second name.
     pub alias_of: Option<AliasOf>,
     /// The wrapper type of the `self` parameter of a Rust method, as `Arc`
@@ -1145,16 +1147,24 @@ fn collapse_whitespace(text: &str) -> String {
 /// The text of the symbol range before the body. Without a body, the text is
 /// the first line of the range.
 fn signature(draft: &Draft<'_>, source: &[u8]) -> String {
+    if let Some(signature) = &draft.signature {
+        return collapse_whitespace(signature);
+    }
     let start = draft.span.start_byte;
     let end = match draft.body {
         Some(body) if body.start_byte() > start => body.start_byte(),
         _ => draft.span.end_byte,
     };
-    let text = String::from_utf8_lossy(&source[start..end]);
     match draft.body {
-        Some(_) => collapse_whitespace(&text),
-        None => collapse_whitespace(text.lines().next().unwrap_or("")),
+        Some(_) => collapse_whitespace(&String::from_utf8_lossy(&source[start..end])),
+        None => collapse_whitespace(&first_line(&source[start..end])),
     }
+}
+
+/// The text before the first end of a line.
+pub(crate) fn first_line(source: &[u8]) -> std::borrow::Cow<'_, str> {
+    let end = source.iter().position(|byte| *byte == b'\n');
+    String::from_utf8_lossy(&source[..end.unwrap_or(source.len())])
 }
 
 /// The comments that end on the line before the definition, with no line between them.
@@ -1659,6 +1669,7 @@ impl<'tree> Extractor<'_, 'tree> {
             singleton: false,
             partial: false,
             generated: None,
+            signature: None,
             alias_of: None,
         }
     }
@@ -2503,24 +2514,84 @@ fn rebound_names(parsed: &ParseResult) -> BTreeSet<String> {
     names
 }
 
-/// The names of the inline modules of Rust that contain the definition `owner`,
-/// or that are the definition, from the outermost.
-fn inline_modules<'a>(
+/// The inline modules of a Rust file. The names of one module are read one
+/// time, and not for each name in the module.
+struct InlineModules<'a> {
     symbols: &'a [Symbol],
-    link_facts: &[LinkFacts],
-    owner: Option<usize>,
-) -> Vec<&'a str> {
-    let mut names: Vec<&str> =
-        std::iter::successors(owner, |position| link_facts[*position].parent)
-            .filter(|position| symbols[*position].kind == SymbolKind::Module)
-            .map(|position| symbols[position].name.as_str())
+    /// For each definition, the position of the nearest module that contains
+    /// it or that is the definition. It is empty in a different language.
+    nearest: Vec<Option<usize>>,
+    /// For each definition, the position of the definition that contains it.
+    parents: Vec<Option<usize>>,
+    names: RefCell<HashMap<usize, Rc<[&'a str]>>>,
+}
+
+impl<'a> InlineModules<'a> {
+    fn new(symbols: &'a [Symbol], link_facts: &[LinkFacts], language: Language) -> Self {
+        let mut modules = InlineModules {
+            symbols,
+            nearest: Vec::new(),
+            parents: Vec::new(),
+            names: RefCell::default(),
+        };
+        if language != Language::Rust {
+            return modules;
+        }
+        modules.parents = link_facts.iter().map(|facts| facts.parent).collect();
+        let mut known: Vec<Option<Option<usize>>> = vec![None; symbols.len()];
+        for start in 0..symbols.len() {
+            let mut path = Vec::new();
+            let mut current = Some(start);
+            let found = loop {
+                match current {
+                    None => break None,
+                    Some(position) if known[position].is_some() => {
+                        break known[position].flatten();
+                    }
+                    Some(position) => {
+                        path.push(position);
+                        if symbols[position].kind == SymbolKind::Module {
+                            break Some(position);
+                        }
+                        current = modules.parents[position];
+                    }
+                }
+            };
+            for position in path {
+                known[position] = Some(found);
+            }
+        }
+        modules.nearest = known.into_iter().map(Option::flatten).collect();
+        modules
+    }
+
+    /// The names of the modules that contain the definition `owner`, or that
+    /// are the definition, from the outermost.
+    fn of(&self, owner: Option<usize>) -> Rc<[&'a str]> {
+        let nearest = |owner: Option<usize>| self.nearest.get(owner?).copied().flatten();
+        let Some(module) = nearest(owner) else {
+            return Rc::default();
+        };
+        if let Some(names) = self.names.borrow().get(&module) {
+            return Rc::clone(names);
+        }
+        let above = std::iter::successors(Some(module), |module| nearest(self.parents[*module]));
+        let mut names: Vec<&str> = above
+            .map(|module| self.symbols[module].name.as_str())
             .collect();
-    names.reverse();
-    names
+        names.reverse();
+        let names: Rc<[&str]> = names.into();
+        self.names.borrow_mut().insert(module, Rc::clone(&names));
+        names
+    }
 }
 
 /// Gives the paths of the declared types in the inline modules of Rust from the file.
-fn rust_types_from_file(symbols: &[Symbol], link_facts: &mut [LinkFacts], locals: &mut [Local]) {
+fn rust_types_from_file(
+    inline_modules: &InlineModules<'_>,
+    link_facts: &mut [LinkFacts],
+    locals: &mut [Local],
+) {
     let relative = |text: &str| text.contains("self::") || text.contains("super::");
     let from_file = |text: &mut String, modules: &[&str]| {
         if let Some(path) = lang::rust::type_from_file(text, modules) {
@@ -2529,18 +2600,16 @@ fn rust_types_from_file(symbols: &[Symbol], link_facts: &mut [LinkFacts], locals
     };
     for local in locals {
         if let Some(text) = local.name.type_name.as_mut().filter(|text| relative(text)) {
-            from_file(text, &inline_modules(symbols, link_facts, local.owner));
+            from_file(text, &inline_modules.of(local.owner));
         }
     }
-    for position in 0..link_facts.len() {
-        let facts = &link_facts[position];
+    for facts in link_facts {
         let mut texts = facts
             .return_type
             .iter()
             .chain(facts.parameter_types.iter().flatten());
         if texts.any(|text| relative(text)) {
-            let modules = inline_modules(symbols, link_facts, facts.parent);
-            let facts = &mut link_facts[position];
+            let modules = inline_modules.of(facts.parent);
             let parameters = facts.parameter_types.iter_mut().flatten();
             for text in facts.return_type.iter_mut().chain(parameters) {
                 from_file(text, &modules);
@@ -2775,13 +2844,14 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
             partial: draft.partial,
         });
     }
+    let inline_modules = InlineModules::new(&symbols, &link_facts, parsed.language);
     if parsed.language == Language::Rust {
-        rust_types_from_file(&symbols, &mut link_facts, &mut locals);
+        rust_types_from_file(&inline_modules, &mut link_facts, &mut locals);
     }
     let implementations = implementations
         .into_iter()
         .map(|(name, implemented, owner)| {
-            let modules = inline_modules(&symbols, &link_facts, position_of(owner));
+            let modules = inline_modules.of(position_of(owner));
             let from_file =
                 |text: String| lang::rust::type_from_file(&text, &modules).unwrap_or(text);
             (from_file(name), from_file(implemented))
@@ -2791,7 +2861,7 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
         let relative = path.starts_with("self") || path.starts_with("super");
         (relative && parsed.language == Language::Rust)
             .then(|| {
-                let modules = inline_modules(&symbols, &link_facts, owner);
+                let modules = inline_modules.of(owner);
                 lang::rust::path_from_file(path, &modules)
             })
             .flatten()
