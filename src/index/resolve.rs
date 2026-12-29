@@ -648,6 +648,13 @@ impl Packages<'_> {
     }
 }
 
+/// Keeps `found` in `cache` and gives the value that the cache has. When two
+/// threads find the same value, each one gets the value of the first thread,
+/// so that all users share one list.
+fn kept<K: Eq + std::hash::Hash, V: Clone>(cache: &RwLock<HashMap<K, V>>, key: K, found: V) -> V {
+    cache.write().entry(key).or_insert(found).clone()
+}
+
 impl<'a> Resolver<'a> {
     fn new(files: &'a [FileSymbols], manifests: &'a Manifests) -> Self {
         let mut by_name: HashMap<&str, Vec<Id>> = HashMap::new();
@@ -1028,8 +1035,7 @@ impl<'a> Resolver<'a> {
             return Arc::clone(found);
         }
         let found = Arc::new(self.files_through_loads(file));
-        self.visible_cache.write().insert(file, Arc::clone(&found));
-        found
+        kept(&self.visible_cache, file, found)
     }
 
     /// The files of the same package as `file`, with `file`.
@@ -1350,8 +1356,7 @@ impl<'a> Resolver<'a> {
                 .collect();
             found = Arc::new(types.into_iter().collect());
         }
-        self.types_cache.write().insert(query, Arc::clone(&found));
-        found
+        kept(&self.types_cache, query, found)
     }
 
     fn types_of_query(&self, name: &str, qualifier: Option<&str>, file: usize) -> Arc<Vec<Id>> {
@@ -1430,8 +1435,7 @@ impl<'a> Resolver<'a> {
         let types = self.types_named(name, file);
         let within = types.iter().filter(|id| self.is_within(**id, path));
         let found = Arc::new(within.copied().collect());
-        self.types_in_cache.write().insert(key, Arc::clone(&found));
-        found
+        kept(&self.types_in_cache, key, found)
     }
 
     /// All the types `name` of the language family of `file`. All files share
@@ -1446,8 +1450,7 @@ impl<'a> Resolver<'a> {
         }
         let types = self.named(name, file).filter(|id| self.is_type(*id));
         let found = Arc::new(types.collect());
-        self.types_anywhere.write().insert(key, Arc::clone(&found));
-        found
+        kept(&self.types_anywhere, key, found)
     }
 
     /// The types of `found` that the qualifier selects.
@@ -1848,8 +1851,7 @@ impl<'a> Resolver<'a> {
             .flat_map(|part| of_part(*part))
             .filter(|types| seen.insert(Arc::clone(types)))
             .collect();
-        self.partial_parents.write().insert(*first, found.clone());
-        found
+        kept(&self.partial_parents, *first, found)
     }
 
     /// The types that the superclass of a Ruby class can be. The extractor
@@ -1864,8 +1866,7 @@ impl<'a> Resolver<'a> {
             .first()
             .map(|text| self.ruby_constant(owner, text, true))
             .unwrap_or_default();
-        self.ruby_superclasses.write().insert(owner, found.clone());
-        found
+        kept(&self.ruby_superclasses, owner, found)
     }
 
     /// The traits of the repository that each Rust type implements. The type
@@ -2883,8 +2884,7 @@ impl<'a> Resolver<'a> {
             members.clear();
         }
         let found = Arc::new(members);
-        self.twin_members_cache.write().insert(query, found.clone());
-        found
+        kept(&self.twin_members_cache, query, found)
     }
 
     fn on_types(
