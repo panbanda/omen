@@ -18,6 +18,7 @@ use crate::core::{Error, Result};
 
 pub use blame::{check_git_program, BlameInfo, Blamer};
 pub use changed_files::changed_files;
+#[cfg(feature = "mutation")]
 pub(crate) use changed_files::paths_from_git;
 pub(crate) use log::directory_tree;
 pub use log::{
