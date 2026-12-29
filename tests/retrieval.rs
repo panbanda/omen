@@ -36,6 +36,8 @@ use omen::benchmark::retrieval::{
 };
 use omen::benchmark::truth::{bless, check_ledger, Labels, LedgerEntry, Location};
 use omen::config::Config;
+use omen::semantic::search::{SearchFilters, SearchKind, SearchOutput, SearchResult};
+use omen::semantic::tfidf::MatchBasis;
 use omen::semantic::{SearchConfig, SemanticSearch};
 
 const CORPUS_FILE: &str = "corpus.json";
@@ -114,7 +116,17 @@ fn run_engine(corpus: &Corpus, labels: &BTreeMap<String, Labels>) -> Vec<Outcome
         for query in &case.queries {
             // The complete list, with the default minimum score of the engine.
             // The cut at a rank occurs after the worst-case order.
-            let output = search.search(&query.query, Some(usize::MAX)).unwrap();
+            let search_in = |kind| {
+                let filters = SearchFilters {
+                    kind,
+                    ..SearchFilters::default()
+                };
+                search
+                    .search_filtered(&query.query, Some(usize::MAX), &filters)
+                    .unwrap()
+            };
+            let output = search_in(query.kind);
+            check_the_list_of_types(&output, &search_in(SearchKind::Type), &query.id);
             let expected = expected_locations(query, &labels[&case.case]);
             // The engine has no rule for results of equal score, and their
             // order changes between runs. The worst-case order makes the gate
@@ -141,6 +153,23 @@ fn run_engine(corpus: &Corpus, labels: &BTreeMap<String, Labels>) -> Vec<Outcome
         }
     }
     outcomes
+}
+
+/// A search for functions gives the types only when no function has a word of
+/// the query. The list is then the result of the search for types. A negative
+/// query finds nothing in the two lists.
+fn check_the_list_of_types(output: &SearchOutput, types: &SearchOutput, id: &str) {
+    let rows = |results: &[SearchResult]| serde_json::to_value(results).unwrap();
+    let functions_have_a_word = output.matched == Some(MatchBasis::Words);
+    if output.kind == SearchKind::Type || functions_have_a_word {
+        assert!(output.types.is_empty(), "{id}");
+    } else {
+        assert_eq!(rows(&output.types), rows(&types.results), "{id}");
+        assert_eq!(output.types_match, types.matched, "{id}");
+    }
+    if id.starts_with("x-") {
+        assert!(types.results.is_empty(), "{id}");
+    }
 }
 
 /// The cases of the directory have a `host`, as Vue components do. The
@@ -199,7 +228,24 @@ fn search_results_agree_with_the_labels_or_the_ledger() {
         std::fs::write(root.join(RANKS_FILE), text).unwrap();
     }
 
-    println!("{}", render_table(&metrics_by_language_and_type(&outcomes)));
+    // The table does not pool the searches for functions and for types.
+    for kind in [SearchKind::Function, SearchKind::Type] {
+        let of_kind: BTreeSet<String> = corpus
+            .cases
+            .iter()
+            .flat_map(|case| {
+                let queries = case.queries.iter().filter(|query| query.kind == kind);
+                queries.map(|query| format!("{}/{}", case.language, query.id))
+            })
+            .collect();
+        let outcomes: Vec<Outcome> = outcomes
+            .iter()
+            .filter(|outcome| of_kind.contains(&format!("{}/{}", outcome.language, outcome.id)))
+            .cloned()
+            .collect();
+        println!("{kind:?}");
+        println!("{}", render_table(&metrics_by_language_and_type(&outcomes)));
+    }
 
     let violations = check_ledger(&assertions, &load_ledger(&root));
     let mut report: Vec<String> = violations.iter().map(ToString::to_string).collect();

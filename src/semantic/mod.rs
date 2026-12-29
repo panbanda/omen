@@ -6,7 +6,7 @@
 //! # Architecture
 //!
 //! - **tfidf**: TF-IDF engine (vocabulary, IDF, sparse vector search)
-//! - **chunking**: AST-aware chunking of long functions at statement boundaries
+//! - **chunking**: AST-aware chunking of long functions at statement boundaries, and the documents of types
 //! - **embed**: Text formatting for enriched symbol representation
 //! - **cache**: SQLite storage for symbols and staleness tracking
 //! - **sync**: Incremental indexing and staleness detection
@@ -29,7 +29,7 @@ use crate::config::Config;
 use crate::core::{FileSet, Result};
 
 pub use cache::EmbeddingCache;
-pub use search::{SearchEngine, SearchFilters, SearchOutput, SearchResult};
+pub use search::{SearchEngine, SearchFilters, SearchKind, SearchOutput, SearchResult};
 pub use sync::{PendingWork, SyncManager, SyncStats};
 pub use tfidf::TfidfEngine;
 
@@ -151,7 +151,13 @@ impl SemanticSearch {
     ) -> Result<SearchOutput> {
         let found = SearchEngine::new(&self.cache).find(query, filters, accepts_file)?;
         let count = top_k.unwrap_or(self.config.max_results);
-        Ok(SearchOutput::new(query, &self.root_path, found, count))
+        Ok(SearchOutput::new(
+            query,
+            &self.root_path,
+            filters.kind,
+            found,
+            count,
+        ))
     }
 
     /// True if an index run read the project. The index of a project without

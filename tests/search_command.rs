@@ -2,7 +2,6 @@
 //! up to date, the two give one answer, and each row tells if it is test code.
 
 #[path = "support/fixture.rs"]
-#[allow(dead_code)]
 mod fixture;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -340,4 +339,140 @@ fn a_part_of_a_name_finds_the_symbol_in_each_language_and_in_several_projects() 
         assert_eq!(report["match"], "identifier_parts", "{file}");
         assert_eq!(report["results"][0]["file"], format!("[other] {file}"));
     }
+}
+
+/// The kinds of the labels that `--kind type` gives. A module is a type only in
+/// Ruby.
+fn is_type_label(language: &str, kind: &str) -> bool {
+    match kind {
+        "class" | "struct" | "interface" | "trait" | "enum" | "type_alias" => true,
+        "module" => language == "ruby",
+        _ => false,
+    }
+}
+
+/// `--kind type` gives each type of the labels with its kind, and no other row.
+/// The default gives no type in `results`. The MCP tool agrees.
+#[test]
+fn the_kind_type_gives_the_types_of_each_language() {
+    for (language, extensions) in LANGUAGES {
+        let directory = copy_of(language, "basics");
+        let root = directory.path();
+        let labels: Value = serde_json::from_str(
+            &std::fs::read_to_string(truth_case(language, "basics").join("labels.json")).unwrap(),
+        )
+        .unwrap();
+        let expected: BTreeSet<(String, u64, String, String)> = labels["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|label| is_type_label(language, label["kind"].as_str().unwrap()))
+            .map(|label| {
+                (
+                    label["file"].as_str().unwrap().to_string(),
+                    label["start_line"].as_u64().unwrap(),
+                    label["name"].as_str().unwrap().to_string(),
+                    label["kind"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        let report = cli_json(
+            root,
+            &[
+                "search", "query", extensions, "--top", "0", "--kind", "type",
+            ],
+        );
+        let rows: BTreeSet<(String, u64, String, String)> = report["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["file"].as_str().unwrap().to_string(),
+                    row["start_line"].as_u64().unwrap(),
+                    row["symbol_name"].as_str().unwrap().to_string(),
+                    row["symbol_type"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(rows, expected, "{language}");
+        assert_eq!(expected.is_empty(), *language == "bash");
+        assert_eq!(report["kind"], "type");
+        assert_eq!(report["total_symbols"], expected.len(), "{language}");
+        let mcp = mcp_search(
+            root,
+            &json!({"query": extensions, "kind": "type", "top_k": 1000, "limit": 0}),
+        );
+        assert_eq!(mcp["result"], report, "{language}");
+
+        let functions = cli_json(root, &["search", "query", extensions, "--top", "0"]);
+        assert_eq!(functions["kind"], "function");
+        let mut rows = functions["results"].as_array().unwrap().iter();
+        assert!(
+            rows.all(|row| row["symbol_type"] == "function"),
+            "{language}"
+        );
+        assert_eq!(functions.get("types"), None, "{language}");
+    }
+}
+
+/// No function has the word, thus the types come in a list of their own, with
+/// the fields that each other row has.
+#[test]
+fn a_search_for_functions_gives_the_types_when_no_function_agrees() {
+    let directory = tempfile::tempdir().unwrap();
+    let (root, other) = (
+        directory.path().join("root"),
+        directory.path().join("root/other"),
+    );
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(root.join("plain.py"), "def unrelated():\n    pass\n").unwrap();
+    std::fs::write(
+        other.join("a.rs"),
+        "pub struct Ledger { pub total: u32 }\n\
+         #[cfg(test)]\nmod tests {\n    struct Ledger { fake: u32 }\n}\n",
+    )
+    .unwrap();
+    let report = cli_json(&root, &["search", "query", "ledger", "--top", "1"]);
+    assert_eq!(report["results"], json!([]));
+    assert_eq!(report["match"], Value::Null);
+    assert_eq!(report["types_match"], "words");
+    assert_eq!(report["types"].as_array().unwrap().len(), 1);
+    let mcp = mcp_search(&root, &json!({"query": "ledger", "top_k": 1}));
+    assert_eq!(mcp["result"], report);
+    assert_eq!(
+        mcp["truncated"],
+        json!([{"path": "/types", "total": 2, "returned": 1}])
+    );
+
+    let report = cli_json(&root, &["search", "query", "ledger", "--exclude-tests"]);
+    assert_eq!(report["types"].as_array().unwrap().len(), 1);
+    assert_eq!(report["types"][0]["is_test"], false);
+    assert_eq!(report["tests_excluded"], 1);
+
+    let mcp = mcp_search(
+        &root,
+        &json!({"query": "ledger", "include_projects": ["other"], "files": ["[other] a.rs"]}),
+    );
+    let row = &mcp["result"]["types"][0];
+    assert_eq!(row["project"], "other", "{mcp}");
+    assert_eq!(row["project_file"], "a.rs", "{mcp}");
+
+    let text = std::process::Command::new(env!("CARGO_BIN_EXE_omen"))
+        .arg("-p")
+        .arg(&root)
+        .args(["-f", "text", "search", "query", "ledger"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("Types: 2"), "{text}");
+    assert!(text.contains("(struct, test)"), "{text}");
+    let sarif = std::process::Command::new(env!("CARGO_BIN_EXE_omen"))
+        .arg("-p")
+        .arg(&root)
+        .args(["-f", "sarif", "search", "query", "ledger"])
+        .output()
+        .unwrap();
+    let sarif: Value = serde_json::from_slice(&sarif.stdout).unwrap();
+    assert_eq!(sarif["runs"][0]["results"].as_array().unwrap().len(), 2);
 }

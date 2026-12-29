@@ -24,7 +24,7 @@ most important. A second key breaks each tie, so two runs give the same order.
 | `ownership` | `files` | `concentration`, highest first. Then the number of lines, then the path. |
 | `repomap` | `symbols` | `pagerank`, highest first. Then the file and the position. |
 | `satd` | `items` | Severity, from `critical` to `low`. Then the file and the line. |
-| `search query` | `results` | `score`, highest first. Then the file, the line, and the name. |
+| `search query` | `results`, `types` | `score`, highest first. Then the file, the line, and the name. `--offset` applies to `results`. |
 | `smells` | `smells` | Severity, highest first. Then the type and the components. |
 | `stubs` | `stubs` | Severity, from `high` to `low`. Then the file and the line. |
 | `tdg` | `files` | `total`, lowest first: a low score is much debt. Then the path. |

@@ -11,6 +11,8 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use crate::core::{Error, Result};
 use crate::index::test_code::{test_module_files, ModuleDeclaration, ModuleFile};
 
+use super::search::SearchKind;
+
 /// SQLite cache for semantic search symbols.
 pub struct EmbeddingCache {
     conn: Connection,
@@ -19,7 +21,7 @@ pub struct EmbeddingCache {
 const UPSERT_SYMBOL_SQL: &str = r#"
     INSERT INTO symbols (file_path, symbol_name, symbol_type, parent_name, signature, start_line, end_line, chunk_index, total_chunks, content_hash, enriched_text, cyclomatic_complexity, cognitive_complexity, definition_line, definition_ordinal, is_test)
     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
-    ON CONFLICT(file_path, symbol_name, definition_line, definition_ordinal, chunk_index) DO UPDATE SET
+    ON CONFLICT(file_path, symbol_name, symbol_type, definition_line, definition_ordinal, chunk_index) DO UPDATE SET
         symbol_type = excluded.symbol_type,
         parent_name = excluded.parent_name,
         signature = excluded.signature,
@@ -38,7 +40,7 @@ const UPSERT_SYMBOL_SQL: &str = r#"
 /// makes for one source file change. A cache of a different version then has
 /// rows that are not valid for files that did not change, so omen makes the
 /// tables again and builds the index again.
-const INDEX_VERSION: u32 = 3;
+const INDEX_VERSION: u32 = 4;
 
 const SCHEMA_SQL: &str = r#"
     CREATE TABLE IF NOT EXISTS symbols (
@@ -60,7 +62,7 @@ const SCHEMA_SQL: &str = r#"
         definition_ordinal INTEGER NOT NULL DEFAULT 0,
         is_test INTEGER NOT NULL,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-        UNIQUE(file_path, symbol_name, definition_line, definition_ordinal, chunk_index)
+        UNIQUE(file_path, symbol_name, symbol_type, definition_line, definition_ordinal, chunk_index)
     );
 
     CREATE INDEX IF NOT EXISTS idx_symbols_file_path ON symbols(file_path);
@@ -399,17 +401,24 @@ impl EmbeddingCache {
 
     /// Get all symbols from the cache.
     pub fn get_all_symbols(&self) -> Result<Vec<CachedSymbol>> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT file_path, symbol_name, symbol_type, parent_name, signature, start_line, end_line, chunk_index, total_chunks, content_hash, enriched_text, cyclomatic_complexity, cognitive_complexity, definition_line, definition_ordinal, is_test FROM symbols ORDER BY file_path, definition_line, definition_ordinal, symbol_name, chunk_index")
-            .map_err(|e| Error::analysis(format!("Failed to prepare query: {}", e)))?;
+        self.symbols_where("1")
+    }
 
-        let symbols = stmt
-            .query_map([], row_to_symbol)
-            .and_then(|rows| rows.collect())
-            .map_err(|e| Error::analysis(format!("Failed to query symbols: {}", e)))?;
+    /// The symbols of one kind.
+    pub fn symbols_of(&self, kind: SearchKind) -> Result<Vec<CachedSymbol>> {
+        self.symbols_where(match kind {
+            SearchKind::Function => "symbol_type = 'function'",
+            SearchKind::Type => "symbol_type <> 'function'",
+        })
+    }
 
-        Ok(symbols)
+    fn symbols_where(&self, condition: &'static str) -> Result<Vec<CachedSymbol>> {
+        self.conn
+            .prepare_cached(&format!(
+                "SELECT file_path, symbol_name, symbol_type, parent_name, signature, start_line, end_line, chunk_index, total_chunks, content_hash, enriched_text, cyclomatic_complexity, cognitive_complexity, definition_line, definition_ordinal, is_test FROM symbols WHERE {condition} ORDER BY file_path, definition_line, definition_ordinal, symbol_name, chunk_index"
+            ))
+            .and_then(|mut stmt| stmt.query_map([], row_to_symbol)?.collect())
+            .map_err(|e| Error::analysis(format!("Failed to query symbols: {e}")))
     }
 
     /// Get all symbols for a specific file.

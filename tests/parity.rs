@@ -563,6 +563,7 @@ const PARAMETER_FLAGS: &[((&str, &str), &str)] = &[
     (("search", "top_k"), "top"),
     (("search", "min_score"), "min_score"),
     (("search", "files"), "files"),
+    (("search", "kind"), "kind"),
     (("search", "max_complexity"), "max_complexity"),
     (("search", "include_projects"), "include_project"),
     (("get_symbol", "name"), "name"),

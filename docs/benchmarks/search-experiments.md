@@ -1,6 +1,6 @@
-# Search: three experiments on the TF-IDF engine
+# Search: experiments on the TF-IDF engine
 
-This file records three experiments before the first run. Omen keeps TF-IDF for
+This file records five experiments, each before its first run. Omen keeps TF-IDF for
 `search` (see `search-bm25f.md`). We did not measure the first two on that
 engine. The text of "Pre-registration" does not change after the first run.
 
@@ -415,3 +415,57 @@ The adoption rule for the queries of the base, for D and for E:
 
 A gain does not pay for a loss. A new query for a type that fails goes into the
 ledger as a failure. We do not remove it, and we do not change its text.
+
+### Result of experiments D and E
+
+Omen adopts D and E. The base has 296 queries with an expected symbol and 42
+negative queries. The new queries are 76, for the 13 fixture languages that
+have types. The four conditions of the adoption rule are true.
+
+| Measure | Queries |
+|---|---|
+| Queries of the base with a worse rank | 0 of 296 |
+| Queries of the base that gain a rank where the base has none | 10 of 296 |
+| Queries of the base with a better rank, where the base has a rank | 0 of 296 |
+| Negative queries with a result, or with a type, for the two kinds | 0 of 42 |
+| Entries that the ledger loses | 19 of 173 |
+| Entries that the ledger gains | 0 |
+| New queries for types with the expected type at rank 1 | 76 of 76 |
+
+All 10 gains come from D: `bash/i-part-receiver`, `c/i-part-area`,
+`cpp/i-part-overload`, `csharp/i-part-real`, `go/i-part-here`,
+`java/i-part-real`, `jsx/i-part-click`, `ruby/i-part-parens`,
+`rust/i-part-here`, and `tsx/i-part-click`. Each has rank 1, but
+`rust/i-part-here` has rank 2. Experiment C also gained `bash/i-part-local` and
+`rust/n-count-map`. D does not, because a different function has a full word of
+each query. That is the cost of a fallback that starts only at zero results.
+
+These cells change. Each has hit@1, hit@5, hit@10, and MRR. Each other cell of
+the base is the same.
+
+| Language | Type | Queries | Base | D and E |
+|---|---|---|---|---|
+| bash | identifier | 7 | 0.714 / 0.714 / 0.714 / 0.714 | 0.857 / 0.857 / 0.857 / 0.857 |
+| c | identifier | 7 | 0.714 / 0.714 / 0.714 / 0.714 | 0.857 / 0.857 / 0.857 / 0.857 |
+| cpp | identifier | 8 | 0.750 / 0.750 / 0.750 / 0.750 | 0.875 / 0.875 / 0.875 / 0.875 |
+| csharp | identifier | 8 | 0.750 / 0.750 / 0.750 / 0.750 | 0.875 / 0.875 / 0.875 / 0.875 |
+| go | identifier | 8 | 0.875 / 0.875 / 0.875 / 0.875 | 1.000 / 1.000 / 1.000 / 1.000 |
+| java | identifier | 8 | 0.750 / 0.750 / 0.750 / 0.750 | 0.875 / 0.875 / 0.875 / 0.875 |
+| jsx | identifier | 8 | 0.875 / 0.875 / 0.875 / 0.875 | 1.000 / 1.000 / 1.000 / 1.000 |
+| ruby | identifier | 8 | 0.750 / 0.750 / 0.750 / 0.750 | 0.875 / 0.875 / 0.875 / 0.875 |
+| rust | identifier | 7 | 0.714 / 0.714 / 0.714 / 0.714 | 0.714 / 0.857 / 0.857 / 0.786 |
+| tsx | identifier | 9 | 0.667 / 0.667 / 0.667 / 0.667 | 0.778 / 0.778 / 0.778 / 0.778 |
+
+Limits of this result:
+
+- The 76 queries for types are not a difficult test. A fixture has 3 to 12
+  types, and an author wrote the queries with the words of the source. A
+  repository with many types can give a lower value. This corpus does not
+  measure it.
+- The key `types` of a search for functions is rare. 28 queries of the base
+  expect a type, or a type and a function. For 26 of them, a function has a
+  word of the query, for example because it uses the type, thus `types` is
+  absent. For the other 2, `java/n-units` and `tsx/i-part-props`, the type has
+  rank 1 in `types`. A caller that wants a type must use `--kind type`.
+
+To reproduce, run `cargo test --test retrieval -- --nocapture`.

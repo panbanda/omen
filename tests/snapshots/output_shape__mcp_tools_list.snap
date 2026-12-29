@@ -783,10 +783,15 @@ expression: "responses[0]"
         "name": "score"
       },
       {
-        "description": "Finds the symbols that agree best with a query. The query can have the words of a description or a code snippet. The tool matches terms. It does not use embeddings.",
+        "description": "Finds the symbols that agree best with a query. The query can have the words of a description or a code snippet. The tool compares full words. Only when no such symbol has a word of the query, it compares the parts of the identifiers, and `match` is `identifier_parts`. It does not use embeddings.",
         "inputSchema": {
           "additionalProperties": false,
           "properties": {
+            "exclude_tests": {
+              "default": false,
+              "description": "If true, the result does not list the rows that are test code, and `tests_excluded` gives their number. Each row has `is_test`. The summary is for all the code.",
+              "type": "boolean"
+            },
             "files": {
               "description": "The files in which to search, as paths from the root of their project. The default is all files. With `include_projects`, a path applies to each project, and a path with a `[label] ` before it, as in the `file` of a result, applies to that project.",
               "items": {
@@ -800,6 +805,15 @@ expression: "responses[0]"
                 "type": "string"
               },
               "type": "array"
+            },
+            "kind": {
+              "default": "function",
+              "description": "`function` searches in functions, methods, and constructors. `type` searches in classes, structs, interfaces, traits, enums, type aliases, and Ruby modules. A search with `function` gives the types that agree in `types`, but only when no function has a word of the query.",
+              "enum": [
+                "function",
+                "type"
+              ],
+              "type": "string"
             },
             "limit": {
               "default": 50,

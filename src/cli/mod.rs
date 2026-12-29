@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use crate::semantic::search::SearchKind;
+
 pub use crate::config::GateMode;
 
 /// Omen - Code analysis CLI for technical debt and complexity metrics.
@@ -756,6 +758,11 @@ pub struct SearchQueryArgs {
     /// Limit search to specific files (comma-separated)
     #[arg(long)]
     pub files: Option<String>,
+
+    /// Search in functions and methods, or in types. A search for functions
+    /// also gives the types that agree when no function has a word of the query
+    #[arg(long, value_enum, default_value = "function")]
+    pub kind: SearchKind,
 
     /// Remove functions with a cyclomatic complexity above this value
     #[arg(long)]

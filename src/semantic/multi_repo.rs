@@ -10,7 +10,7 @@ use std::sync::Arc;
 use crate::config::Config;
 use crate::core::{Error, Result};
 
-use super::search::documents;
+use super::search::{documents, SearchKind};
 use super::tfidf::{MatchBasis, TfidfEngine};
 use super::{PendingWork, SearchConfig, SemanticSearch};
 
@@ -104,12 +104,12 @@ impl Projects {
         &self.labels
     }
 
-    /// Fits one engine from the symbols of all the projects.
-    pub fn fit(&self, basis: MatchBasis) -> Result<TfidfEngine> {
+    /// Fits one engine from the symbols of one kind of all the projects.
+    pub fn fit(&self, kind: SearchKind, basis: MatchBasis) -> Result<TfidfEngine> {
         let mut docs = Vec::new();
         for (position, search) in self.searches.iter().enumerate() {
             let label = self.labels.get(position).map(String::as_str);
-            docs.extend(documents(&search.cache, label)?);
+            docs.extend(documents(&search.cache, kind, label)?);
         }
         Ok(TfidfEngine::fit_by(basis, &docs))
     }
@@ -208,7 +208,7 @@ type EngineKey = Vec<(PathBuf, Option<String>, blake3::Hash)>;
 const MAX_PROJECT_SETS: usize = 2;
 
 /// The engines of one state of a set of projects.
-type Engines = Vec<(MatchBasis, Arc<TfidfEngine>)>;
+type Engines = Vec<((SearchKind, MatchBasis), Arc<TfidfEngine>)>;
 
 /// The fitted engines that a server keeps. The fit is most of the time of a
 /// search, and its result is the same until an index changes.
@@ -220,7 +220,12 @@ pub struct EngineCache {
 
 impl EngineCache {
     /// The engine of the projects in their present state.
-    pub fn load(&mut self, projects: &Projects, basis: MatchBasis) -> Result<Arc<TfidfEngine>> {
+    pub fn load(
+        &mut self,
+        projects: &Projects,
+        kind: SearchKind,
+        basis: MatchBasis,
+    ) -> Result<Arc<TfidfEngine>> {
         // In a read transaction, the digest and the symbols are of one state,
         // also when a different process writes the index.
         let transactions = projects
@@ -252,11 +257,11 @@ impl EngineCache {
                 (key, Engines::new())
             }
         };
-        let engine = match fitted.iter().find(|(known, _)| *known == basis) {
+        let engine = match fitted.iter().find(|(known, _)| *known == (kind, basis)) {
             Some((_, engine)) => Arc::clone(engine),
             None => {
-                let engine = Arc::new(projects.fit(basis)?);
-                fitted.push((basis, Arc::clone(&engine)));
+                let engine = Arc::new(projects.fit(kind, basis)?);
+                fitted.push(((kind, basis), Arc::clone(&engine)));
                 engine
             }
         };
@@ -384,7 +389,9 @@ mod tests {
         write_project(&second, "pub fn parse_args() { read(); }\n");
 
         let projects = Projects::open(&first, std::slice::from_ref(&second)).unwrap();
-        let engine = projects.fit(MatchBasis::Words).unwrap();
+        let engine = projects
+            .fit(SearchKind::Function, MatchBasis::Words)
+            .unwrap();
         assert_eq!(engine.len(), 2);
         let results = search(&engine, "read");
         let mut found = files(&results);
@@ -393,7 +400,10 @@ mod tests {
 
         let alone = Projects::open(&first, &[]).unwrap();
         assert_eq!(
-            files(&search(&alone.fit(MatchBasis::Words).unwrap(), "read")),
+            files(&search(
+                &alone.fit(SearchKind::Function, MatchBasis::Words).unwrap(),
+                "read"
+            )),
             ["lib.rs"]
         );
     }
@@ -427,7 +437,12 @@ mod tests {
             "{notices:?}"
         );
         assert_eq!(update(&mut projects), [""; 0]);
-        let results = search(&projects.fit(MatchBasis::Words).unwrap(), "read");
+        let results = search(
+            &projects
+                .fit(SearchKind::Function, MatchBasis::Words)
+                .unwrap(),
+            "read",
+        );
         assert_eq!(files(&results), ["a.rs", "b.rs"]);
     }
 
@@ -450,7 +465,12 @@ mod tests {
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert!(notices[0].contains("other/.omen/search.db"), "{notices:?}");
         assert!(notices[0].contains("in memory"), "{notices:?}");
-        let results = search(&projects.fit(MatchBasis::Words).unwrap(), "read");
+        let results = search(
+            &projects
+                .fit(SearchKind::Function, MatchBasis::Words)
+                .unwrap(),
+            "read",
+        );
         assert_eq!(files(&results), ["[other] lib.rs", "[root] lib.rs"]);
 
         // The file of the index is not a database.
@@ -460,7 +480,13 @@ mod tests {
         let mut projects = Projects::open(&other, &[]).unwrap();
         assert_eq!(update(&mut projects).len(), 1);
         assert_eq!(
-            search(&projects.fit(MatchBasis::Words).unwrap(), "read").len(),
+            search(
+                &projects
+                    .fit(SearchKind::Function, MatchBasis::Words)
+                    .unwrap(),
+                "read"
+            )
+            .len(),
             1
         );
     }
@@ -509,45 +535,74 @@ mod tests {
         let both = || Projects::open(&root, std::slice::from_ref(&other)).unwrap();
 
         let mut cache = EngineCache::default();
-        let engine = cache.load(&alone(), MatchBasis::Words).unwrap();
-        let labelled = cache.load(&both(), MatchBasis::Words).unwrap();
+        let engine = cache
+            .load(&alone(), SearchKind::Function, MatchBasis::Words)
+            .unwrap();
+        let labelled = cache
+            .load(&both(), SearchKind::Function, MatchBasis::Words)
+            .unwrap();
         assert!(Arc::ptr_eq(
             &engine,
-            &cache.load(&alone(), MatchBasis::Words).unwrap()
+            &cache
+                .load(&alone(), SearchKind::Function, MatchBasis::Words)
+                .unwrap()
         ));
         assert!(Arc::ptr_eq(
             &labelled,
-            &cache.load(&both(), MatchBasis::Words).unwrap()
+            &cache
+                .load(&both(), SearchKind::Function, MatchBasis::Words)
+                .unwrap()
         ));
 
         // The two bases of one set of projects stay together.
-        let parts = cache.load(&alone(), MatchBasis::IdentifierParts).unwrap();
+        let parts = cache
+            .load(&alone(), SearchKind::Function, MatchBasis::IdentifierParts)
+            .unwrap();
         assert!(!Arc::ptr_eq(&engine, &parts));
-        let again = cache.load(&alone(), MatchBasis::IdentifierParts).unwrap();
+        let again = cache
+            .load(&alone(), SearchKind::Function, MatchBasis::IdentifierParts)
+            .unwrap();
         assert!(Arc::ptr_eq(&parts, &again));
-        let words = cache.load(&alone(), MatchBasis::Words).unwrap();
+        let words = cache
+            .load(&alone(), SearchKind::Function, MatchBasis::Words)
+            .unwrap();
         assert!(Arc::ptr_eq(&engine, &words));
         assert_eq!(cache.engines.len(), MAX_PROJECT_SETS);
 
         // A changed file, a new file, and a removed file each change the index.
         std::fs::write(root.join("lib.rs"), "pub fn changed() { read(); }\n").unwrap();
         index(&root);
-        let changed = cache.load(&alone(), MatchBasis::Words).unwrap();
+        let changed = cache
+            .load(&alone(), SearchKind::Function, MatchBasis::Words)
+            .unwrap();
         assert_eq!(search(&changed, "read")[0].symbol_name, "changed");
         assert_eq!(search(&changed, "read").len(), 1);
         std::fs::write(root.join("new.rs"), "pub fn added() { read(); }\n").unwrap();
         index(&root);
         assert_eq!(
-            search(&cache.load(&alone(), MatchBasis::Words).unwrap(), "read").len(),
+            search(
+                &cache
+                    .load(&alone(), SearchKind::Function, MatchBasis::Words)
+                    .unwrap(),
+                "read"
+            )
+            .len(),
             2
         );
         std::fs::remove_file(root.join("lib.rs")).unwrap();
         index(&root);
-        let results = search(&cache.load(&alone(), MatchBasis::Words).unwrap(), "read");
+        let results = search(
+            &cache
+                .load(&alone(), SearchKind::Function, MatchBasis::Words)
+                .unwrap(),
+            "read",
+        );
         assert_eq!(files(&results), ["new.rs"]);
         assert_eq!(
             files(&search(
-                &cache.load(&both(), MatchBasis::Words).unwrap(),
+                &cache
+                    .load(&both(), SearchKind::Function, MatchBasis::Words)
+                    .unwrap(),
                 "added"
             ))
             .len(),
@@ -555,7 +610,9 @@ mod tests {
         );
 
         let more = Projects::open(&root, std::slice::from_ref(&third)).unwrap();
-        cache.load(&more, MatchBasis::Words).unwrap();
+        cache
+            .load(&more, SearchKind::Function, MatchBasis::Words)
+            .unwrap();
         assert_eq!(cache.engines.len(), MAX_PROJECT_SETS);
     }
 }

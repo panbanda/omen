@@ -188,8 +188,8 @@ while the fingerprint is the same. `sources` is the number of source files.
   total 1 when the budget removed that object.
 - `get_symbol`: `/source`, in lines, when `max_source_lines` cut the source.
 - `context`: each list that `max_tokens` cut.
-- `search`: `/results` when `top_k` cut the
-  results that the filters accepted.
+- `search`: `/results` and `/types` when `top_k` cut the rows that the filters
+  accepted.
 - `diff`: `/symbols/*/direct_callers` when `max_callers` cut the callers of a
   symbol on this page.
 
@@ -265,6 +265,20 @@ definitions that `exclude_tests` removed and that the other filters accept.
 Each search first updates the index in `.omen/search.db`, so that it agrees
 with the present files. When the server cannot write that file, it makes the
 index in memory for each search and writes a warning on stderr. An empty `include_projects` is the same as no `include_projects`.
+
+`kind` selects the list. `function`, the default, searches in functions,
+methods, and constructors. `type` searches in classes, structs, interfaces,
+traits, enums, type aliases, and Ruby modules. A type of Go or Rust has the
+names of the methods in its own file, not of those in a different file.
+
+The search compares full words. Only when no definition of the `kind` has a
+word of the query, it compares the parts of the identifiers: `real` then finds
+`doubledReal`. `match` gives the terms that it compared: `words`,
+`identifier_parts`, or `null` when nothing agrees. The filters do not start
+this fallback. In that case, a search for functions also gives the types that
+agree, in `types`, with their own `types_match`. `results` never mixes the two.
+`limit` and `offset` page `results`. Use `kind: "type"` to page the types.
+
 With `include_projects`, the `file` of each result has a `[label] ` before the
 path. The index of each included project obeys the configuration of that
 project. Thus a project does not need

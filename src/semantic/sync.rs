@@ -17,7 +17,10 @@ use crate::index::extract::extract_file;
 use crate::index::test_code::{module_declarations, ModuleDeclaration};
 
 use super::cache::{CachedSymbol, EmbeddingCache};
-use super::chunking::{definition_ordinals, extract_chunks, format_chunk_text, searchable_symbols};
+use super::chunking::{
+    definition_ordinals, extract_chunks, format_chunk_text, searchable_symbols, type_chunks,
+    FUNCTION_TYPE,
+};
 
 /// Result of parsing a single file.
 struct ParsedFile {
@@ -239,15 +242,22 @@ fn parse_file(path: &Path, root_path: &Path) -> Result<ParsedFile> {
 
     let symbols = extract_chunks(&parse_result.source, &facts, &rel_path)
         .into_iter()
+        .chain(type_chunks(&parse_result.source, &facts, &rel_path))
         .map(|chunk| {
             let enriched_text = format_chunk_text(&chunk);
 
-            // Look up the complexity of the definition of the chunk.
-            let complexity = complexity_entries.get(&(
-                chunk.symbol_name.clone(),
-                chunk.definition_line,
-                chunk.definition_ordinal,
-            ));
+            // Look up the complexity of the definition of the chunk. A type
+            // has no complexity, and it can have the name and the line of its
+            // constructor.
+            let complexity = (chunk.symbol_type == FUNCTION_TYPE)
+                .then(|| {
+                    complexity_entries.get(&(
+                        chunk.symbol_name.clone(),
+                        chunk.definition_line,
+                        chunk.definition_ordinal,
+                    ))
+                })
+                .flatten();
 
             CachedSymbol {
                 content_hash: hash_string(&enriched_text),
@@ -320,6 +330,29 @@ pub fn hash_string(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::semantic::search::SearchKind;
+
+    /// The class and its constructor have one name and one line.
+    #[test]
+    fn a_type_does_not_get_the_complexity_of_its_constructor() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("A.java");
+        std::fs::write(&path, "class A { A(int x) { if (x > 0) { x++; } } }\n").unwrap();
+        let parsed = parse_file(&path, directory.path()).unwrap();
+        let rows: Vec<(&str, Option<u32>)> = parsed
+            .symbols
+            .iter()
+            .map(|symbol| (symbol.symbol_type.as_str(), symbol.cyclomatic_complexity))
+            .collect();
+        assert_eq!(rows, [("function", Some(2)), ("class", None)]);
+
+        let cache = EmbeddingCache::in_memory().unwrap();
+        for symbol in &parsed.symbols {
+            cache.upsert_symbol(symbol).unwrap();
+        }
+        assert_eq!(cache.symbols_of(SearchKind::Function).unwrap().len(), 1);
+        assert_eq!(cache.symbols_of(SearchKind::Type).unwrap().len(), 1);
+    }
 
     #[test]
     fn test_parse_file_extracts_chunks_with_complexity() {

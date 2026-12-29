@@ -708,6 +708,9 @@ omen search query "authentication" --files src/auth/session.rs,src/middleware/au
 # Cross-repo search. The command also updates the index of the other project
 omen search query "retry logic" --include-project /path/to/other-repo
 
+# Search in the types: classes, structs, interfaces, traits, enums, and aliases
+omen search query "retry policy" --kind type
+
 # Remove complex functions and test code
 omen search query "parse config" --max-complexity 10 --exclude-tests
 
@@ -718,17 +721,19 @@ omen search index --force
 
 **How it works:**
 
-1. **Symbol extraction** - Extracts functions from your codebase using tree-sitter
+1. **Symbol extraction** - Extracts functions and types from your codebase using tree-sitter. A type has one document with its documentation, its declaration, and the names of its members, without the bodies of its methods
 2. **AST-aware chunking** - Splits long functions at statement boundaries so each chunk is focused and self-contained. Parent type context (class, struct, impl) is preserved.
 3. **TF-IDF indexing** - Builds a sparse vector index with L2-normalized cosine similarity. Indexes in ~1-2 seconds for typical codebases.
 4. **Incremental updates** - Each query first compares the hash of each file with the index and reads only the files that changed. Thus the results always agree with the present files.
 5. **Deduplication** - Each symbol appears once in results (best-scoring chunk wins)
+6. **Two lists** - `results` has functions, or types with `--kind type`. The two are never in one list, thus a type does not change the rank of a function
+7. **Fallback** - The search compares full words. Only when no function has a word of the query, it compares the parts of the identifiers, so `real` finds `doubledReal`, and it gives the types that agree in `types`. `match` and `types_match` give the terms that it compared: `words` or `identifier_parts`
 
 Queries return at most 10 results by default and discard each symbol that has no term of the query. Use `--min-score` to set a higher limit. The index is stored in `.omen/search.db`. A query writes a line on stderr only when it has files to update. When omen cannot write the file, as in a read-only directory, it makes the index of that search in memory, gives the same results, and writes a warning on stderr. Each result has `is_test`, and `--exclude-tests` removes test code and adds `tests_excluded`.
 
 **Features:**
 
-- **Snippet queries** - Use a code snippet as the query. The tokenizer splits each identifier in the snippet into its words.
+- **Snippet queries** - Use a code snippet as the query. The search compares its words and its pairs of adjacent words.
 - **Complexity filtering** - Exclude high-complexity functions from results (`--max-complexity`, `max_complexity` in MCP)
 - **Multi-repo search** - Query across multiple project indexes with unified IDF scoring (`--include-project`)
 - **Per-function metrics** - Results include cyclomatic and cognitive complexity when available
@@ -742,7 +747,7 @@ Queries return at most 10 results by default and discard each symbol that has no
 | Storage | SQLite in `.omen/search.db` |
 | Dependencies | Zero external (pure Rust TF-IDF) |
 
-**Why it matters:** Traditional grep/ripgrep finds exact matches. Semantic search finds code that *means* the same thing even with different naming. Ask "how do we validate user input" and find functions named `sanitize_params`, `check_request`, or `validate_form`.
+**Why it matters:** Traditional grep/ripgrep finds exact matches. This search ranks each function by the words of its name, its path, and its body. Ask for "validate user input" and find the functions that have these words, the best first. It does not know synonyms: a function that has no word of the query is not a result.
 
 > [!TIP]
 > The first query in a large codebase builds the full index. Run `omen search index` ahead of time, for example in CI, to make that query fast.

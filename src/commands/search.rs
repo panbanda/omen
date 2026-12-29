@@ -9,7 +9,7 @@ use crate::config::Config;
 use crate::core::{Error, Result};
 use crate::output::Format;
 use crate::semantic::multi_repo::Projects;
-use crate::semantic::search::find;
+use crate::semantic::search::{find, SearchKind, SearchResult};
 use crate::semantic::tfidf::MatchBasis;
 use crate::semantic::{SearchConfig, SearchFilters, SearchOutput, SemanticSearch};
 
@@ -63,6 +63,8 @@ pub fn run(
             };
             let mut output = query(path, config, &args, limit.saturating_add(offset))?;
             output.results.drain(..offset.min(output.results.len()));
+            // `--offset` pages `results`. `--kind type` pages the types.
+            output.types.truncate(limit);
 
             match format {
                 Format::Json | Format::JsonCompact | Format::Mermaid => {
@@ -74,7 +76,12 @@ pub fn run(
                     if output.matched == Some(MatchBasis::IdentifierParts) {
                         say!(
                             out,
-                            "Match: parts of identifiers, because no symbol has a word of the query"
+                            "Match: parts of identifiers, because no {} has a word of the query",
+                            if args.kind == SearchKind::Type {
+                                "type"
+                            } else {
+                                "function"
+                            }
                         );
                     }
                     if let Some(excluded) = output.tests_excluded {
@@ -82,25 +89,10 @@ pub fn run(
                     }
                     say!(out, "Results: {}\n", output.results.len());
 
-                    for (i, result) in output.results.iter().enumerate() {
-                        say!(
-                            out,
-                            "{}. {} ({}{}) - score: {:.3}",
-                            i + 1,
-                            result.symbol_name,
-                            result.symbol_type,
-                            if result.is_test { ", test" } else { "" },
-                            result.score
-                        );
-                        say!(
-                            out,
-                            "   {}:{}-{}",
-                            result.file,
-                            result.start_line,
-                            result.end_line
-                        );
-                        say!(out, "   {}", result.signature);
-                        say!(out);
+                    say_results(out, &output.results)?;
+                    if !output.types.is_empty() {
+                        say!(out, "Types: {}\n", output.types.len());
+                        say_results(out, &output.types)?;
                     }
                 }
                 Format::Sarif => format.format(&output, &mut out)?,
@@ -108,6 +100,30 @@ pub fn run(
         }
     }
 
+    Ok(())
+}
+
+fn say_results(out: &mut dyn Write, results: &[SearchResult]) -> Result<()> {
+    for (i, result) in results.iter().enumerate() {
+        say!(
+            out,
+            "{}. {} ({}{}) - score: {:.3}",
+            i + 1,
+            result.symbol_name,
+            result.symbol_type,
+            if result.is_test { ", test" } else { "" },
+            result.score
+        );
+        say!(
+            out,
+            "   {}:{}-{}",
+            result.file,
+            result.start_line,
+            result.end_line
+        );
+        say!(out, "   {}", result.signature);
+        say!(out);
+    }
     Ok(())
 }
 
@@ -159,14 +175,21 @@ fn query(
         min_score: args.min_score,
         max_complexity: args.max_complexity,
         exclude_tests: args.exclude_tests,
+        kind: args.kind,
     };
     let found = find(
         &args.query,
         &filters,
         |file| filter.accepts(file),
-        |basis| projects.fit(basis).map(Arc::new),
+        |kind, basis| projects.fit(kind, basis).map(Arc::new),
     )?;
-    Ok(SearchOutput::new(&args.query, root, found, count))
+    Ok(SearchOutput::new(
+        &args.query,
+        root,
+        args.kind,
+        found,
+        count,
+    ))
 }
 
 /// The values of a flag that takes a list with commas.
