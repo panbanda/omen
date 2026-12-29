@@ -43,7 +43,7 @@ use crate::core::{
 use crate::index::build::CodeIndex;
 use crate::index::model::{ReferenceKind, ResolutionBasis, ResolutionStatus, Symbol};
 use crate::parser::queries::{
-    get_boolean_expression_types, get_constant_node_types, get_decision_node_types,
+    get_binary_expression_types, get_constant_node_types, get_decision_node_types,
     get_flat_node_types, get_logical_expression_types, get_nesting_node_types, get_operator,
     is_default_branch, is_guard_of_case, is_logical_operator, is_short_ternary,
 };
@@ -1116,7 +1116,7 @@ impl<'a> LogicalRuns<'a> {
         Self {
             // A Bash list of commands is not a logical expression.
             logical_types: match lang {
-                Language::Bash => get_boolean_expression_types(lang),
+                Language::Bash => get_binary_expression_types(lang),
                 _ => get_logical_expression_types(lang),
             },
             operator_at_level: Vec::new(),
