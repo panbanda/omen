@@ -6,7 +6,8 @@ use std::rc::Rc;
 use tree_sitter::Node;
 
 use crate::index::extract::{
-    find_descendant, first_line, Context, DefinitionRule, Draft, LanguageSpec, Linked, NameRule,
+    find_descendant, first_line, type_argument_names, Context, DefinitionRule, Draft, LanguageSpec,
+    NameRule,
 };
 use crate::index::model::{Exported, Span, SymbolKind};
 
@@ -352,6 +353,20 @@ impl LanguageSpec for Go {
         let position = *value_positions(values, context).get(&node.id())?;
         let name = *declared_names(values, context)?.get(position)?;
         (name.kind() == IDENTIFIER && context.text(name) != "_").then_some(name)
+    }
+
+    /// The names in the receiver `(m *Map[K, T])`.
+    fn owner_parameters<'tree>(
+        &self,
+        draft: &Draft<'tree>,
+        context: &Context<'_, 'tree>,
+    ) -> Vec<String> {
+        draft
+            .node
+            .child_by_field_name("receiver")
+            .and_then(|receiver| find_descendant(receiver, &["type_arguments"]))
+            .map(|arguments| type_argument_names(arguments, context))
+            .unwrap_or_default()
     }
 
     fn refine<'tree>(&self, draft: &mut Draft<'tree>, context: &Context<'_, 'tree>) -> bool {

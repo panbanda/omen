@@ -2248,6 +2248,9 @@ impl<'a> Resolver<'a> {
             return Some(id);
         }
         let container = symbol.container.as_ref()?;
+        if self.facts(id).blanket_implementation {
+            return None;
+        }
         let parent = self.facts(id).parent.map(|position| (id.0, position));
         if let Some(parent) = parent.filter(|parent| is_container(self.symbol(*parent))) {
             if self.symbol(parent).name == *container {
@@ -2405,7 +2408,8 @@ impl<'a> Resolver<'a> {
             let (_, name) = split_type(type_name);
             // The declared type of a loop variable is the type of the element.
             if !name.is_empty() && !["var", "auto", "let", "_"].contains(&name.as_str()) {
-                return Some(self.types_of_text(type_name, file, false));
+                let at = self.byte_of(local, file);
+                return Some(self.declared_types(type_name, file, at, false));
             }
         }
         if depth > 4 {
@@ -2537,7 +2541,8 @@ impl<'a> Resolver<'a> {
         } else if let Some(local) = self.local(chain, file, root, at) {
             if fields.is_empty() && element {
                 let declared = local.name.type_name.as_deref()?;
-                return Some(self.types_of_text(declared, file, true));
+                let at = self.byte_of(local, file);
+                return Some(self.declared_types(declared, file, at, true));
             }
             self.local_types(local, file, depth + 1)?
         } else {
@@ -2661,6 +2666,9 @@ impl<'a> Resolver<'a> {
         let symbol = self.symbol(*callee);
         let own_type = || {
             let container = symbol.container.as_deref()?;
+            if self.facts(*callee).blanket_implementation {
+                return Some(Vec::new());
+            }
             Some(self.types(container, None, callee.0).to_vec())
         };
         if symbol.kind == SymbolKind::Constructor || is_container(symbol) {
@@ -2683,11 +2691,12 @@ impl<'a> Resolver<'a> {
         // A type parameter of a TypeScript function is not a type of the
         // repository. Only an argument that is a class gives its value.
         let result_name = required_type(declared);
-        if self
-            .facts(*callee)
-            .type_parameters
-            .iter()
-            .any(|parameter| parameter == result_name)
+        if self.family(callee.0) == Family::Ecma
+            && self
+                .facts(*callee)
+                .type_parameters
+                .iter()
+                .any(|parameter| parameter == result_name)
         {
             if !whole {
                 return None;
@@ -2713,7 +2722,81 @@ impl<'a> Resolver<'a> {
         if ["Self", "self", "static"].contains(&name.as_str()) {
             return if element { None } else { own_type() };
         }
+        let at = symbol.name_range.start_byte;
+        if let Some(parameter) = self.type_parameter(declared, callee.0, at, element) {
+            let argument = self.receiver_type_argument(file, position, *callee, &parameter);
+            return Some(argument.unwrap_or_default());
+        }
         Some(self.types_of_text(declared, callee.0, element))
+    }
+
+    /// Tells if `name` is a type parameter at the byte `at` of the file. It
+    /// then names no type of the repository.
+    fn is_type_parameter(&self, file: usize, name: &str, at: usize) -> bool {
+        let parameters = &self.files[file].members.type_parameters;
+        parameters.hides(name.as_bytes(), at, at)
+    }
+
+    /// The type parameter that the text of a declared type names at the byte
+    /// `at`. With `element`, the text gives a list, and the result is the type
+    /// parameter that its elements have.
+    fn type_parameter(&self, text: &str, file: usize, at: usize, element: bool) -> Option<String> {
+        let text = required_type(text);
+        let text = match element_type(text) {
+            Some(inner) if element => required_type(inner),
+            _ => text,
+        };
+        let (qualifier, name) = split_type(text);
+        (qualifier.is_none() && self.is_type_parameter(file, &name, at)).then_some(name)
+    }
+
+    /// The result of `types_of_text` for a text at the byte `at`. A type
+    /// parameter gives no type.
+    fn declared_types(&self, text: &str, file: usize, at: usize, element: bool) -> Vec<Id> {
+        match self.type_parameter(text, file, at, element) {
+            Some(_) => Vec::new(),
+            None => self.types_of_text(text, file, element),
+        }
+    }
+
+    /// A byte of the definition that binds a local name. The type parameters
+    /// of the definition are in scope there.
+    fn byte_of(&self, local: &Local, file: usize) -> usize {
+        match local.owner {
+            Some(owner) => self.files[file].symbols[owner].name_range.start_byte,
+            None => local.name.value_start().unwrap_or_default(),
+        }
+    }
+
+    /// The type that replaces the type parameter `parameter` in the result of
+    /// `callee`: the type argument at its place in the declared type of the
+    /// receiver, as `Handle` in `Entry<Handle>`. `None` when the receiver is
+    /// not a name with a declared type, or when that type is not the type that
+    /// has the callee.
+    fn receiver_type_argument(
+        &self,
+        file: usize,
+        position: usize,
+        callee: Id,
+        parameter: &str,
+    ) -> Option<Vec<Id>> {
+        let place = self
+            .facts(callee)
+            .owner_parameters
+            .iter()
+            .position(|name| name == parameter)?;
+        let site = &self.files[file].reference_facts[position];
+        let Some(Receiver::Name(receiver)) = &self.files[file].references[position].receiver else {
+            return None;
+        };
+        let chain = self.chain(file, site.owner);
+        let local = self.local(&chain, file, receiver, Some(site.start_byte))?;
+        let (owner, arguments) = type_arguments(local.name.type_name.as_deref()?)?;
+        if Some(&owner) != self.symbol(callee).container.as_ref() {
+            return None;
+        }
+        let at = self.byte_of(local, file);
+        Some(self.declared_types(arguments.get(place)?, file, at, false))
     }
 
     /// The class that a call of a generic function gives, when the result
@@ -5005,6 +5088,22 @@ impl<'a> Resolver<'a> {
         Outcome::none(Status::Unresolved)
     }
 
+    /// Tells if a call names a type parameter where a type stands, as `T` in
+    /// `T::make()` and in C# `new T()`. In TypeScript and Python, a value with
+    /// the name is not the type parameter.
+    fn names_type_parameter(&self, file: usize, reference: &Reference, at: usize) -> bool {
+        let typed = matches!(
+            self.family(file),
+            Family::Java | Family::CSharp | Family::C | Family::Go | Family::Rust
+        );
+        let name = match (&reference.receiver, &reference.qualifier) {
+            (None, Some(qualifier)) => qualifier.split("::").next().unwrap_or_default(),
+            (None, None) if reference.kind == ReferenceKind::Construct => &reference.name,
+            _ => return false,
+        };
+        typed && self.is_type_parameter(file, name, at)
+    }
+
     /// Resolves one reference by the rules. `site` has the facts of the reference.
     fn resolve_site(
         &self,
@@ -5019,6 +5118,9 @@ impl<'a> Resolver<'a> {
         let chain = self.chain(file, site.owner);
         let name = reference.name.as_str();
         let arity = reference.arity;
+        if self.names_type_parameter(file, reference, site.start_byte) {
+            return Outcome::none(Status::Unresolved);
+        }
         if reference.kind == ReferenceKind::Construct {
             // PHP `new self` and `new static` make an object of the enclosing class.
             let types = if ["self", "static"].contains(&name) {
@@ -5128,7 +5230,7 @@ impl<'a> Resolver<'a> {
                     _ if site.receiver_type.is_some() => site
                         .receiver_type
                         .as_deref()
-                        .map(|text| self.types_of_text(text, file, false)),
+                        .map(|text| self.declared_types(text, file, site.start_byte, false)),
                     Some(call) => self.result_types(file, call, depth + 1),
                     // `values[i]` is one element of a declared slice, array,
                     // or list. A map gives no type.
@@ -5220,6 +5322,31 @@ impl<'a> Resolver<'a> {
             },
         }
     }
+}
+
+/// The name and the type arguments of a generic type, as `Entry` and `Handle`
+/// of `&mut Entry<'a, Handle>` and of Go `*Entry[Handle]`. A lifetime is not a
+/// type argument.
+fn type_arguments(text: &str) -> Option<(String, Vec<&str>)> {
+    let text = text.trim_end_matches(|character: char| {
+        character.is_whitespace() || ['*', '&', '?'].contains(&character)
+    });
+    let text = text.trim_start_matches(['*', '&']);
+    let (open, close) = match text.ends_with(']') {
+        true => ('[', ']'),
+        false => ('<', '>'),
+    };
+    let (generic, arguments) = text.split_once(open)?;
+    let arguments = arguments.strip_suffix(close)?;
+    // The mark of a function type is not the end of a list.
+    if generic.trim().is_empty() || arguments.contains("->") || arguments.contains("=>") {
+        return None;
+    }
+    let arguments = split_list(arguments)
+        .into_iter()
+        .filter(|argument| !argument.starts_with('\''))
+        .collect();
+    Some((split_type(generic).1, arguments))
 }
 
 /// The type of an argument that a parameter of the type `text` takes. A C++

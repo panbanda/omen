@@ -632,9 +632,9 @@ impl LanguageSpec for CSharp {
             }
             _ => {}
         }
+        draft.type_parameters = type_parameters(node, context);
         if draft.kind.is_type() {
             draft.partial = has_modifier(node, &["partial"], context);
-            draft.type_parameters = type_parameters(node, context);
             let mut cursor = node.walk();
             let bases = node
                 .children(&mut cursor)
@@ -726,7 +726,7 @@ impl LanguageSpec for CSharp {
     }
 }
 
-/// The names of the type parameters of a type declaration.
+/// The names of the type parameters of a declaration.
 fn type_parameters(node: Node<'_>, context: &Context<'_, '_>) -> Vec<String> {
     let mut cursor = node.walk();
     let list = node

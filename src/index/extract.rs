@@ -121,9 +121,17 @@ pub struct Draft<'tree> {
     pub return_type: Option<String>,
     /// The names of the type parameters of a generic definition, in order.
     pub type_parameters: Vec<String>,
+    /// For a member whose result type has a type parameter of the type that
+    /// contains it: the names that stand at each type argument of that type.
+    /// It is `["K", "T"]` for `fn get(&self) -> T` in `impl<K, T> Map<K, T>`.
+    /// The list is empty when the type parameter is of the member itself.
+    pub owner_parameters: Arc<[String]>,
     /// The definition implements a member of a trait or an interface in a
     /// block that is not the body of its type, as a Rust `impl Trait for Type` does.
     pub trait_implementation: bool,
+    /// A Rust method of `impl<T> Trait for T` or `for &mut T`. Its container
+    /// `T` is a type parameter and not a type.
+    pub blanket_implementation: bool,
     /// The definition is the default export of its module.
     pub default_export: bool,
     /// The definition is a function value that a variable holds, in a
@@ -212,7 +220,14 @@ pub struct LinkFacts {
     pub return_type: Option<String>,
     /// The names of the type parameters of a generic definition, in order.
     pub type_parameters: Vec<String>,
+    /// For a member whose result type has a type parameter of the type that
+    /// contains it: the names that stand at each type argument of that type.
+    /// It is `["K", "T"]` for `fn get(&self) -> T` in `impl<K, T> Map<K, T>`.
+    /// The list is empty when the type parameter is of the member itself.
+    pub owner_parameters: Arc<[String]>,
     pub trait_implementation: bool,
+    /// See `Draft::blanket_implementation`.
+    pub blanket_implementation: bool,
     pub default_export: bool,
     pub function_value: bool,
     pub c_linkage: bool,
@@ -1161,6 +1176,56 @@ fn signature(draft: &Draft<'_>, source: &[u8]) -> String {
     }
 }
 
+/// The list of the type parameters of a declaration.
+pub(crate) fn type_parameter_list(declaration: Node<'_>) -> Option<Node<'_>> {
+    let mut cursor = declaration.walk();
+    declaration
+        .child_by_field_name("type_parameters")
+        .or_else(|| {
+            let mut children = declaration.children(&mut cursor);
+            children.find(|child| child.kind() == "type_parameter_list")
+        })
+}
+
+/// The names of a list of type parameters, or of a list of type arguments, in
+/// order. A lifetime has no place in the list. An entry that is not one name
+/// gives an empty name.
+pub(crate) fn type_argument_names(list: Node<'_>, context: &Context<'_, '_>) -> Vec<String> {
+    const NAMES: &[&str] = &["identifier", "type_identifier"];
+    const WRAPPERS: &[&str] = &[
+        "type_parameter",
+        "type_parameter_declaration",
+        "optional_type_parameter_declaration",
+        "type_elem",
+        "type_descriptor",
+    ];
+    let is_name = |node: &Node<'_>| NAMES.contains(&node.kind());
+    let mut cursor = list.walk();
+    let names = list
+        .named_children(&mut cursor)
+        .filter(|entry| !entry.is_extra())
+        .filter(|entry| !["lifetime", "lifetime_parameter"].contains(&entry.kind()))
+        .map(|entry| {
+            let mut cursor = entry.walk();
+            let name = Some(entry)
+                .filter(is_name)
+                .or_else(|| entry.child_by_field_name("name"))
+                .or_else(|| match entry.kind() {
+                    // A type argument of Go and C++ has a node around its type.
+                    "type_elem" | "type_descriptor" if entry.named_child_count() > 1 => None,
+                    kind if WRAPPERS.contains(&kind) => {
+                        entry.named_children(&mut cursor).find(is_name)
+                    }
+                    _ => None,
+                });
+            name.filter(is_name)
+                .map(|name| context.text(name))
+                .unwrap_or_default()
+        })
+        .collect();
+    names
+}
+
 /// The text before the first end of a line.
 pub(crate) fn first_line(source: &[u8]) -> std::borrow::Cow<'_, str> {
     let end = source.iter().position(|byte| *byte == b'\n');
@@ -1411,6 +1476,8 @@ struct Extractor<'a, 'tree> {
     modules: Vec<String>,
     /// See `FileSymbols::file_namespace`.
     file_namespace: Option<String>,
+    /// The node ID of the last type that gave `Draft::owner_parameters`, and the names.
+    owner_parameters: RefCell<Option<(usize, Arc<[String]>)>>,
     /// For each scope, the node ID of the definition that opened it.
     scope_owners: Vec<Option<usize>>,
     /// The depths of the function values that have no name and contain the current node.
@@ -1655,7 +1722,9 @@ impl<'tree> Extractor<'_, 'tree> {
                 .flatten()
                 .map(|result| context.text(result)),
             type_parameters: Vec::new(),
+            owner_parameters: Arc::default(),
             trait_implementation: false,
+            blanket_implementation: false,
             default_export: false,
             function_value: false,
             c_linkage: false,
@@ -1709,8 +1778,52 @@ impl<'tree> Extractor<'_, 'tree> {
                 .child_by_field_name("type")
                 .map(|declared| context.text(declared));
         }
+        draft.owner_parameters = self.owner_parameters(&draft, &context);
         let exported = self.spec.exported(&draft, &context);
         Some((draft, exported))
+    }
+
+    /// See `Draft::owner_parameters`.
+    fn owner_parameters(
+        &self,
+        draft: &Draft<'tree>,
+        context: &Context<'_, 'tree>,
+    ) -> Arc<[String]> {
+        let (Some(members), Some(result)) = (&self.members, &draft.return_type) else {
+            return Arc::default();
+        };
+        let words = || {
+            result.split(|character: char| {
+                !(character.is_alphanumeric() || character == '_' || character == '$')
+            })
+        };
+        let end = draft.node.end_byte();
+        let is_member = draft.container.is_some() && !draft.kind.is_type();
+        if !is_member || !words().any(|word| members.is_type_parameter_in_scope(word, end)) {
+            return Arc::default();
+        }
+        let own = type_parameter_list(draft.node)
+            .map(|list| type_argument_names(list, context))
+            .unwrap_or_default();
+        if words().any(|word| own.iter().any(|name| name == word)) {
+            return Arc::default();
+        }
+        // The members in the body of one type have one list.
+        let body = context
+            .container()
+            .filter(|_| draft.receiver_type.is_none());
+        let Some(body) = body.map(|scope| scope.node.id()) else {
+            return self.spec.owner_parameters(draft, context).into();
+        };
+        let mut last = self.owner_parameters.borrow_mut();
+        match &*last {
+            Some((known, names)) if *known == body => names.clone(),
+            _ => {
+                let names: Arc<[String]> = self.spec.owner_parameters(draft, context).into();
+                *last = Some((body, names.clone()));
+                names
+            }
+        }
     }
 
     fn enter(&mut self, node: Node<'tree>, depth: usize) {
@@ -2651,6 +2764,7 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
         import_owners: Vec::new(),
         modules: Vec::new(),
         file_namespace: None,
+        owner_parameters: RefCell::default(),
         scope_owners: Vec::new(),
         closure_depths: Vec::new(),
         decorators: Vec::new(),
@@ -2825,7 +2939,9 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
             parent,
             return_type: draft.return_type,
             type_parameters: draft.type_parameters,
+            owner_parameters: draft.owner_parameters,
             trait_implementation: draft.trait_implementation,
+            blanket_implementation: draft.blanket_implementation,
             default_export: draft.default_export,
             function_value: draft.function_value,
             c_linkage: draft.c_linkage,

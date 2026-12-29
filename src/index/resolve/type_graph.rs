@@ -9,7 +9,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use super::{is_callable, Family, Id, Resolver};
+use super::{is_callable, split_type, Family, Id, Resolver};
 use crate::index::model::SymbolKind;
 use crate::index::name_path::NamePath;
 
@@ -522,7 +522,8 @@ impl<'a> Resolver<'a> {
             let Some(container) = symbol.container.as_deref().filter(|_| of_kind) else {
                 continue;
             };
-            if self.family(id.0) != family {
+            // `T` of `impl<T> Trait for T` is not the type `T`.
+            if self.family(id.0) != family || self.facts(id).blanket_implementation {
                 continue;
             }
             let mut add = |place: Place<'a>| members.entry(place).or_default().push(id);
@@ -887,11 +888,26 @@ impl<'a> Resolver<'a> {
         let declared: BTreeSet<FieldText<'a>> = self
             .own(holders, owner)
             .into_iter()
-            .map(|id| (self.facts(id).return_type.as_deref().unwrap_or(""), id.0))
+            .map(|id| (self.field_type(id).unwrap_or(""), id.0))
             .collect();
         let (first, last) = (declared.first()?, declared.last()?);
         let agree = first.0 == last.0 && !first.0.is_empty();
         Some(agree.then_some(*first))
+    }
+
+    /// The text of the declared type of a field. A type parameter that has the
+    /// name of a type of the repository gives a text without a name. So does a
+    /// list of such values, when the list itself is not a type of the repository.
+    fn field_type(&self, field: Id) -> Option<&'a str> {
+        let declared = self.facts(field).return_type.as_deref()?;
+        let at = self.symbol(field).range.start_byte;
+        let is_type = |name: String| !self.types_named(&name, field.0).is_empty();
+        let hides = |element| {
+            let parameter = self.type_parameter(declared, field.0, at, element);
+            parameter.is_some_and(is_type)
+        };
+        let hidden = hides(false) || (hides(true) && !is_type(split_type(declared).1));
+        Some(if hidden { "?" } else { declared })
     }
 
     /// The constructors of each family.

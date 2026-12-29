@@ -321,6 +321,331 @@ def other():
     );
 }
 
+/// A type `T` of the repository, in a file that the other files can see.
+const RUST_T: (&str, &str) = (
+    "src/other.rs",
+    "pub struct T;\nimpl T {\n    pub fn id(&self) {}\n    pub fn make() {}\n}\n",
+);
+
+#[test]
+fn test_rust_type_parameter_is_not_a_type_of_the_repository() {
+    let source = r#"
+mod other;
+trait Wait {
+    fn id(&self) {}
+    fn twice(&self) {
+        self.id();
+    }
+}
+trait Make {
+    fn make();
+}
+struct Handle;
+impl Wait for Handle {
+    fn id(&self) {}
+}
+impl Wait for u8 {}
+struct Entry<'a, K, T> {
+    key: &'a K,
+    value: T,
+}
+impl<'a, K, T> Entry<'a, K, T> {
+    fn remove(self) -> T {
+        self.value
+    }
+    fn key(&self) -> &K {
+        self.key
+    }
+    fn cast<U: Default>(&self) -> U {
+        U::default()
+    }
+}
+impl<T: Wait> Wait for &mut T {
+    fn id(&self) {
+        self.again();
+    }
+}
+trait Again {
+    fn again(&self) {}
+}
+impl<T> Again for T {}
+fn shadowed(entry: Entry<'_, Handle, Handle>) {
+    let entry = entry.remove();
+    entry.id();
+}
+fn plain(entry: &mut Entry<'_, u8, Handle>, last: Entry<'_, u8, Handle>) {
+    let handle = last.remove();
+    handle.id();
+    let key = entry.key();
+    key.id();
+}
+fn generic<T: Wait + Make>(entry: Entry<'_, u8, T>, value: T) {
+    value.id();
+    T::make();
+    let inner = entry.remove();
+    inner.id();
+    let cast: T = inner;
+    cast.id();
+}
+fn real(value: other::T) {
+    value.id();
+    other::T::make();
+}
+"#;
+    let files = [("src/lib.rs", source), RUST_T];
+    let edges = edges(&files, "src/lib.rs");
+    let called: Vec<&str> = edges
+        .iter()
+        .filter(|edge| edge.contains("id ") || edge.contains("make "))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        called,
+        [
+            "6 self.id -> src/lib.rs#Wait.id",
+            "43 entry.id -> src/lib.rs#Handle.id",
+            "47 handle.id -> src/lib.rs#Handle.id",
+            "49 key.id Unresolved",
+            "52 value.id Unresolved",
+            "53 T::make Unresolved",
+            "55 inner.id Unresolved",
+            "57 cast.id Unresolved",
+            "60 value.id -> src/other.rs#T.id",
+            "61 other::T::make -> src/other.rs#T.make",
+        ]
+    );
+}
+
+/// A method of `impl<T> Trait for T` is not a method of the type `T` of the
+/// file, and the block has no type for `self`.
+#[test]
+fn test_rust_blanket_implementation_gives_no_method_to_a_type() {
+    let source = r#"
+#[derive(Clone)]
+pub struct T;
+pub trait Wait {
+    fn id(&self);
+    fn go(&self);
+}
+impl T {
+    pub fn own(&self) {}
+}
+impl<T: Clone> Wait for &mut T {
+    fn id(&self) {}
+    fn go(&self) {
+        self.id();
+    }
+}
+pub fn run(mut value: T) {
+    value.own();
+    let reference = &mut value;
+    reference.id();
+}
+"#;
+    assert_eq!(
+        edges(&[("src/lib.rs", source)], "src/lib.rs"),
+        [
+            "14 self.id Unresolved",
+            "18 value.own -> src/lib.rs#T.own",
+            "20 reference.id Unresolved",
+        ]
+    );
+}
+
+/// The type parameter of the containing type gives the type argument of the
+/// receiver in each language, also when the repository has a type `T`.
+#[test]
+fn test_a_result_with_a_type_parameter_has_the_type_argument_of_the_receiver() {
+    let java = r#"
+class T {
+    void id() {}
+}
+interface Named { void id(); }
+class Handle implements Named {
+    public void id() {}
+}
+class Box<K, T extends Named> {
+    T value;
+    T get() { return value; }
+    <U> U cast() { return null; }
+    <T extends Named> T own() { return null; }
+    void inside() {
+        value.id();
+    }
+}
+class Main {
+    void run(Box<String, Handle> box, Box raw) {
+        Handle first = box.get();
+        var second = box.get();
+        second.id();
+        box.get().id();
+        raw.get().id();
+        box.own().id();
+    }
+    <T extends Named> void generic(Box<String, T> box, T value) {
+        box.get().id();
+        value.id();
+    }
+}
+"#;
+    let csharp = r#"
+class T {
+    public void Id() {}
+}
+class Handle {
+    public void Id() {}
+}
+class Box<K, T> where T : new() {
+    T value;
+    public T Get() { return value; }
+    public T Own<T>() { return default; }
+    void Inside() {
+        value.Id();
+        new T();
+    }
+}
+class Main {
+    void Run(Box<string, Handle> box) {
+        var second = box.Get();
+        second.Id();
+        box.Get().Id();
+        box.Own<Handle>().Id();
+    }
+    void Generic<T>(Box<string, T> box, T value) {
+        box.Get().Id();
+        value.Id();
+    }
+}
+"#;
+    let cpp = r#"
+struct T {
+  void id() {}
+  static void make() {}
+};
+struct Handle {
+  void id() {}
+};
+namespace lib {
+template <int N, class T> struct Box {
+  T value;
+  T get() { return value; }
+  T *out();
+  void inside() {
+    value.id();
+    T::make();
+  }
+};
+template <int N, class T> T *Box<N, T>::out() { return &value; }
+}
+void run(lib::Box<1, Handle> box) {
+  auto second = box.get();
+  second.id();
+  box.get().id();
+  auto third = box.out();
+  third->id();
+}
+template <class T> void generic(lib::Box<1, T> box, T value) {
+  box.get().id();
+  value.id();
+}
+"#;
+    let go = r#"package a
+
+type T struct{}
+
+func (t T) Id() {}
+
+type Handle struct{}
+
+func (h Handle) Id() {}
+
+type Box[K any, V any] struct {
+	value V
+}
+
+func (b *Box[K, T]) Get() T { return b.value }
+
+func run(box *Box[string, Handle]) {
+	second := box.Get()
+	second.Id()
+	box.Get().Id()
+}
+
+type ider interface{ Id() }
+
+func generic[T ider](box *Box[string, T], value T) {
+	box.Get().Id()
+	value.Id()
+}
+"#;
+    let cases: [(&str, &str, &str, &[&str]); 4] = [
+        (
+            "Main.java",
+            java,
+            ".id ",
+            &[
+                "15 value.id Unresolved",
+                "22 second.id -> Main.java#Handle.id",
+                "23 (..).id -> Main.java#Handle.id",
+                "24 (..).id Unresolved",
+                "25 (..).id Unresolved",
+                "28 (..).id Unresolved",
+                "29 value.id Unresolved",
+            ],
+        ),
+        (
+            "Main.cs",
+            csharp,
+            ".Id ",
+            &[
+                "13 value.Id Unresolved",
+                "20 second.Id -> Main.cs#Handle.Id",
+                "21 (..).Id -> Main.cs#Handle.Id",
+                "22 (..).Id Unresolved",
+                "25 (..).Id Unresolved",
+                "26 value.Id Unresolved",
+            ],
+        ),
+        (
+            "main.cpp",
+            cpp,
+            ".id ",
+            &[
+                "15 value.id Unresolved",
+                "23 second.id -> main.cpp#Handle.id",
+                "24 (..).id -> main.cpp#Handle.id",
+                "26 third.id -> main.cpp#Handle.id",
+                "29 (..).id Unresolved",
+                "30 value.id Unresolved",
+            ],
+        ),
+        (
+            "a.go",
+            go,
+            ".Id ",
+            &[
+                "19 second.Id -> a.go#Handle.Id",
+                "20 (..).Id -> a.go#Handle.Id",
+                "26 (..).Id Unresolved",
+                "27 value.Id Unresolved",
+            ],
+        ),
+    ];
+    for (file, source, call, expected) in cases {
+        let edges = edges(&[(file, source)], file);
+        let called: Vec<&String> = edges.iter().filter(|edge| edge.contains(call)).collect();
+        assert_eq!(called, expected, "{file}");
+        // `new T()` and `T::make()` name the type parameter.
+        let others = [" T ", " T::make "];
+        for edge in edges
+            .iter()
+            .filter(|edge| others.iter().any(|name| edge.contains(name)))
+        {
+            assert!(edge.ends_with(" Unresolved"), "{file}: {edge}");
+        }
+    }
+}
+
 /// The two parts of a partial type are one type when one file has
 /// `namespace Name;` and the other file has `namespace Name { }`, also when
 /// the files have more than one partial type. The class has the name of the

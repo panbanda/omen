@@ -291,6 +291,15 @@ interface of the repository that has the name of the method.
 - A type in a pattern, a cast, a conversion, or a type assertion gives the type
   of the receiver: `(value as Type).run()`, `((Type) value).run()`,
   `value.(*Type).Run()`, and `static_cast<Type *>(value)->run()`.
+- A type parameter is not a type of the repository, also when the repository
+  has a type with the name `T`. A call on a value of the type `T`, a call of
+  `T::make()`, and `new T()` give no edge. This applies to Rust, Go, Java, C#,
+  C++, and TypeScript, but the last two forms are values in TypeScript.
+- When a method gives a type parameter of its containing type, the type argument
+  of the receiver gives the type. `entry.remove()` with
+  `fn remove(self) -> T` in `impl<T> Entry<T>` gives a `Handle` when the
+  declared type of `entry` is `Entry<Handle>`. The receiver must be a local name
+  with a declared type. A field or an expression gives no type.
 - `with Type() as name` gives the type that `__enter__` returns. When the method
   returns `self`, this is the type itself.
 
@@ -300,6 +309,8 @@ interface of the repository that has the name of the method.
   and have one namespace, one name, the same containing types, and the same
   number of type parameters. Each declaration must have `partial`.
   `namespace Name;` and `namespace Name { }` are the same namespace.
+- A method of a Rust `impl<T> Trait for T` or `for &mut T` is a member of the
+  trait implementation and of no type `T`.
 - A PHP type has the methods of the traits that it uses. The order is the
   methods of the type, of its traits, and of the base class. Two traits with one
   method give candidates and no edge.
