@@ -458,8 +458,7 @@ impl<'a> Resolver<'a> {
                 .collect();
             Arc::new(self.holders_of(name, members, stops))
         });
-        self.holders_cache.write().insert(key, found.clone());
-        found
+        super::kept(&self.holders_cache, key, found)
     }
 
     /// The members `name` by the places of the types that have them. Two types
