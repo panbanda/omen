@@ -22,6 +22,7 @@ use super::{
 use crate::core::Language;
 use crate::index::calls::{one_result, required_type};
 use crate::index::imports::TestRunners;
+use crate::index::lang::python_builtins::{ANY_BUILTIN, MODULE_GLOBAL};
 
 /// The resolution of the value of a Go local name stops at this depth.
 const MAXIMUM_DEPTH: usize = 4;
@@ -1165,12 +1166,18 @@ impl<'a> Resolver<'a> {
         evidence.then(|| Outcome::none(Status::External))
     }
 
+    /// The first import of `name` in the file, for a name without a scope.
     pub(super) fn binding_of(&self, file: usize, name: &str) -> Option<&'a ImportBinding> {
         self.imports_named(file, name).next()
     }
 
     pub(super) fn is_external_binding(&self, binding: &ImportBinding) -> bool {
         binding.target_file == ImportTarget::External && self.target_files(binding).is_empty()
+    }
+
+    /// The import of `name` that the call of the scope sees.
+    fn binding_in_scope(&self, scope: Scope<'_>, name: &str) -> Option<&'a ImportBinding> {
+        self.import_in_scope(scope.file, name, scope.chain)
     }
 
     fn local_in_scope(&self, scope: Scope<'_>, name: &str) -> Option<&'a Local> {
@@ -1196,11 +1203,29 @@ impl<'a> Resolver<'a> {
     /// an assignment to the global object, or a singleton class.
     pub(super) fn is_rebound(&self, file: usize, name: &str) -> bool {
         let family = self.family(file);
-        self.rebound.contains(&(family, name))
-            || (family == super::Family::Python
-                && self
-                    .rebound
-                    .contains(&(family, crate::index::extract::PYTHON_ANY_BUILTIN)))
+        if self.rebound.contains(&(family, name)) {
+            return true;
+        }
+        let own = &self.files[file].rebound;
+        family == super::Family::Python
+            && (self.rebound.contains(&(family, ANY_BUILTIN))
+                || (!own.is_empty()
+                    && [name, ANY_BUILTIN]
+                        .iter()
+                        .any(|name| own.contains(&format!("{MODULE_GLOBAL}{name}")))))
+    }
+
+    /// The import names the module `builtins` of Python, and a file of the
+    /// repository binds the builtin `name` again.
+    pub(super) fn is_patched_builtin(
+        &self,
+        file: usize,
+        binding: &ImportBinding,
+        name: &str,
+    ) -> bool {
+        binding.module_path == "builtins"
+            && self.family(file) == super::Family::Python
+            && self.is_rebound(file, name)
     }
 
     /// A function or a method of the repository, in the language family of
@@ -1254,7 +1279,7 @@ impl<'a> Resolver<'a> {
     /// A class, a namespace, or an object that the language or an imported
     /// module provides, and that nothing in the repository replaces.
     fn is_external_name(&self, scope: Scope<'_>, name: &str, rules: Rules) -> bool {
-        if let Some(binding) = self.binding_of(scope.file, name) {
+        if let Some(binding) = self.binding_in_scope(scope, name) {
             return self.is_external_binding(binding);
         }
         self.is_free_name(scope, name)
@@ -1371,7 +1396,7 @@ impl<'a> Resolver<'a> {
         if self.files[scope.file].language == Language::Go {
             return rules.bare.contains(name)
                 && self.local_in_scope(scope, name).is_none()
-                && self.binding_of(scope.file, name).is_none()
+                && self.binding_in_scope(scope, name).is_none()
                 && !self.is_rebound(scope.file, name)
                 && !self.has_package_top_level(name, scope.file);
         }
@@ -1398,7 +1423,7 @@ impl<'a> Resolver<'a> {
         if self.local_in_scope(scope, head).is_some() || self.is_rebound(scope.file, head) {
             return false;
         }
-        if let Some(binding) = self.binding_of(scope.file, head) {
+        if let Some(binding) = self.binding_in_scope(scope, head) {
             return self.is_external_binding(binding);
         }
         if self.is_declared_for(scope.file, head) {
@@ -1424,7 +1449,7 @@ impl<'a> Resolver<'a> {
     fn unbound_qualifier_can_name(&self, scope: Scope<'_>, qualifier: &str, name: &str) -> bool {
         let head = segments(qualifier).first().copied().unwrap_or_default();
         self.files[scope.file].language != Language::Rust
-            && self.binding_of(scope.file, head).is_none()
+            && self.binding_in_scope(scope, head).is_none()
             && self.has_callable_named(name, scope.file)
     }
 
@@ -1465,12 +1490,14 @@ impl<'a> Resolver<'a> {
         if let Some((text, text_file)) = self.own_field(scope.file, scope.chain, receiver) {
             return self.is_external_type(text_file, text, name, rules);
         }
-        self.binding_of(scope.file, receiver)
-            .is_some_and(|binding| self.is_external_binding(binding))
-            || (self.is_external_name(scope, receiver, rules)
-                && (!self.has_callable_named(name, scope.file)
-                    || (self.is_ecma_global_in(scope.file, receiver)
-                        && is_standard_member(receiver, name))))
+        if let Some(binding) = self.binding_in_scope(scope, receiver) {
+            return self.is_external_binding(binding)
+                && !self.is_patched_builtin(scope.file, binding, name);
+        }
+        self.is_external_name(scope, receiver, rules)
+            && (!self.has_callable_named(name, scope.file)
+                || (self.is_ecma_global_in(scope.file, receiver)
+                    && is_standard_member(receiver, name)))
     }
 
     /// The text of the type of a Go local name and the file of the text: the
@@ -1484,7 +1511,8 @@ impl<'a> Resolver<'a> {
         if local.name.element || scope.depth > MAXIMUM_DEPTH {
             return None;
         }
-        let position = *self.references_at(file, local.name.value_start?).first()?;
+        let value = local.name.value.as_ref()?;
+        let position = self.reference_spanning(file, value.start, value.end)?;
         let outcome = self.resolve(file, position, scope.depth + 1);
         let [callee] = outcome.candidates.as_slice() else {
             return None;
@@ -1806,6 +1834,90 @@ mod tests {
         let files = [app, ("patch.py", dynamic)];
         assert!(!external(&files, "app.py", "print"));
         assert!(!external(&files, "app.py", "len"));
+    }
+
+    #[test]
+    fn test_python_builtin_patched_through_each_object_and_target_is_not_external() {
+        let app = (
+            "app.py",
+            "import builtins\nfrom builtins import print as show\n\n\ndef run():\n    print(1)\n    len([])\n    builtins.sorted([])\n    builtins.print(1)\n    show(1)\n",
+        );
+        for patch in [
+            "builtins.__dict__['print'] = f\n",
+            "vars(builtins)['print'] = f\n",
+            "builtins.print, x = f, 1\n",
+            "(x, [builtins.print, *y]) = g()\n",
+            "for builtins.print in g():\n    pass\n",
+            "with g() as builtins.print:\n    pass\n",
+            "b = builtins\nb.print = f\n",
+            "a, b = 1, builtins\nc = b\nc.print = f\n",
+            "names = vars(builtins)\nnames['print'] = f\n",
+            "def install(module=builtins):\n    module.print = f\n",
+            "def install(x):\n    global b\n    b = builtins\n\n\ndef later():\n    b.print = f\n",
+            "setattr(__import__('builtins'), 'print', f)\n",
+            "importlib.import_module('builtins').print = f\n",
+            "sys.modules['builtins'].print = f\n",
+            "(b := builtins).print = f\n",
+            "a = builtins.print = f\n",
+            // Each form of a string literal.
+            "vars(builtins)['''print'''] = f\n",
+            "vars(builtins)[r\"print\"] = f\n",
+            "vars(builtins)[u'pr' 'int'] = f\n",
+            "vars(builtins)['\\x70\\162\\u0069nt'] = f\n",
+        ] {
+            let source = format!("import builtins, importlib, sys\n\n{patch}");
+            let files = [app, ("patch.py", source.as_str())];
+            for name in ["print", "show"] {
+                assert!(!external(&files, "app.py", name), "{name}: {patch}");
+            }
+            for name in ["len", "sorted"] {
+                assert!(external(&files, "app.py", name), "{name}: {patch}");
+            }
+            let found = statuses(&files, "app.py", "print");
+            assert!(
+                !found.contains(&"External".to_string()),
+                "{patch}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_python_global_dictionary_hides_a_builtin_in_its_module_only() {
+        let app = ("app.py", "def run():\n    print(1)\n    len([])\n");
+        for (patch, all) in [
+            ("globals()['print'] = f\n", false),
+            ("names = globals()\nnames['print'] = f\n", false),
+            ("vars()['print'] = f\n", false),
+            ("def install():\n    globals()['print'] = f\n", false),
+            ("for name in g():\n    globals()[name] = f\n", true),
+        ] {
+            let source = format!("{patch}\n\ndef show():\n    print(2)\n    len([])\n");
+            let files = [app, ("patch.py", source.as_str())];
+            assert!(!external(&files, "patch.py", "print"), "{patch}");
+            assert_eq!(external(&files, "patch.py", "len"), !all, "{patch}");
+            assert!(external(&files, "app.py", "print"), "{patch}");
+        }
+    }
+
+    #[test]
+    fn test_python_name_that_is_not_the_builtins_module_patches_nothing() {
+        let app = ("app.py", "def run():\n    print(1)\n");
+        for patch in [
+            "def install(builtins):\n    builtins.print = f\n",
+            "def install(b):\n    b.print = f\n",
+            "def install():\n    b = object()\n    b.print = f\n",
+            "run = lambda b: setattr(b, 'print', f)\n",
+            "[setattr(b, 'print', f) for b in g()]\n",
+            "vars(b.other)['print'] = f\n",
+            "sys.modules['app'].print = f\n",
+            "vars(b)[b'print'] = f\n",
+            "text = \"builtins.print = f\"\n# builtins.print = f\n",
+            "class Holder:\n    c = b\n\n    def install(self):\n        c.print = f\n",
+        ] {
+            let source = format!("import builtins as b, sys\n\n{patch}");
+            let files = [app, ("patch.py", source.as_str())];
+            assert!(external(&files, "app.py", "print"), "{patch}");
+        }
     }
 
     #[test]

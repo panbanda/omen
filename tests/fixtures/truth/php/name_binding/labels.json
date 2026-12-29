@@ -1,0 +1,171 @@
+{
+  "version": 1,
+  "language": "php",
+  "split": "development",
+  "oracle": "Author-reviewed. `php -l` accepts each file, and `app.php` prints 4. The harness does not run the code. The case checks which definition a name names at a call.",
+  "closed_world": false,
+  "symbols": [
+    {
+      "label": "base_log",
+      "category": "method",
+      "file": "app.php",
+      "name": "log",
+      "kind": "method",
+      "container": "Base",
+      "start_line": 7,
+      "end_line": 10,
+      "exported": true
+    },
+    {
+      "label": "trait_log",
+      "category": "method",
+      "file": "logs.php",
+      "name": "log",
+      "kind": "method",
+      "container": "Logs",
+      "start_line": 15,
+      "end_line": 18,
+      "exported": true
+    },
+    {
+      "label": "deep",
+      "category": "method",
+      "file": "logs.php",
+      "name": "deep",
+      "kind": "method",
+      "container": "Deep",
+      "start_line": 5,
+      "end_line": 8,
+      "exported": true
+    },
+    {
+      "label": "make",
+      "category": "method",
+      "file": "logs.php",
+      "name": "make",
+      "kind": "method",
+      "container": "Logs",
+      "start_line": 20,
+      "end_line": 23,
+      "exported": true
+    },
+    {
+      "label": "helper",
+      "category": "free_function",
+      "file": "app.php",
+      "name": "helper",
+      "kind": "function",
+      "container": null,
+      "start_line": 43,
+      "end_line": 46,
+      "exported": true
+    },
+    {
+      "label": "run",
+      "category": "method",
+      "file": "app.php",
+      "name": "run",
+      "kind": "method",
+      "container": "Job",
+      "start_line": 17,
+      "end_line": 20,
+      "exported": true
+    },
+    {
+      "label": "deeper",
+      "category": "method",
+      "file": "app.php",
+      "name": "deeper",
+      "kind": "method",
+      "container": "Job",
+      "start_line": 22,
+      "end_line": 25,
+      "exported": true
+    },
+    {
+      "label": "parentLog",
+      "category": "method",
+      "file": "app.php",
+      "name": "parentLog",
+      "kind": "method",
+      "container": "Job",
+      "start_line": 27,
+      "end_line": 30,
+      "exported": true
+    },
+    {
+      "label": "otherCase",
+      "category": "method",
+      "file": "app.php",
+      "name": "otherCase",
+      "kind": "method",
+      "container": "Job",
+      "start_line": 32,
+      "end_line": 35,
+      "exported": true
+    },
+    {
+      "label": "comment",
+      "category": "method",
+      "file": "app.php",
+      "name": "comment",
+      "kind": "method",
+      "container": "Job",
+      "start_line": 37,
+      "end_line": 40,
+      "exported": true
+    }
+  ],
+  "calls": [
+    {
+      "label": "trait_before_base_class",
+      "category": "self_receiver",
+      "caller": "run",
+      "line": 19,
+      "callee_text": "$this->log",
+      "expected": [
+        "trait_log"
+      ]
+    },
+    {
+      "label": "trait_of_a_trait",
+      "category": "self_receiver",
+      "caller": "deeper",
+      "line": 24,
+      "callee_text": "$this->deep",
+      "expected": [
+        "deep"
+      ]
+    },
+    {
+      "label": "parent_skips_the_trait",
+      "category": "static_qualified",
+      "caller": "parentLog",
+      "line": 29,
+      "callee_text": "parent::log",
+      "expected": [
+        "base_log"
+      ]
+    },
+    {
+      "label": "name_in_a_different_case",
+      "category": "bare_local",
+      "caller": "otherCase",
+      "line": 34,
+      "callee_text": "HELPER",
+      "expected": [
+        "helper"
+      ]
+    },
+    {
+      "label": "static_method_in_a_different_case",
+      "category": "static_qualified",
+      "caller": "comment",
+      "line": 39,
+      "callee_text": "Make",
+      "expected": [
+        "make"
+      ]
+    }
+  ]
+}

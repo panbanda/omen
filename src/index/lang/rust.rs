@@ -39,13 +39,15 @@ const CALL_SYNTAX: CallSyntax = CallSyntax {
     literals: &[],
 };
 
-use crate::index::calls::{Call, Callee, LocalName};
-use crate::index::model::ReferenceKind;
+use crate::index::calls::{value_range, Call, Callee, LocalName};
+use crate::index::model::{Receiver, ReferenceKind};
 
 const TOKEN_TREE: &str = "token_tree";
 
 pub struct Rust;
 
+const BRACKETED_TYPE: &str = "bracketed_type";
+const QUALIFIED_TYPE: &str = "qualified_type";
 const IMPL_ITEM: &str = "impl_item";
 const TRAIT_ITEM: &str = "trait_item";
 const MOD_ITEM: &str = "mod_item";
@@ -54,6 +56,13 @@ const LET_DECLARATION: &str = "let_declaration";
 const FOR_EXPRESSION: &str = "for_expression";
 const REFERENCE_EXPRESSION: &str = "reference_expression";
 const TUPLE_PATTERN: &str = "tuple_pattern";
+const TUPLE_STRUCT_PATTERN: &str = "tuple_struct_pattern";
+const FIELD_PATTERN: &str = "field_pattern";
+const SHORTHAND_FIELD_IDENTIFIER: &str = "shorthand_field_identifier";
+const GENERIC_PATTERN: &str = "generic_pattern";
+const LET_CONDITION: &str = "let_condition";
+const MATCH_ARM: &str = "match_arm";
+const CLOSURE_PARAMETERS: &str = "closure_parameters";
 const TUPLE_EXPRESSION: &str = "tuple_expression";
 const IDENTIFIER: &str = "identifier";
 const TYPE_IDENTIFIER: &str = "type_identifier";
@@ -372,6 +381,200 @@ fn trait_visibility(implementation: Node<'_>, context: &Context<'_, '_>) -> Expo
     }
 }
 
+/// The value of `&value`, or the value itself.
+fn referenced(value: Node<'_>) -> Node<'_> {
+    (value.kind() == REFERENCE_EXPRESSION)
+        .then(|| value.child_by_field_name("value"))
+        .flatten()
+        .unwrap_or(value)
+}
+
+/// The names that a pattern binds. The grammar gives a constant and a unit
+/// variant, as `None`, the form of a name. Rust code writes them with an
+/// upper-case first letter, and a variable with a lower-case one.
+fn pattern_names(pattern: Node<'_>, context: &Context<'_, '_>) -> Vec<String> {
+    let mut names = Vec::new();
+    // A stack in place of recursion, because a pattern can nest to any depth.
+    let mut pending = vec![pattern];
+    while let Some(node) = pending.pop() {
+        let kind = node.kind();
+        if [IDENTIFIER, SHORTHAND_FIELD_IDENTIFIER].contains(&kind) {
+            let name = context.text(node);
+            if !name.starts_with(char::is_uppercase) {
+                names.push(name);
+            }
+            continue;
+        }
+        // The path of a variant, and the name of a field before its pattern,
+        // are not patterns.
+        let not_pattern = match kind {
+            TUPLE_STRUCT_PATTERN => node.child_by_field_name("type"),
+            FIELD_PATTERN if node.child_by_field_name("pattern").is_some() => {
+                node.child_by_field_name("name")
+            }
+            GENERIC_PATTERN => continue,
+            _ if kind == FIELD_PATTERN || kind.ends_with("_pattern") => None,
+            _ => continue,
+        };
+        let mut cursor = node.walk();
+        let parts: Vec<Node<'_>> = node
+            .named_children(&mut cursor)
+            .filter(|part| Some(*part) != not_pattern)
+            .collect();
+        pending.extend(parts.into_iter().rev());
+    }
+    names
+}
+
+/// The names of `let (a, b) = value`. A call gives each name one result, and
+/// a tuple gives each name the value at its position.
+fn tuple_names(
+    pattern: Node<'_>,
+    value: Option<Node<'_>>,
+    context: &Context<'_, '_>,
+    out: &mut Vec<LocalName>,
+) {
+    let mut cursor = pattern.walk();
+    let parts: Vec<Node<'_>> = pattern
+        .children(&mut cursor)
+        .filter(|part| !part.is_extra() && !["(", ")", ","].contains(&part.kind()))
+        .collect();
+    let values: Option<Vec<Node<'_>>> =
+        value
+            .filter(|value| value.kind() == TUPLE_EXPRESSION)
+            .map(|tuple| {
+                let mut cursor = tuple.walk();
+                tuple
+                    .named_children(&mut cursor)
+                    .filter(|item| !item.is_extra())
+                    .collect()
+            });
+    for (index, part) in parts.iter().enumerate() {
+        if part.kind() != IDENTIFIER {
+            let names = pattern_names(*part, context);
+            out.extend(names.into_iter().map(LocalName::untyped));
+            continue;
+        }
+        let own = values
+            .as_ref()
+            .filter(|values| values.len() == parts.len())
+            .map(|values| referenced(values[index]));
+        let shared = value.filter(|_| values.is_none());
+        out.push(LocalName {
+            value: own.or(shared).map(value_range),
+            result_index: shared.map(|_| index),
+            ..LocalName::untyped(context.text(*part))
+        });
+    }
+}
+
+/// Tells if an item around the node has the type parameter `name`.
+fn is_type_parameter(name: &str, context: &Context<'_, '_>) -> bool {
+    context.ancestors.iter().any(|item| {
+        let parameters = item.child_by_field_name("type_parameters");
+        parameters.is_some_and(|parameters| {
+            let mut cursor = parameters.walk();
+            let found = parameters.named_children(&mut cursor).any(|parameter| {
+                let declared = parameter.child_by_field_name("name").unwrap_or(parameter);
+                context.text_is(declared, name)
+            });
+            found
+        })
+    })
+}
+
+/// Reads `<Type as Trait>::name()` as a call of `name` of the type, and
+/// `<Type>::name()` in the same way. The trait has the method when the type
+/// is a type parameter or is not a named type.
+fn with_bracketed_type<'tree>(
+    mut call: Call<'tree>,
+    node: Node<'tree>,
+    context: &Context<'_, 'tree>,
+) -> Call<'tree> {
+    let named = |node: Node<'_>| -> Option<String> {
+        let named = match node.kind() {
+            GENERIC_TYPE => node.child_by_field_name("type")?,
+            _ => node,
+        };
+        [TYPE_IDENTIFIER, SCOPED_TYPE_IDENTIFIER]
+            .contains(&named.kind())
+            .then(|| context.text(named))
+    };
+    let bracketed = node
+        .child_by_field_name("function")
+        .and_then(|callee| match callee.kind() {
+            "generic_function" => callee.child_by_field_name("function"),
+            _ => Some(callee),
+        })
+        .and_then(|callee| callee.child_by_field_name("path"))
+        .filter(|path| path.kind() == BRACKETED_TYPE)
+        .and_then(|path| path.named_child(0));
+    let Some(inner) = bracketed else {
+        return call;
+    };
+    let field = |name| inner.child_by_field_name(name).and_then(named);
+    let name = match inner.kind() {
+        QUALIFIED_TYPE => field("type")
+            .filter(|name| !is_type_parameter(name, context))
+            .or_else(|| field("alias")),
+        _ => named(inner),
+    };
+    if let Some(name) = name {
+        let is_self = name == "Self";
+        call.callee.receiver = is_self.then_some(Receiver::SelfValue);
+        call.callee.qualifier = (!is_self).then_some(name);
+    }
+    call
+}
+
+/// The path `path` of an item in the inline modules `modules`, given from the
+/// file. `super` is the module around the inline module, and only a `super`
+/// above the first inline module leaves the file. Thus `super::run` in
+/// `mod tests` is `self::run`. `None` when the path has no such word, or when
+/// the item is in no inline module.
+pub(crate) fn path_from_file(path: &str, modules: &[&str]) -> Option<String> {
+    let mut rest: Vec<&str> = path.split("::").collect();
+    if modules.is_empty() || !["self", "super"].contains(&rest[0]) {
+        return None;
+    }
+    if rest[0] == "self" {
+        rest.remove(0);
+    }
+    let supers = rest.iter().take_while(|word| **word == "super").count();
+    if supers > modules.len() {
+        return Some(rest[modules.len()..].join("::"));
+    }
+    let mut names = vec!["self"];
+    names.extend(&modules[..modules.len() - supers]);
+    names.extend(&rest[supers..]);
+    Some(names.join("::"))
+}
+
+/// The type text `text` with each path given from the file. See `path_from_file`.
+pub(crate) fn type_from_file(text: &str, modules: &[&str]) -> Option<String> {
+    if modules.is_empty() || !(text.contains("super::") || text.contains("self::")) {
+        return None;
+    }
+    let in_path =
+        |character: char| character.is_alphanumeric() || character == '_' || character == ':';
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(in_path) {
+        out.push_str(&rest[..start]);
+        let end = rest[start..]
+            .find(|character| !in_path(character))
+            .map_or(rest.len(), |length| start + length);
+        let word = &rest[start..end];
+        match path_from_file(word, modules).filter(|_| word.contains("::")) {
+            Some(path) => out.push_str(&path),
+            None => out.push_str(word),
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
 impl LanguageSpec for Rust {
     fn value_syntax(&self) -> crate::index::calls::ValueSyntax {
         super::values::RUST
@@ -390,70 +593,131 @@ impl LanguageSpec for Rust {
             REFERENCE_EXPRESSION,
             TUPLE_PATTERN,
             TUPLE_EXPRESSION,
+            LET_CONDITION,
+            MATCH_ARM,
+            CLOSURE_PARAMETERS,
+            TUPLE_STRUCT_PATTERN,
+            FIELD_PATTERN,
+            SHORTHAND_FIELD_IDENTIFIER,
+            GENERIC_PATTERN,
+            BRACKETED_TYPE,
+            QUALIFIED_TYPE,
         ]
     }
 
     fn local_kinds(&self) -> Vec<&'static str> {
         let mut kinds = self.call_syntax().local_kinds();
-        kinds.push(FOR_EXPRESSION);
+        kinds.extend([FOR_EXPRESSION, LET_CONDITION, MATCH_ARM, CLOSURE_PARAMETERS]);
         kinds
+    }
+
+    fn lambda_kinds(&self) -> &'static [&'static str] {
+        &[CLOSURE_EXPRESSION]
     }
 
     /// `for name in values` binds an element of the values. `let (a, b) =
     /// call()` gives each name one result of the call. The value of `&value`
-    /// is the value.
+    /// is the value. A name of a different pattern has no known value.
     fn locals(&self, node: Node<'_>, context: &Context<'_, '_>, out: &mut Vec<LocalName>) {
-        let value = node.child_by_field_name("value").map(|value| {
-            let inner = (value.kind() == REFERENCE_EXPRESSION)
-                .then(|| value.child_by_field_name("value"))
-                .flatten();
-            inner.unwrap_or(value)
-        });
         let pattern = node.child_by_field_name("pattern");
-        if node.kind() == FOR_EXPRESSION {
-            let name = pattern.filter(|pattern| pattern.kind() == IDENTIFIER);
-            if let (Some(name), Some(value)) = (name, value) {
-                out.push(LocalName {
-                    name: context.text(name),
-                    type_name: None,
-                    value_start: Some(value.start_byte()),
-                    is_parameter: false,
-                    element: true,
-                    result_index: None,
-                    visible: None,
-                });
+        let in_range = |visible: std::ops::Range<usize>| {
+            move |name: String| LocalName {
+                visible: Some(visible.clone()),
+                ..LocalName::untyped(name)
             }
-            return;
-        }
-        let first = out.len();
-        self.call_syntax().locals(node, context, out);
-        if node.kind() != LET_DECLARATION {
-            return;
-        }
-        for local in &mut out[first..] {
-            local.value_start = value.map(|value| value.start_byte());
-        }
-        let names = pattern.filter(|pattern| pattern.kind() == TUPLE_PATTERN);
-        // A tuple of values gives each name its own value. No rule reads it.
-        let value = value.filter(|value| value.kind() != TUPLE_EXPRESSION);
-        let (Some(names), Some(value)) = (names, value) else {
-            return;
         };
-        let mut cursor = names.walk();
-        let parts = names
-            .children(&mut cursor)
-            .filter(|part| !["(", ")", ","].contains(&part.kind()));
-        for (index, part) in parts.enumerate() {
-            if part.kind() == IDENTIFIER {
-                out.push(LocalName {
-                    name: context.text(part),
-                    type_name: None,
-                    value_start: Some(value.start_byte()),
-                    is_parameter: false,
-                    element: false,
-                    result_index: Some(index),
-                    visible: None,
-                });
+        match node.kind() {
+            FOR_EXPRESSION => {
+                let value = node.child_by_field_name("value").map(referenced);
+                let body = node
+                    .child_by_field_name("body")
+                    .map(|body| body.byte_range());
+                let Some(pattern) = pattern else {
+                    return;
+                };
+                if pattern.kind() == IDENTIFIER {
+                    out.push(LocalName {
+                        value: value.map(value_range),
+                        element: true,
+                        visible: body,
+                        ..LocalName::untyped(context.text(pattern))
+                    });
+                } else {
+                    let names = pattern_names(pattern, context);
+                    let body = body.unwrap_or(node.byte_range());
+                    out.extend(names.into_iter().map(in_range(body)));
+                }
+            }
+            MATCH_ARM => {
+                let Some(pattern) = pattern.and_then(|pattern| pattern.named_child(0)) else {
+                    return;
+                };
+                let names = pattern_names(pattern, context);
+                out.extend(names.into_iter().map(in_range(node.byte_range())));
+            }
+            LET_CONDITION => {
+                let Some(pattern) = pattern else {
+                    return;
+                };
+                // The names are visible after the value: in the rest of the
+                // condition and in the block that runs when the pattern matches.
+                let end = context
+                    .ancestors
+                    .iter()
+                    .rev()
+                    .find_map(|ancestor| match ancestor.kind() {
+                        "if_expression" => ancestor.child_by_field_name("consequence"),
+                        "while_expression" => ancestor.child_by_field_name("body"),
+                        MATCH_ARM => Some(*ancestor),
+                        _ => None,
+                    })
+                    .map_or(node.end_byte(), |block| block.end_byte());
+                let names = pattern_names(pattern, context);
+                out.extend(names.into_iter().map(in_range(node.end_byte()..end)));
+            }
+            CLOSURE_PARAMETERS => {
+                let mut cursor = node.walk();
+                for parameter in node.named_children(&mut cursor) {
+                    let names = pattern_names(parameter, context);
+                    out.extend(names.into_iter().map(|name| LocalName {
+                        is_parameter: true,
+                        ..LocalName::untyped(name)
+                    }));
+                }
+            }
+            LET_DECLARATION => {
+                let first = out.len();
+                self.call_syntax().locals(node, context, out);
+                let value = node.child_by_field_name("value").map(referenced);
+                for local in &mut out[first..] {
+                    local.value = value.map(value_range);
+                }
+                match pattern {
+                    Some(pattern) if pattern.kind() == TUPLE_PATTERN => {
+                        tuple_names(pattern, value, context, out);
+                    }
+                    Some(pattern) if pattern.kind() != IDENTIFIER => {
+                        let names = pattern_names(pattern, context);
+                        out.extend(names.into_iter().map(LocalName::untyped));
+                    }
+                    _ => {}
+                }
+                // A name is visible after its own declaration, thus the value
+                // of `let (parse, rest) = parse(text)` calls the function.
+                let end = context.ancestors.last().map(|block| block.end_byte());
+                for local in &mut out[first..] {
+                    local.visible = end.map(|end| node.end_byte()..end);
+                }
+            }
+            _ => {
+                self.call_syntax().locals(node, context, out);
+                if let Some(pattern) = pattern.filter(|pattern| pattern.kind() != IDENTIFIER) {
+                    let names = pattern_names(pattern, context);
+                    out.extend(names.into_iter().map(|name| LocalName {
+                        is_parameter: true,
+                        ..LocalName::untyped(name)
+                    }));
+                }
             }
         }
     }
@@ -465,7 +729,8 @@ impl LanguageSpec for Rust {
     /// can use its tokens as text, thus its tokens give no call.
     fn call<'tree>(&self, node: Node<'tree>, context: &Context<'_, 'tree>) -> Option<Call<'tree>> {
         if node.kind() != IDENTIFIER {
-            return self.call_syntax().call(node, context);
+            let call = self.call_syntax().call(node, context)?;
+            return Some(with_bracketed_type(call, node, context));
         }
         // The source text answers for most names without a search in the tree.
         let after = context.source.get(node.end_byte()..).unwrap_or_default();
@@ -555,10 +820,6 @@ impl LanguageSpec for Rust {
             .filter(|scope| scope.kind == Some(SymbolKind::Module))
             .map(|scope| scope.name.clone())
             .collect();
-        let in_function = context
-            .scopes
-            .iter()
-            .any(|scope| scope.role == ScopeRole::Function);
         let depth = modules.len();
         for binding in &mut out[first..] {
             let mut path = binding.module_path.as_str();
@@ -577,17 +838,6 @@ impl LanguageSpec for Rust {
                 let remaining = modules[..depth - removed].join("::");
                 binding.module_path = joined("self", &joined(&remaining, path));
             }
-        }
-        // A renamed import in a function body binds the new name in that body
-        // only. The index has no scope for it, thus a binding for the whole
-        // file would resolve a call in a different function to the wrong item.
-        if in_function {
-            let mut position = 0;
-            out.retain(|binding| {
-                let keep = position < first || binding.local_name == binding.imported_name;
-                position += 1;
-                keep
-            });
         }
     }
 
@@ -668,6 +918,36 @@ impl LanguageSpec for Rust {
 
     fn scope_kinds(&self) -> Vec<&'static str> {
         vec![IMPL_ITEM]
+    }
+
+    /// `impl Trait for Type` gives the type the methods that the trait defines
+    /// with a body. `impl<T> Trait for T` names no type.
+    fn implementation(
+        &self,
+        node: Node<'_>,
+        context: &Context<'_, '_>,
+    ) -> Option<(String, String)> {
+        let plain = |node: Node<'_>| -> Option<String> {
+            let named = match node.kind() {
+                GENERIC_TYPE => node.child_by_field_name("type")?,
+                _ => node,
+            };
+            [TYPE_IDENTIFIER, SCOPED_TYPE_IDENTIFIER]
+                .contains(&named.kind())
+                .then(|| context.text(named))
+        };
+        let implemented = plain(node.child_by_field_name("trait")?)?;
+        let name = plain(node.child_by_field_name("type")?)?;
+        let parameters = node.child_by_field_name("type_parameters");
+        let is_parameter = parameters.is_some_and(|parameters| {
+            let mut cursor = parameters.walk();
+            let found = parameters.named_children(&mut cursor).any(|parameter| {
+                let declared = parameter.child_by_field_name("name").unwrap_or(parameter);
+                context.text_is(declared, &name)
+            });
+            found
+        });
+        (!is_parameter).then_some((name, implemented))
     }
 
     fn scope<'tree>(
@@ -1144,22 +1424,23 @@ mod tests {
     }
 
     #[test]
-    fn test_renamed_import_in_a_function_body_is_not_a_binding_of_the_file() {
-        use crate::index::imports::testing::rows;
+    fn test_renamed_import_in_a_function_body_binds_the_name_in_that_function_only() {
         let files = [
             (
                 "main.rs",
-                "mod a;\nfn other() {\n    use crate::a::helper as renamed;\n}\nfn plain() {\n    use crate::a::helper;\n}\nuse crate::a::helper as shown;\n",
+                "mod a;\nfn other() {\n    use crate::a::helper as renamed;\n    renamed();\n}\nfn plain() {\n    use crate::a::helper;\n    renamed();\n}\nfn last() {\n    shown();\n    helper();\n}\nuse crate::a::helper as shown;\n",
             ),
             ("a.rs", "pub fn helper() {}\n"),
         ];
-        let found = rows(&files, "main.rs");
-        assert!(
-            !found.iter().any(|row| row.contains("->renamed")),
-            "{found:?}"
+        assert_eq!(
+            crate::index::resolve::testing::rows(&files, "main.rs"),
+            [
+                "4 other>renamed UniqueCandidate ImportedAlias [a.rs#helper]",
+                "8 plain>renamed Unresolved - []",
+                "11 last>shown UniqueCandidate ImportedAlias [a.rs#helper]",
+                "12 last>helper Ambiguous NameOnly [a.rs#helper]",
+            ]
         );
-        assert!(found.iter().any(|row| row.contains("->shown")), "{found:?}");
-        assert!(found.iter().any(|row| row.starts_with("6 ")), "{found:?}");
     }
 
     #[test]

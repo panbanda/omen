@@ -320,6 +320,14 @@ pub struct ImportBinding {
     /// compiler removes it, thus it is not a dependency at run time.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub type_only: bool,
+    /// The named import binds a module, as Python `from package import module`
+    /// does when the package itself does not define the name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub names_module: bool,
+    /// The position in the file of the definition that contains the import. An
+    /// import in a function binds its name in that function only.
+    #[serde(skip)]
+    pub owner: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

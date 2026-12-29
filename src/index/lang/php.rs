@@ -5,12 +5,16 @@ use std::collections::HashSet;
 use tree_sitter::Node;
 
 use crate::index::extract::{
-    field_of_type, Context, DefinitionRule, Draft, LanguageSpec, NameRule, Scope, ScopeRole,
+    field_of_type, AliasOf, Context, DefinitionRule, Draft, GeneratedFor, LanguageSpec, NameRule,
+    Scope, ScopeRole,
 };
 use crate::index::model::{Exported, Span, SymbolKind};
 
 use crate::index::model::{ImportBinding, ImportKind, ImportTarget};
 
+const USE_DECLARATION: &str = "use_declaration";
+const USE_AS_CLAUSE: &str = "use_as_clause";
+const CLASS_CONSTANT_ACCESS_EXPRESSION: &str = "class_constant_access_expression";
 const NAMESPACE_USE_DECLARATION: &str = "namespace_use_declaration";
 const NAMESPACE_USE_CLAUSE: &str = "namespace_use_clause";
 const NAMESPACE_USE_GROUP: &str = "namespace_use_group";
@@ -27,7 +31,7 @@ const STRING_LITERALS: &[&str] = &["string", "encapsed_string"];
 const STRING_CONTENT: &str = "string_content";
 
 use crate::index::calls::{Argument, Call, CallSyntax, Callee};
-use crate::index::model::ReferenceKind;
+use crate::index::model::{Receiver, ReferenceKind};
 
 const FUNCTION_CALL_EXPRESSION: &str = "function_call_expression";
 const OBJECT_CREATION_EXPRESSION: &str = "object_creation_expression";
@@ -221,7 +225,26 @@ fn typed_properties(class: Node<'_>, context: &Context<'_, '_>) -> HashSet<Strin
     names
 }
 
+/// The method of a trait and its second name in `use Logs { log as write; }`.
+/// `log as protected` gives no second name.
+fn aliased_method(clause: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
+    let mut cursor = clause.walk();
+    let parts: Vec<Node<'_>> = clause.named_children(&mut cursor).collect();
+    let (first, alias) = (parts.first()?, parts[1..].last()?);
+    let original = match first.kind() {
+        CLASS_CONSTANT_ACCESS_EXPRESSION => {
+            first.named_child(first.named_child_count().saturating_sub(1) as u32)?
+        }
+        _ => *first,
+    };
+    (alias.kind() == NAME && original.kind() == NAME).then_some((original, *alias))
+}
+
 impl LanguageSpec for Php {
+    fn lambda_kinds(&self) -> &'static [&'static str] {
+        &["anonymous_function", "arrow_function"]
+    }
+
     fn call_syntax(&self) -> CallSyntax {
         CALL_SYNTAX
     }
@@ -252,6 +275,7 @@ impl LanguageSpec for Php {
     fn call_kinds(&self) -> Vec<&'static str> {
         let mut kinds = self.call_syntax().call_kinds();
         kinds.push(OBJECT_CREATION_EXPRESSION);
+        kinds.push(USE_AS_CLAUSE);
         kinds
     }
 
@@ -263,7 +287,7 @@ impl LanguageSpec for Php {
     /// of a qualified name, as `A\b()`, has the namespace as its qualifier.
     fn call<'tree>(&self, node: Node<'tree>, context: &Context<'_, 'tree>) -> Option<Call<'tree>> {
         let count = |arguments: Option<Node<'_>>| {
-            vec![Argument::Other; arguments.map_or(0, |arguments| arguments.named_child_count())]
+            vec![Argument::Other; arguments.map_or(0, crate::index::extract::item_count)]
         };
         if node.kind() == OBJECT_CREATION_EXPRESSION {
             let mut cursor = node.walk();
@@ -286,6 +310,18 @@ impl LanguageSpec for Php {
                 },
                 kind: ReferenceKind::Construct,
                 arguments: count(arguments.copied()),
+            });
+        }
+        if node.kind() == USE_AS_CLAUSE {
+            return aliased_method(node).map(|(original, _)| Call {
+                callee: Callee {
+                    target: None,
+                    name_node: original,
+                    receiver: Some(Receiver::SelfValue),
+                    qualifier: None,
+                },
+                kind: ReferenceKind::Call,
+                arguments: Vec::new(),
             });
         }
         let function = node
@@ -390,6 +426,35 @@ impl LanguageSpec for Php {
         DEFINITIONS.to_vec()
     }
 
+    fn generated_kinds(&self) -> Vec<&'static str> {
+        vec![USE_AS_CLAUSE]
+    }
+
+    fn alias_of<'tree>(&self, node: Node<'tree>, context: &Context<'_, 'tree>) -> Option<AliasOf> {
+        let (original, _) = aliased_method(node)?;
+        // `Logs::log as write` names the trait.
+        let owner = node
+            .named_child(0)
+            .filter(|first| first.kind() == CLASS_CONSTANT_ACCESS_EXPRESSION)
+            .and_then(|first| first.named_child(0));
+        Some(AliasOf {
+            name: context.text(original),
+            owner: owner.map(|owner| context.text(owner)),
+        })
+    }
+
+    /// `use Logs { log as write; }` defines the method `write` of the class.
+    fn generated_methods<'tree>(
+        &self,
+        node: Node<'tree>,
+        context: &Context<'_, 'tree>,
+    ) -> Vec<(Node<'tree>, String, GeneratedFor)> {
+        aliased_method(node)
+            .map(|(_, alias)| (alias, context.text(alias), GeneratedFor::Instances))
+            .into_iter()
+            .collect()
+    }
+
     fn hook_kinds(&self) -> Vec<&'static str> {
         vec![
             ASSIGNMENT_EXPRESSION,
@@ -403,6 +468,9 @@ impl LanguageSpec for Php {
             PROPERTY_DECLARATION,
             MEMBER_ACCESS_EXPRESSION,
             DECLARATION_LIST,
+            USE_DECLARATION,
+            USE_AS_CLAUSE,
+            CLASS_CONSTANT_ACCESS_EXPRESSION,
         ]
     }
 
@@ -502,6 +570,22 @@ impl LanguageSpec for Php {
             draft.span = Span::between(&start, &node);
         }
         if draft.kind.is_type() {
+            // The methods of a trait come before the methods of the base class.
+            if let Some(body) = node.child_by_field_name("body") {
+                let mut cursor = body.walk();
+                for used in body.named_children(&mut cursor) {
+                    if used.kind() != USE_DECLARATION {
+                        continue;
+                    }
+                    let mut cursor = used.walk();
+                    let names = used
+                        .named_children(&mut cursor)
+                        .filter(|name| [NAME, QUALIFIED_NAME].contains(&name.kind()));
+                    draft
+                        .supertypes
+                        .extend(names.map(|name| context.text(name)));
+                }
+            }
             let mut cursor = node.walk();
             for clause in node.children(&mut cursor) {
                 if ![BASE_CLAUSE, CLASS_INTERFACE_CLAUSE].contains(&clause.kind()) {
@@ -667,7 +751,7 @@ mod tests {
         );
         assert_eq!(
             symbols(Language::Php, source)[6].supertypes,
-            ["\\Shop\\Root", "Shape", "Other"]
+            ["Describes", "\\Shop\\Root", "Shape", "Other"]
         );
     }
 

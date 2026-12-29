@@ -110,6 +110,8 @@ pub struct Draft<'tree> {
     /// The number of declared parameters, if the language links definitions
     /// to declarations.
     pub parameter_count: Option<usize>,
+    /// The least and the most number of arguments. See `ParameterList::arity`.
+    pub arity: Option<(usize, Option<usize>)>,
     /// The declared type of each parameter, without white space. A parameter
     /// without a declared type has an empty text.
     pub parameter_types: Option<Vec<String>>,
@@ -147,6 +149,8 @@ pub struct Draft<'tree> {
     /// A method that a call defines without a body of its own, as Ruby
     /// `attr_reader :name` does. One node can define several of them.
     pub generated: Option<GeneratedFor>,
+    /// The method to which the definition gives a second name.
+    pub alias_of: Option<AliasOf>,
     /// The wrapper type of the `self` parameter of a Rust method, as `Arc`
     /// for `self: &Arc<Self>`.
     pub self_wrapper: Option<&'static str>,
@@ -154,6 +158,18 @@ pub struct Draft<'tree> {
     /// `class << self` are. Its instance variables are those of the class
     /// object.
     pub singleton: bool,
+    /// A C# type declaration with `partial`. The other declarations with
+    /// `partial` are parts of the same type.
+    pub partial: bool,
+}
+
+/// The method to which Ruby `alias` or PHP `use Trait { name as other; }`
+/// gives a second name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AliasOf {
+    pub name: String,
+    /// The PHP trait that the clause names.
+    pub owner: Option<String>,
 }
 
 /// The objects that have a method that a call generates.
@@ -185,6 +201,8 @@ pub struct LinkFacts {
     /// name of a definition is a part of this path.
     pub container_path: NamePath,
     pub parameter_count: Option<usize>,
+    /// The least and the most number of arguments. See `ParameterList::arity`.
+    pub arity: Option<(usize, Option<usize>)>,
     pub parameter_types: Option<Vec<String>>,
     /// The position in `FileSymbols::symbols` of the nearest definition that
     /// contains the symbol.
@@ -214,11 +232,15 @@ pub struct LinkFacts {
     pub self_wrapper: Option<&'static str>,
     /// See `Draft::generated`.
     pub generated: Option<GeneratedFor>,
+    /// See `Draft::alias_of`.
+    pub alias_of: Option<AliasOf>,
     /// The names, different from its own, under which the module exports
     /// this top-level symbol, as `export { a as b }` gives `b` to `a`.
     pub export_aliases: Vec<String>,
     /// See `Draft::singleton`.
     pub singleton: bool,
+    /// See `Draft::partial`.
+    pub partial: bool,
 }
 
 /// Facts of a reference that only the resolver uses.
@@ -237,6 +259,14 @@ pub struct ReferenceFacts {
     /// The names of the receiver expression when it is one name or a chain
     /// of member accesses, as `c.parent` is.
     pub receiver_path: Option<ReceiverPath>,
+    /// The type to which the receiver expression is converted, as `Type` in
+    /// `(value as Type).run()`.
+    pub receiver_type: Option<String>,
+    /// The call is the tag of a JSX element. A component is a function or a class.
+    pub component: bool,
+    /// The qualifier of a Rust reference in an inline module, given from the
+    /// file, when its text starts with `self` or `super`.
+    pub path: Option<String>,
     /// `?` follows the call, as Rust `call()?` has. `?.` is not this mark.
     pub tried: bool,
     /// The receiver is one element of the value that `receiver_path` names,
@@ -494,48 +524,148 @@ impl<'source> ReceiverPaths<'source> {
     }
 }
 
-/// The names of the chain of member accesses that starts at the byte `start`
-/// and is the full value of a statement. A call, an operator, or an index
-/// after the chain gives `None`.
-fn value_path(source: &[u8], start: usize) -> Option<Vec<String>> {
-    let rest = source.get(start..)?;
-    let length = rest
-        .iter()
-        .position(|byte| !(byte.is_ascii_alphanumeric() || b"_$@.".contains(byte)))
-        .unwrap_or(rest.len());
-    let blank = rest[length..]
-        .iter()
-        .take_while(|byte| matches!(byte, b' ' | b'\t'))
-        .count();
-    let after = &rest[length + blank..];
-    let comment = ["//", "/*", "#"]
-        .iter()
-        .any(|start| after.starts_with(start.as_bytes()));
-    if !comment
-        && !after
-            .first()
-            .is_none_or(|byte| b"\n\r;,){}:".contains(byte))
-    {
+/// The names of the value `value` when it is a chain of member accesses. A
+/// value with a call, an operator, or an index gives `None`.
+fn value_path(source: &[u8], value: std::ops::Range<usize>) -> Option<Vec<String>> {
+    let text = source.get(value)?;
+    // A long value stops at its first byte that no chain has.
+    let in_chain =
+        |byte: &u8| !byte.is_ascii() || byte.is_ascii_alphanumeric() || b"_$@.?->".contains(byte);
+    if !text.iter().all(in_chain) {
         return None;
     }
-    name_path(std::str::from_utf8(&rest[..length]).ok()?)
+    name_path(std::str::from_utf8(text).ok()?)
 }
 
-/// The declared types of the parameters in a parameter list, without white
-/// space and without the `:` of a type annotation.
-pub fn parameter_types(parameters: Node<'_>, source: &[u8]) -> Vec<String> {
+/// The number of named nodes in a list. A comment is not an item of the list.
+pub fn item_count(list: Node<'_>) -> usize {
+    let mut cursor = list.walk();
+    list.named_children(&mut cursor)
+        .filter(|item| !item.is_extra())
+        .count()
+}
+
+/// The parameters of one list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParameterList {
+    /// The declared types, without white space and without the `:` of a type
+    /// annotation. A type of C and C++ has the pointer, reference, and array
+    /// marks of its declarator. A parameter that takes the rest of the
+    /// arguments has `...` after its type.
+    pub types: Vec<String>,
+    /// The least and the most number of arguments. The most is `None` when a
+    /// parameter takes the rest of the arguments.
+    pub arity: (usize, Option<usize>),
+}
+
+/// Reads a parameter list.
+pub fn parameter_list(parameters: Node<'_>, source: &[u8]) -> ParameterList {
+    let text_of = |node: Node<'_>| node.utf8_text(source).unwrap_or("");
+    let mut types = Vec::new();
+    let (mut minimum, mut rest) = (0, false);
     let mut cursor = parameters.walk();
-    parameters
-        .named_children(&mut cursor)
-        .map(|parameter| {
-            let text = parameter
+    let mut more = cursor.goto_first_child();
+    while more {
+        let (node, field) = (cursor.node(), cursor.field_name());
+        more = cursor.goto_next_sibling();
+        // `...` of C has no name in the grammar of C++.
+        let ellipsis = node.kind() == "..." || node.kind() == "variadic_parameter";
+        // C# `params Type[] name` has its type and its name directly in the list.
+        let inline = field == Some("type");
+        if node.kind() == "..." {
+            rest = true;
+            continue;
+        }
+        if !node.is_named()
+            || node.is_extra()
+            || (field == Some("name") && !inline)
+            || node.kind() == "attribute_list"
+        {
+            continue;
+        }
+        let marks = parameter_marks(node);
+        let is_rest = ellipsis || inline || marks == Some(ParameterMark::Rest);
+        rest |= is_rest;
+        if !is_rest && marks.is_none() {
+            minimum += 1;
+        }
+        let text = match node.kind() {
+            _ if inline => text_of(node).to_string(),
+            "spread_parameter" => {
+                let mut cursor = node.walk();
+                let declared = node
+                    .named_children(&mut cursor)
+                    .find(|child| !["modifiers", "variable_declarator"].contains(&child.kind()));
+                declared.map_or("", text_of).to_string()
+            }
+            _ if node.child_by_field_name("declarator").is_some() => {
+                lang::c::full_type(node, node.child_by_field_name("declarator"), source)
+            }
+            _ => node
                 .child_by_field_name("type")
-                .and_then(|type_node| type_node.utf8_text(source).ok())
-                .unwrap_or("");
-            let text: String = text.split_whitespace().collect();
-            text.trim_start_matches(':').to_string()
-        })
-        .collect()
+                .map_or("", text_of)
+                .to_string(),
+        };
+        // `const` before a pointer type keeps its space, so that it is not a
+        // part of a name.
+        let mut text: String = match text.strip_prefix("const ") {
+            Some(rest) => format!("const {}", rest.split_whitespace().collect::<String>()),
+            None => text.split_whitespace().collect(),
+        };
+        text = text.trim_start_matches(':').to_string();
+        if is_rest && !text.ends_with("...") {
+            text.push_str("...");
+        }
+        types.push(text);
+    }
+    if types == ["void"] {
+        minimum = 0;
+    }
+    let maximum = if types == ["void"] { 0 } else { types.len() };
+    ParameterList {
+        types,
+        arity: (minimum, (!rest).then_some(maximum)),
+    }
+}
+
+/// What a parameter tells about the number of arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParameterMark {
+    /// The parameter has a default value, or the call can leave it out.
+    Optional,
+    /// The parameter takes the rest of the arguments.
+    Rest,
+}
+
+fn parameter_marks(parameter: Node<'_>) -> Option<ParameterMark> {
+    let is_rest = |node: Node<'_>| node.kind() == "rest_pattern";
+    match parameter.kind() {
+        "spread_parameter"
+        | "variadic_parameter"
+        | "variadic_parameter_declaration"
+        | "rest_pattern" => Some(ParameterMark::Rest),
+        "optional_parameter" | "optional_parameter_declaration" | "assignment_pattern" => {
+            Some(ParameterMark::Optional)
+        }
+        "required_parameter" => {
+            let pattern = parameter.child_by_field_name("pattern");
+            if pattern.is_some_and(is_rest) {
+                return Some(ParameterMark::Rest);
+            }
+            parameter
+                .child_by_field_name("value")
+                .map(|_| ParameterMark::Optional)
+        }
+        // C# `Type name = value`.
+        "parameter" => {
+            let mut cursor = parameter.walk();
+            let has_default = parameter
+                .children(&mut cursor)
+                .any(|child| ["=", "equals_value_clause"].contains(&child.kind()));
+            has_default.then_some(ParameterMark::Optional)
+        }
+        _ => None,
+    }
 }
 
 /// A local name and the definition that binds it.
@@ -713,6 +843,8 @@ impl<'tree> Context<'_, 'tree> {
             target_file: ImportTarget::Unresolved,
             target_symbol: None,
             type_only: false,
+            names_module: false,
+            owner: None,
         }
     }
 
@@ -760,6 +892,15 @@ pub trait LanguageSpec: Sync {
         Vec::new()
     }
 
+    /// The method to which a node of `generated_kinds` gives a second name.
+    fn alias_of<'tree>(
+        &self,
+        _node: Node<'tree>,
+        _context: &Context<'_, 'tree>,
+    ) -> Option<AliasOf> {
+        None
+    }
+
     /// Corrects the draft that the table gave. If the result is `false`, the
     /// node is not a definition.
     fn refine<'tree>(&self, _draft: &mut Draft<'tree>, _context: &Context<'_, 'tree>) -> bool {
@@ -779,6 +920,16 @@ pub trait LanguageSpec: Sync {
         _node: Node<'tree>,
         _context: &Context<'_, 'tree>,
     ) -> Option<Scope<'tree>> {
+        None
+    }
+
+    /// The type and the trait of a block that implements the trait for the
+    /// type, for a node of `scope_kinds`.
+    fn implementation(
+        &self,
+        _node: Node<'_>,
+        _context: &Context<'_, '_>,
+    ) -> Option<(String, String)> {
         None
     }
 
@@ -1012,6 +1163,7 @@ type RawCall<'tree> = (
     Option<usize>,
     bool,
     Option<(usize, usize)>,
+    Option<String>,
 );
 
 /// What one declaration of a local name tells about the name.
@@ -1050,6 +1202,8 @@ struct ValueSite {
     owner: Option<u32>,
     receiver: SiteReceiver,
     qualifier: Option<TextRange>,
+    /// See `ReferenceFacts::path`.
+    path: Option<TextRange>,
     /// The byte range of the receiver expression in the source.
     receiver_range: Option<(u32, u32)>,
     /// The source text of the receiver expression.
@@ -1091,10 +1245,12 @@ impl ValueSites {
     }
 
     /// The path before the name of each use that has one, as `jobs` in `jobs::worker`.
+    /// A path in an inline module of Rust is given from the file.
     pub fn qualifiers(&self) -> impl Iterator<Item = &str> {
         self.sites
             .iter()
-            .filter_map(|site| site.qualifier.map(|qualifier| self.text_of(qualifier)))
+            .filter_map(|site| site.path.or(site.qualifier))
+            .map(|qualifier| self.text_of(qualifier))
     }
 
     /// The name of the use at `position`.
@@ -1165,6 +1321,9 @@ impl ValueSites {
             receiver_path: receiver_text
                 .and_then(|text| name_path(text).or_else(|| indexed_path(text)))
                 .map(ReceiverPath::from),
+            component: false,
+            receiver_type: None,
+            path: site.path.map(|path| self.text_of(path).to_string()),
             receiver_indexed: receiver_text.is_some_and(|text| indexed_path(text).is_some()),
             tried: false,
             arrow: site.arrow,
@@ -1215,6 +1374,8 @@ struct Extractor<'a, 'tree> {
     generated_kinds: Vec<&'static str>,
     module_kinds: Vec<&'static str>,
     imports: Vec<ImportBinding>,
+    /// The node of the definition that contains each import.
+    import_owners: Vec<Option<usize>>,
     modules: Vec<String>,
     /// For each scope, the node ID of the definition that opened it.
     scope_owners: Vec<Option<usize>>,
@@ -1241,6 +1402,9 @@ struct Extractor<'a, 'tree> {
     /// Each use of a name as a value, with its owner and its closure flag.
     values: Vec<(ValueUse<'tree>, Option<usize>, bool)>,
     locals: Vec<(LocalName, Option<usize>, Option<std::ops::Range<usize>>)>,
+    /// The type and the trait of each implementation block, and the node ID of
+    /// the definition that contains the block.
+    implementations: Vec<(String, String, Option<usize>)>,
     block_kinds: Vec<&'static str>,
     /// The ancestors of a kind in `block_kinds`, the nearest last.
     blocks: Vec<Node<'tree>>,
@@ -1414,9 +1578,11 @@ impl<'tree> Extractor<'_, 'tree> {
                 draft.span = Span::of(&name_node);
                 draft.body = None;
                 draft.parameter_count = None;
+                draft.arity = None;
                 draft.parameter_types = None;
                 draft.return_type = None;
                 draft.generated = Some(owner);
+                draft.alias_of = self.spec.alias_of(node, &context);
                 let exported = self.spec.exported(&draft, &context);
                 (draft, exported)
             })
@@ -1430,7 +1596,9 @@ impl<'tree> Extractor<'_, 'tree> {
         kind: SymbolKind,
         context: &Context<'_, 'tree>,
     ) -> Draft<'tree> {
-        let parameters = node.child_by_field_name("parameters");
+        let list = node
+            .child_by_field_name("parameters")
+            .map(|parameters| parameter_list(parameters, self.source));
         Draft {
             node,
             name_node,
@@ -1444,8 +1612,9 @@ impl<'tree> Extractor<'_, 'tree> {
             span: Span::of(&node),
             body: node.child_by_field_name("body"),
             role: ScopeRole::Function,
-            parameter_count: parameters.map(|parameters| parameters.named_child_count()),
-            parameter_types: parameters.map(|parameters| parameter_types(parameters, self.source)),
+            parameter_count: list.as_ref().map(|list| list.types.len()),
+            arity: list.as_ref().map(|list| list.arity),
+            parameter_types: list.map(|list| list.types),
             owner: self.owner(),
             return_type: (!self.return_type_field.is_empty())
                 .then(|| node.child_by_field_name(self.return_type_field))
@@ -1464,7 +1633,9 @@ impl<'tree> Extractor<'_, 'tree> {
             condition: None,
             self_wrapper: None,
             singleton: false,
+            partial: false,
             generated: None,
+            alias_of: None,
         }
     }
 
@@ -1568,6 +1739,8 @@ impl<'tree> Extractor<'_, 'tree> {
             };
             if imports {
                 self.spec.imports(node, &context, &mut self.imports);
+                let owner = self.owner();
+                self.import_owners.resize(self.imports.len(), owner);
                 self.export_aliases
                     .extend(self.spec.export_aliases(node, &context));
             }
@@ -1598,8 +1771,9 @@ impl<'tree> Extractor<'_, 'tree> {
             if let Some(call) = call.then(|| self.spec.call(node, &context)).flatten() {
                 let via_closure = !self.closure_depths.is_empty();
                 let receiver = self.spec.call_syntax().receiver_range(node);
+                let cast = self.spec.call_syntax().receiver_cast(node, &context);
                 self.calls
-                    .push((call, node.byte_range(), owner, via_closure, receiver));
+                    .push((call, node.byte_range(), owner, via_closure, receiver, cast));
             }
             if value {
                 let mut uses = Vec::new();
@@ -1617,7 +1791,7 @@ impl<'tree> Extractor<'_, 'tree> {
                     let block = if name.is_parameter {
                         parameter_block.clone()
                     } else {
-                        (name.visible.is_none()).then(|| block.clone()).flatten()
+                        name.visible.clone().or_else(|| block.clone())
                     };
                     (name, owner, block)
                 }));
@@ -1626,6 +1800,12 @@ impl<'tree> Extractor<'_, 'tree> {
         if generated {
             let drafts = self.generated_drafts(node);
             self.found.extend(drafts);
+        }
+        if opens_scope {
+            let implementation = self.spec.implementation(node, &self.context(node));
+            let owner = self.owner();
+            self.implementations
+                .extend(implementation.map(|(name, implemented)| (name, implemented, owner)));
         }
         let definition = rule.and_then(|rule| self.draft(node, &rule));
         let function_value =
@@ -1851,6 +2031,9 @@ pub struct FileSymbols {
     /// The namespaces of the `global using` directives of a C# file. They
     /// apply to each file of the project.
     pub global_usings: Vec<String>,
+    /// The Rust traits that a type implements: the type and the trait of each
+    /// `impl Trait for Type`, with their paths given from the file.
+    pub implementations: Vec<(String, String)>,
 }
 
 impl FileSymbols {
@@ -2173,102 +2356,9 @@ fn has_import_tokens(node: Node<'_>, source: &[u8]) -> bool {
         || tokens.last().is_some_and(|last| last.1 == b"use")
 }
 
-/// The rebound name that stands for each Python builtin: a call of
-/// `setattr` on the builtins module with a name that is not a literal can
-/// bind each builtin again.
-pub const PYTHON_ANY_BUILTIN: &str = "<any builtin>";
-
-/// The builtins that a Python file binds again: `builtins.name = value`,
-/// `__builtins__.name = value`, `__builtins__['name'] = value`, and
-/// `setattr(builtins, 'name', value)`, also through an alias of the module.
-fn python_builtin_patches(parsed: &ParseResult) -> BTreeSet<String> {
-    let text =
-        |node: Node<'_>| String::from_utf8_lossy(&parsed.source[node.byte_range()]).to_string();
-    let string = |node: Node<'_>| {
-        (node.kind() == "string")
-            .then(|| {
-                let text = text(node);
-                ['"', '\''].iter().find_map(|quote| {
-                    Some(text.strip_prefix(*quote)?.strip_suffix(*quote)?.to_string())
-                })
-            })
-            .flatten()
-    };
-    let mut modules: BTreeSet<String> = ["builtins", "__builtins__"]
-        .iter()
-        .map(|name| name.to_string())
-        .collect();
-    // The object, and the name or `None` for a name that is not a literal.
-    let mut patches: Vec<(String, Option<String>)> = Vec::new();
-    let mut stack = vec![parsed.root_node()];
-    while let Some(node) = stack.pop() {
-        let mut cursor = node.walk();
-        stack.extend(node.named_children(&mut cursor));
-        match node.kind() {
-            "aliased_import" => {
-                let module = node.child_by_field_name("name").map(text);
-                let alias = node.child_by_field_name("alias").map(text);
-                if let (Some("builtins"), Some(alias)) = (module.as_deref(), alias) {
-                    modules.insert(alias);
-                }
-            }
-            "assignment" | "augmented_assignment" => {
-                let Some(left) = node.child_by_field_name("left") else {
-                    continue;
-                };
-                match left.kind() {
-                    "attribute" => {
-                        let object = left
-                            .child_by_field_name("object")
-                            .filter(|object| object.kind() == "identifier");
-                        let name = left.child_by_field_name("attribute");
-                        if let (Some(object), Some(name)) = (object, name) {
-                            patches.push((text(object), Some(text(name))));
-                        }
-                    }
-                    "subscript" => {
-                        let object = left
-                            .child_by_field_name("value")
-                            .filter(|object| object.kind() == "identifier");
-                        if let Some(object) = object {
-                            let name = left.child_by_field_name("subscript").and_then(string);
-                            patches.push((text(object), name));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            "call" => {
-                // The text of the function of a long chain of calls has all of the
-                // chain before the call.
-                let is_setattr = node
-                    .child_by_field_name("function")
-                    .is_some_and(|function| parsed.source[function.byte_range()] == *b"setattr");
-                if !is_setattr {
-                    continue;
-                }
-                let Some(arguments) = node.child_by_field_name("arguments") else {
-                    continue;
-                };
-                let mut cursor = arguments.walk();
-                let mut values = arguments.named_children(&mut cursor);
-                if let Some(object) = values.next().filter(|object| object.kind() == "identifier") {
-                    patches.push((text(object), values.next().and_then(string)));
-                }
-            }
-            _ => {}
-        }
-    }
-    patches
-        .into_iter()
-        .filter(|(object, _)| modules.contains(object))
-        .map(|(_, name)| name.unwrap_or_else(|| PYTHON_ANY_BUILTIN.to_string()))
-        .collect()
-}
-
 fn rebound_names(parsed: &ParseResult) -> BTreeSet<String> {
     if parsed.language == Language::Python {
-        return python_builtin_patches(parsed);
+        return crate::index::lang::python_builtins::builtin_patches(parsed);
     }
     // The walk is in source order. `path` holds the ancestors of the node, and
     // `bound[level]` the global object names that `path[..=level]` bind. The
@@ -2348,6 +2438,52 @@ fn rebound_names(parsed: &ParseResult) -> BTreeSet<String> {
     names
 }
 
+/// The names of the inline modules of Rust that contain the definition `owner`,
+/// or that are the definition, from the outermost.
+fn inline_modules<'a>(
+    symbols: &'a [Symbol],
+    link_facts: &[LinkFacts],
+    owner: Option<usize>,
+) -> Vec<&'a str> {
+    let mut names: Vec<&str> =
+        std::iter::successors(owner, |position| link_facts[*position].parent)
+            .filter(|position| symbols[*position].kind == SymbolKind::Module)
+            .map(|position| symbols[position].name.as_str())
+            .collect();
+    names.reverse();
+    names
+}
+
+/// Gives the paths of the declared types in the inline modules of Rust from the file.
+fn rust_types_from_file(symbols: &[Symbol], link_facts: &mut [LinkFacts], locals: &mut [Local]) {
+    let relative = |text: &str| text.contains("self::") || text.contains("super::");
+    let from_file = |text: &mut String, modules: &[&str]| {
+        if let Some(path) = lang::rust::type_from_file(text, modules) {
+            *text = path;
+        }
+    };
+    for local in locals {
+        if let Some(text) = local.name.type_name.as_mut().filter(|text| relative(text)) {
+            from_file(text, &inline_modules(symbols, link_facts, local.owner));
+        }
+    }
+    for position in 0..link_facts.len() {
+        let facts = &link_facts[position];
+        let mut texts = facts
+            .return_type
+            .iter()
+            .chain(facts.parameter_types.iter().flatten());
+        if texts.any(|text| relative(text)) {
+            let modules = inline_modules(symbols, link_facts, facts.parent);
+            let facts = &mut link_facts[position];
+            let parameters = facts.parameter_types.iter_mut().flatten();
+            for text in facts.return_type.iter_mut().chain(parameters) {
+                from_file(text, &modules);
+            }
+        }
+    }
+}
+
 /// Extracts the symbols of one file in source order.
 ///
 /// `file` is the path that the keys use.
@@ -2378,6 +2514,7 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
         generated_kinds: spec.generated_kinds(),
         module_kinds: spec.module_kinds(),
         imports: Vec::new(),
+        import_owners: Vec::new(),
         modules: Vec::new(),
         scope_owners: Vec::new(),
         closure_depths: Vec::new(),
@@ -2394,6 +2531,7 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
         value_kinds: spec.value_kinds(),
         values: Vec::new(),
         locals: Vec::new(),
+        implementations: Vec::new(),
         block_kinds: spec.block_kinds(),
         blocks: Vec::new(),
         export_aliases: Vec::new(),
@@ -2413,8 +2551,10 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
     let mark_table = MarkTable::new(std::mem::take(&mut extractor.test_marks));
 
     let python = extractor.python.take();
-    let imports = extractor.imports;
+    let mut imports = extractor.imports;
+    let import_owners = extractor.import_owners;
     let modules = extractor.modules;
+    let implementations = extractor.implementations;
     let export_aliases = extractor.export_aliases;
     let mut found = extractor.found;
     let comment_before = extractor.comment_before;
@@ -2427,15 +2567,19 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
         .map(|(position, (draft, _))| (draft.node.id(), position))
         .collect();
     let position_of = |owner: Option<usize>| owner.and_then(|id| positions.get(&id).copied());
-    let locals: Vec<Local> = extractor
+    for (binding, owner) in imports.iter_mut().zip(import_owners) {
+        binding.owner = position_of(owner);
+    }
+    let mut locals: Vec<Local> = extractor
         .locals
         .into_iter()
         .map(|(name, owner, block)| Local {
             value_path: name
-                .value_start
-                .and_then(|start| value_path(&parsed.source, start)),
+                .value
+                .clone()
+                .and_then(|value| value_path(&parsed.source, value)),
             self_wrapper: name
-                .value_start
+                .value_start()
                 .filter(|_| parsed.language == Language::Rust)
                 .and_then(|start| lang::rust::self_wrapper(&parsed.source, start)),
             name,
@@ -2540,6 +2684,7 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
             supertype_keys: Vec::new(),
             container_path: draft.container_path,
             parameter_count: draft.parameter_count,
+            arity: draft.arity,
             parameter_types: draft.parameter_types,
             parent,
             return_type: draft.return_type,
@@ -2557,13 +2702,36 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
             condition: draft.condition,
             self_wrapper: draft.self_wrapper,
             generated: draft.generated,
+            alias_of: draft.alias_of,
             export_aliases,
             singleton: draft.singleton,
+            partial: draft.partial,
         });
     }
+    if parsed.language == Language::Rust {
+        rust_types_from_file(&symbols, &mut link_facts, &mut locals);
+    }
+    let implementations = implementations
+        .into_iter()
+        .map(|(name, implemented, owner)| {
+            let modules = inline_modules(&symbols, &link_facts, position_of(owner));
+            let from_file =
+                |text: String| lang::rust::type_from_file(&text, &modules).unwrap_or(text);
+            (from_file(name), from_file(implemented))
+        })
+        .collect();
+    let path_from_file = |path: &str, owner: Option<usize>| -> Option<String> {
+        let relative = path.starts_with("self") || path.starts_with("super");
+        (relative && parsed.language == Language::Rust)
+            .then(|| {
+                let modules = inline_modules(&symbols, &link_facts, owner);
+                lang::rust::path_from_file(path, &modules)
+            })
+            .flatten()
+    };
     let mut calls = extractor.calls;
     let shared_file = SharedStr::from(file);
-    calls.sort_by_key(|(_, range, _, _, _)| range.start);
+    calls.sort_by_key(|(_, range, _, _, _, _)| range.start);
     let mut references = Vec::with_capacity(calls.len());
     let mut reference_facts = Vec::with_capacity(calls.len());
     let aliases = (parsed.language == Language::Bash)
@@ -2572,7 +2740,7 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
         &parsed.source,
         calls
             .iter()
-            .filter_map(|(_, _, _, _, receiver)| *receiver)
+            .filter_map(|(_, _, _, _, receiver, _)| *receiver)
             .chain(
                 extractor
                     .values
@@ -2580,7 +2748,7 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
                     .filter_map(|(used, _, _)| used.receiver),
             ),
     );
-    for (call, range, owner, via_closure, receiver) in calls {
+    for (call, range, owner, via_closure, receiver, receiver_type) in calls {
         let (start_byte, end_byte) = (range.start, range.end);
         let owner = position_of(owner);
         let nullable_target = call
@@ -2601,6 +2769,8 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
             .as_ref()
             .filter(|_| call.kind == ReferenceKind::Call)
             .and_then(|aliases| aliases.target(&name, start_byte));
+        let path = call.callee.qualifier.as_deref();
+        let path = path.and_then(|path| path_from_file(path, owner));
         references.push(Reference {
             file: shared_file.clone(),
             name_range: Span::of(&call.callee.name_node),
@@ -2628,6 +2798,15 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
             arguments: call.arguments,
             receiver,
             receiver_path,
+            receiver_type,
+            // No call expression starts with this character.
+            component: call.kind == ReferenceKind::Call
+                && parsed.source.get(start_byte) == Some(&b'<')
+                && matches!(
+                    parsed.language,
+                    Language::JavaScript | Language::Jsx | Language::TypeScript | Language::Tsx
+                ),
+            path,
             receiver_indexed,
             tried: parsed.source.get(end_byte) == Some(&b'?')
                 && parsed.source.get(end_byte + 1) != Some(&b'.'),
@@ -2651,10 +2830,9 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
         if let Some(owner) = local.owner {
             let names = bound.entry((owner, local.name.name.as_str())).or_default();
             names.push(BoundName {
-                first_value: local.name.value_start.unwrap_or(0),
+                first_value: local.name.scope_start().unwrap_or(0),
                 block: local.block.as_ref(),
-                has_type_or_value: local.name.type_name.is_some()
-                    || local.name.value_start.is_some(),
+                has_type_or_value: local.name.type_name.is_some() || local.name.value.is_some(),
             });
         }
     }
@@ -2743,6 +2921,9 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
             Some(Receiver::Expression) => SiteReceiver::Expression,
         };
         let qualifier = used.callee.qualifier.as_deref();
+        let path = qualifier
+            .and_then(|path| path_from_file(path, owner_position))
+            .map(|path| value_sites.add_text(&path));
         let qualifier = qualifier.map(|text| value_sites.add_text(text));
         // Only the text of a chain of names or of an element gives a path.
         let receiver_text = used
@@ -2759,6 +2940,7 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
             owner: owner_position.map(|owner| owner as u32),
             receiver,
             qualifier,
+            path,
             receiver_range: used.receiver.map(|(start, end)| (start as u32, end as u32)),
             receiver_text,
             arrow: used.receiver.is_some_and(|(_, end)| {
@@ -2806,6 +2988,7 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
         } else {
             Vec::new()
         },
+        implementations,
     }
 }
 
@@ -2829,16 +3012,30 @@ mod tests {
         assert_eq!(path(""), None);
     }
 
-    /// A comment after a chain of names does not change the value.
+    /// The path is the full value, and a comment after it is not a part of it.
     #[test]
-    fn test_value_path_before_a_comment() {
-        let path = |source: &str| super::value_path(source.as_bytes(), 0);
+    fn test_value_path_is_the_full_value() {
+        let path = |value: &str| {
+            let source = format!("function run() {{\n  const x = {value}\n}}\n");
+            let parsed = crate::parser::Parser::new()
+                .parse(
+                    source.as_bytes(),
+                    Language::JavaScript,
+                    std::path::Path::new("a.js"),
+                )
+                .unwrap();
+            let file = super::extract_file(&parsed, "a.js");
+            file.locals[0].value_path.clone()
+        };
         let expected = Some(vec!["a".to_string(), "b".to_string()]);
-        assert_eq!(path("a.b // note\n"), expected);
-        assert_eq!(path("a.b /* note */\n"), expected);
-        assert_eq!(path("a.b # note\n"), expected);
-        assert_eq!(path("a.b / 2\n"), None);
-        assert_eq!(path("a.b\n"), expected);
+        assert_eq!(path("a.b // note"), expected);
+        assert_eq!(path("a.b /* note */"), expected);
+        assert_eq!(path("(a.b)"), expected);
+        assert_eq!(path("a.b"), expected);
+        assert_eq!(path("a.b / 2"), None);
+        assert_eq!(path("a().b"), None);
+        assert_eq!(path("a.b[0]"), None);
+        assert_eq!(path("a.b || c"), None);
     }
 
     fn rebound_in(source: &str) -> Vec<String> {

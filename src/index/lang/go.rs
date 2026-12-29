@@ -18,9 +18,12 @@ const PACKAGE_CLAUSE: &str = "package_clause";
 const BLANK_IDENTIFIER: &str = "blank_identifier";
 const DOT: &str = "dot";
 
-use crate::index::calls::{CallSyntax, LocalName};
+use crate::index::calls::{value_range, CallSyntax, LocalName};
 
 const RANGE_CLAUSE: &str = "range_clause";
+const RECEIVE_STATEMENT: &str = "receive_statement";
+const TYPE_SWITCH_STATEMENT: &str = "type_switch_statement";
+const TYPE_CASE: &str = "type_case";
 const COMPOSITE_LITERAL: &str = "composite_literal";
 const UNARY_EXPRESSION: &str = "unary_expression";
 
@@ -63,6 +66,7 @@ const SHORT_VAR_DECLARATION: &str = "short_var_declaration";
 const VAR_SPEC: &str = "var_spec";
 const IDENTIFIER: &str = "identifier";
 const TYPE_IDENTIFIER: &str = "type_identifier";
+const FIELD_IDENTIFIER: &str = "field_identifier";
 const FIELD_DECLARATION: &str = "field_declaration";
 const QUALIFIED_TYPE: &str = "qualified_type";
 const GENERIC_TYPE: &str = "generic_type";
@@ -83,9 +87,11 @@ const DEFINITIONS: &[DefinitionRule] = &[
     DefinitionRule::new(TYPE_SPEC, SymbolKind::TypeAlias, NameRule::Field("name")),
     DefinitionRule::new("type_alias", SymbolKind::TypeAlias, NameRule::Field("name")),
     DefinitionRule::new(FUNCTION_LITERAL, SymbolKind::Function, NameRule::Hook),
-    // A declaration with two or more names gives the first name only. An
-    // embedded field has the name of its type.
+    // A field declaration defines its first name. An embedded field has the
+    // name of its type. Each other name of the declaration is a definition of
+    // its own.
     DefinitionRule::new(FIELD_DECLARATION, SymbolKind::Field, NameRule::Hook),
+    DefinitionRule::new(FIELD_IDENTIFIER, SymbolKind::Field, NameRule::Hook),
 ];
 
 impl LanguageSpec for Go {
@@ -94,7 +100,18 @@ impl LanguageSpec for Go {
     }
 
     fn call_hook_kinds(&self) -> Vec<&'static str> {
-        vec![COMPOSITE_LITERAL, UNARY_EXPRESSION, RANGE_CLAUSE]
+        vec![
+            COMPOSITE_LITERAL,
+            UNARY_EXPRESSION,
+            RANGE_CLAUSE,
+            RECEIVE_STATEMENT,
+            TYPE_SWITCH_STATEMENT,
+            TYPE_CASE,
+        ]
+    }
+
+    fn lambda_kinds(&self) -> &'static [&'static str] {
+        &[FUNCTION_LITERAL]
     }
 
     fn block_kinds(&self) -> Vec<&'static str> {
@@ -107,34 +124,87 @@ impl LanguageSpec for Go {
 
     fn local_kinds(&self) -> Vec<&'static str> {
         let mut kinds = self.call_syntax().local_kinds();
-        kinds.extend([SHORT_VAR_DECLARATION, RANGE_CLAUSE]);
+        kinds.extend([
+            SHORT_VAR_DECLARATION,
+            RANGE_CLAUSE,
+            RECEIVE_STATEMENT,
+            TYPE_SWITCH_STATEMENT,
+        ]);
         kinds
     }
 
     /// `a, b := x, y` binds each name on the left to the value at the same position.
     fn locals(&self, node: Node<'_>, context: &Context<'_, '_>, out: &mut Vec<LocalName>) {
-        if node.kind() == RANGE_CLAUSE {
-            // `for _, element := range values` binds the second name to an
-            // element. A slice has no methods, thus the type of the values
-            // without `[]` is the type of the element.
-            let element = node
-                .child_by_field_name("left")
-                .map(list_items)
-                .filter(|names| names.len() == 2)
-                .map(|names| names[1])
-                .filter(|element| element.kind() == IDENTIFIER);
-            if let (Some(element), Some(values)) = (element, node.child_by_field_name("right")) {
-                out.push(LocalName {
-                    name: context.text(element),
-                    type_name: None,
-                    value_start: Some(values.start_byte()),
-                    is_parameter: false,
-                    element: true,
-                    result_index: None,
-                    visible: None,
-                });
+        let field = |name| node.child_by_field_name(name);
+        match node.kind() {
+            RANGE_CLAUSE => {
+                // `for _, element := range values` binds the second name to an
+                // element. A slice has no methods, thus the type of the values
+                // without `[]` is the type of the element. The first name is a
+                // key, and it has no value here.
+                let names = field("left").map(list_items).unwrap_or_default();
+                let visible = context
+                    .ancestors
+                    .last()
+                    .and_then(|statement| statement.child_by_field_name("body"))
+                    .map(|body| body.byte_range());
+                for (position, name) in names.iter().enumerate() {
+                    if name.kind() != IDENTIFIER {
+                        continue;
+                    }
+                    let values = field("right").filter(|_| position == 1);
+                    out.push(LocalName {
+                        value: values.map(value_range),
+                        element: true,
+                        visible: visible.clone(),
+                        ..LocalName::untyped(context.text(*name))
+                    });
+                }
+                return;
             }
-            return;
+            RECEIVE_STATEMENT => {
+                // `case value := <-channel:`
+                let visible = context.ancestors.last().map(|case| case.byte_range());
+                let names = field("left").map(list_items).unwrap_or_default();
+                for name in names.iter().filter(|name| name.kind() == IDENTIFIER) {
+                    out.push(LocalName {
+                        visible: visible.clone(),
+                        ..LocalName::untyped(context.text(*name))
+                    });
+                }
+                return;
+            }
+            TYPE_SWITCH_STATEMENT => {
+                // `switch name := value.(type)` gives the name the type of the
+                // case. With more types, the name has the type of the value.
+                let name = field("alias").map(list_items).unwrap_or_default();
+                let [name] = name.as_slice() else {
+                    return;
+                };
+                let mut cursor = node.walk();
+                for case in node.named_children(&mut cursor) {
+                    if ![TYPE_CASE, "default_case"].contains(&case.kind()) {
+                        continue;
+                    }
+                    let mut cursor = case.walk();
+                    let types: Vec<Node<'_>> = case
+                        .children_by_field_name("type", &mut cursor)
+                        .filter(|child| child.is_named())
+                        .collect();
+                    let own = match types.as_slice() {
+                        [only] => Some(context.text(*only)).filter(|text| text != "nil"),
+                        _ => None,
+                    };
+                    out.push(LocalName {
+                        value: field("value").filter(|_| own.is_none()).map(value_range),
+                        type_name: own,
+                        visible: Some(case.byte_range()),
+                        ..LocalName::untyped(context.text(*name))
+                    });
+                }
+                return;
+            }
+            _ => {}
         }
         if node.kind() != SHORT_VAR_DECLARATION {
             let first = out.len();
@@ -158,6 +228,15 @@ impl LanguageSpec for Go {
         ) else {
             return;
         };
+        // A name of the first statement of `if`, `switch`, or `for` is visible
+        // in that statement. The parent of the declaration in `for` is a clause.
+        let mut around = context.ancestors.iter().rev();
+        let statement = around.next().and_then(|parent| match parent.kind() {
+            "if_statement" | "expression_switch_statement" | TYPE_SWITCH_STATEMENT => Some(parent),
+            "for_clause" => around.next(),
+            _ => None,
+        });
+        let visible = statement.map(|statement| node.end_byte()..statement.end_byte());
         let names = list_items(left);
         let values = list_items(right);
         let paired = names.len() == values.len();
@@ -168,15 +247,16 @@ impl LanguageSpec for Go {
                 continue;
             }
             let value = paired.then(|| values[position]);
-            out.push(LocalName {
-                name: context.text(name),
+            // The second name of `a, ok := value.(Type)` is not of the type.
+            let cast = value.or(call).filter(|_| position == 0 || paired);
+            let local = LocalName {
                 type_name: value.and_then(|value| literal_type(value, context)),
-                value_start: value.or(call).map(|value| value.start_byte()),
-                is_parameter: false,
-                element: false,
+                value: value.or(call).map(value_range),
                 result_index: call.map(|_| position),
-                visible: None,
-            });
+                visible: visible.clone(),
+                ..LocalName::untyped(context.text(name))
+            };
+            out.push(local.with_cast(cast, context));
         }
     }
 
@@ -255,6 +335,13 @@ impl LanguageSpec for Go {
                 .child_by_field_name("name")
                 .or_else(|| embedded_type_name(node));
         }
+        if node.kind() == FIELD_IDENTIFIER {
+            let declaration = context
+                .parent(node)
+                .filter(|parent| parent.kind() == FIELD_DECLARATION)?;
+            let first = declaration.child_by_field_name("name");
+            return (first != Some(node)).then_some(node);
+        }
         let values = context
             .parent(node)
             .filter(|list| list.kind() == EXPRESSION_LIST)?;
@@ -265,6 +352,15 @@ impl LanguageSpec for Go {
 
     fn refine<'tree>(&self, draft: &mut Draft<'tree>, context: &Context<'_, 'tree>) -> bool {
         match draft.node.kind() {
+            FIELD_IDENTIFIER => {
+                let declaration = context.parent(draft.node);
+                draft.return_type = declaration
+                    .and_then(|declaration| declaration.child_by_field_name("type"))
+                    .map(|declared| context.text(declared));
+                if let Some(declaration) = declaration {
+                    draft.span = Span::between(&draft.node, &declaration);
+                }
+            }
             METHOD_DECLARATION => {
                 let receiver = draft
                     .node
@@ -404,7 +500,7 @@ fn var_values(
         .map(|(position, _)| position);
     for (local, position) in locals.iter_mut().zip(positions) {
         let value = paired.then(|| values[position]);
-        local.value_start = value.or(call).map(|found| found.start_byte());
+        local.value = value.or(call).map(value_range);
         local.result_index = call.map(|_| position);
         // `var name = Type{...}` has the type of the literal.
         if let Some(literal) = value.and_then(|value| literal_type(value, context)) {

@@ -13,7 +13,7 @@ use crate::index::model::{Exported, Span, SymbolKind};
 
 use crate::index::model::ImportBinding;
 
-use crate::index::calls::{Argument, Call, CallSyntax, Callee, LocalName};
+use crate::index::calls::{value_range, Argument, Call, CallSyntax, Callee, LocalName};
 use crate::index::model::ReferenceKind;
 use crate::index::name_path::NamePath;
 
@@ -23,6 +23,7 @@ const OPTIONAL_PARAMETER_DECLARATION: &str = "optional_parameter_declaration";
 const ARGUMENT_LIST: &str = "argument_list";
 const INITIALIZER_LIST: &str = "initializer_list";
 const FOR_RANGE_LOOP: &str = "for_range_loop";
+const CATCH_CLAUSE: &str = "catch_clause";
 const COMPOUND_STATEMENT: &str = "compound_statement";
 const DECLARATION_LIST: &str = "declaration_list";
 const TRANSLATION_UNIT: &str = "translation_unit";
@@ -54,6 +55,8 @@ const DESTRUCTOR_NAME: &str = "destructor_name";
 const OPERATOR_NAME: &str = "operator_name";
 const TEMPLATE_TYPE: &str = "template_type";
 const TEMPLATE_FUNCTION: &str = "template_function";
+const TEMPLATE_METHOD: &str = "template_method";
+const DEPENDENT_NAME: &str = "dependent_name";
 const OPERATOR_CAST: &str = "operator_cast";
 const TEMPLATE_ARGUMENT_LIST: &str = "template_argument_list";
 const ACCESS_SPECIFIER: &str = "access_specifier";
@@ -588,6 +591,19 @@ impl LanguageSpec for Cpp {
         kinds
     }
 
+    /// A parameter of a lambda and of a `catch` clause is visible in it only.
+    /// The parameter list of a lambda is in a declarator.
+    fn parameter_block(
+        &self,
+        node: Node<'_>,
+        ancestors: &[Node<'_>],
+    ) -> Option<std::ops::Range<usize>> {
+        std::iter::once(node)
+            .chain(ancestors.iter().rev().take(3).copied())
+            .find(|candidate| [LAMBDA_EXPRESSION, CATCH_CLAUSE].contains(&candidate.kind()))
+            .map(|scope| scope.byte_range())
+    }
+
     fn local_kinds(&self) -> Vec<&'static str> {
         vec![
             c::DECLARATION,
@@ -610,6 +626,12 @@ impl LanguageSpec for Cpp {
             ARGUMENT_LIST,
             INITIALIZER_LIST,
             FOR_RANGE_LOOP,
+            CATCH_CLAUSE,
+            TEMPLATE_FUNCTION,
+            TEMPLATE_METHOD,
+            TEMPLATE_TYPE,
+            DEPENDENT_NAME,
+            c::STRUCTURED_BINDING,
             FIELD_EXPRESSION,
         ]
     }
@@ -654,7 +676,7 @@ impl LanguageSpec for Cpp {
                 qualifier: None,
             },
             kind: ReferenceKind::Construct,
-            arguments: vec![Argument::Other; arguments.named_child_count()],
+            arguments: vec![Argument::Other; crate::index::extract::item_count(arguments)],
         })
     }
 
@@ -662,13 +684,8 @@ impl LanguageSpec for Cpp {
     /// `using namespace name;` is the local name `*` with that namespace as its type.
     fn locals(&self, node: Node<'_>, context: &Context<'_, '_>, out: &mut Vec<LocalName>) {
         let namespace = |name: String, target: Node<'_>| LocalName {
-            name,
             type_name: Some(context.text(target)),
-            value_start: None,
-            is_parameter: false,
-            element: false,
-            result_index: None,
-            visible: None,
+            ..LocalName::untyped(name)
         };
         match node.kind() {
             NAMESPACE_ALIAS_DEFINITION => {
@@ -703,18 +720,25 @@ impl LanguageSpec for Cpp {
                 {
                     name = wrapper.named_child(0);
                 }
-                let name = name.filter(|name| name.kind() == c::IDENTIFIER);
-                if let (Some(name), Some(values)) = (name, field("right")) {
-                    out.push(LocalName {
-                        name: context.text(name),
-                        type_name: field("type")
-                            .map(|declared| declared_type(&context.text(declared), false)),
-                        value_start: Some(values.start_byte()),
-                        is_parameter: false,
-                        element: true,
-                        result_index: None,
-                        visible: None,
-                    });
+                let visible = field("body").map(|body| body.byte_range());
+                let first = out.len();
+                match (name, field("right")) {
+                    (Some(name), Some(values)) if name.kind() == c::IDENTIFIER => {
+                        out.push(LocalName {
+                            type_name: field("type")
+                                .map(|declared| declared_type(&context.text(declared), false)),
+                            value: Some(value_range(values)),
+                            element: true,
+                            ..LocalName::untyped(context.text(name))
+                        });
+                    }
+                    (Some(name), _) if name.kind() == c::STRUCTURED_BINDING => {
+                        c::structured_names(name, context, out);
+                    }
+                    _ => {}
+                }
+                for local in &mut out[first..] {
+                    local.visible = visible.clone();
                 }
             }
             _ => {
@@ -873,8 +897,10 @@ impl LanguageSpec for Cpp {
         draft.c_linkage = has_c_linkage(context);
         let parameters = function_parameters(draft.name_node);
         draft.parameter_count = parameters.map(|parameters| parameter_count(parameters, context));
-        draft.parameter_types = parameters
-            .map(|parameters| crate::index::extract::parameter_types(parameters, context.source));
+        let list = parameters
+            .map(|parameters| crate::index::extract::parameter_list(parameters, context.source));
+        draft.arity = list.as_ref().map(|list| list.arity);
+        draft.parameter_types = list.map(|list| list.types);
         // `free<int>` is named `free`, as `complexity` names it. A qualified name such as
         // `Out<int>::g<char>` keeps its template arguments.
         if draft.name_node.kind() == TEMPLATE_FUNCTION {

@@ -322,9 +322,14 @@ impl<'a> Resolver<'a> {
             for (position, symbol) in facts.symbols.iter().enumerate() {
                 let id = (file, position);
                 let prepends = self.prepended_types(id);
-                if first_twin.contains_key(&id)
-                    || (symbol.supertypes.is_empty() && prepends.is_empty())
-                {
+                let has_parents = match facts.link_facts[position].partial {
+                    true => {
+                        let mut parts = self.parts(id).into_iter();
+                        parts.any(|part| !self.symbol(part).supertypes.is_empty())
+                    }
+                    false => !symbol.supertypes.is_empty() || self.rust_traits().contains_key(&id),
+                };
+                if first_twin.contains_key(&id) || (!has_parents && prepends.is_empty()) {
                     continue;
                 }
                 let parents = graph.add_lists(&self.parent_types(id), &first_twin);
@@ -366,12 +371,23 @@ impl<'a> Resolver<'a> {
     /// kind of type, and parent types, and that first type. These types have
     /// the same members. A type that prepends a module is always its own.
     fn first_twins(&self) -> HashMap<Id, Id> {
-        let mut first_twin = HashMap::new();
+        let partials = self.partials();
+        // The parts of a C# partial type have the same members.
+        let mut first_twin: HashMap<Id, Id> = partials
+            .first
+            .iter()
+            .filter(|(part, first)| part != first)
+            .map(|(part, first)| (*part, *first))
+            .collect();
         for (file, facts) in self.files.iter().enumerate() {
             let mut first = HashMap::new();
             for (position, symbol) in facts.symbols.iter().enumerate() {
                 let link = &facts.link_facts[position];
-                if !self.is_type((file, position)) || !link.prepends.is_empty() {
+                let id = (file, position);
+                if !self.is_type(id)
+                    || !link.prepends.is_empty()
+                    || partials.first.contains_key(&id)
+                {
                     continue;
                 }
                 let key = (
@@ -408,7 +424,15 @@ impl<'a> Resolver<'a> {
         if module {
             places.push(Place::RubyPath(path));
         }
+        // The members of the other parts of a C# partial type.
+        places.extend(self.partials().first.get(&owner).copied().map(Place::Type));
         places
+    }
+
+    /// The first part of the C# partial type that contains a member.
+    fn partial_owner(&self, member: Id) -> Option<Id> {
+        let owner = (member.0, self.facts(member).parent?);
+        self.partials().first.get(&owner).copied()
     }
 
     /// The members `name` of the types of `family`. `None` when no type has one.
@@ -468,6 +492,9 @@ impl<'a> Resolver<'a> {
                 if family == Family::Ruby && kind == MemberKind::Callable {
                     add(Place::RubyPath(path.clone()));
                 }
+            }
+            if let Some(owner) = self.partial_owner(id) {
+                add(Place::Type(owner));
             }
             if kind == MemberKind::Callable {
                 if path.is_empty() {
@@ -586,6 +613,7 @@ impl<'a> Resolver<'a> {
             in_prepends: bool,
         }
         let graph = self.type_graph();
+        let is_php = graph.id(start).map(|id| self.family(id.0)) == Some(Family::Php);
         // The place of a prepended module in the search depends on the types
         // that the search saw before it. Without one, the result of a step
         // depends only on its node, and a later search reads it.
@@ -636,6 +664,9 @@ impl<'a> Resolver<'a> {
                 return returned;
             };
             step.found.append(&mut returned);
+            if is_php && !step.found.is_empty() {
+                self.keep_traits(&mut step.next, step.node);
+            }
             if let Some(next) = step.next.pop() {
                 entering = Some(next);
                 continue;
@@ -660,6 +691,25 @@ impl<'a> Resolver<'a> {
                     kept.insert(key, Arc::from(returned.as_slice()));
                 }
             }
+        }
+    }
+
+    /// Removes the other parent types of a PHP type from `next` when the
+    /// traits of the type have the method. A method of a trait hides the
+    /// method of the base class.
+    fn keep_traits(&self, next: &mut Vec<usize>, node: usize) {
+        let graph = self.type_graph();
+        let is_trait = |node: &usize| {
+            let of_type = |id: &Id| self.symbol(*id).kind == SymbolKind::Trait;
+            match &graph.nodes[*node].types {
+                Types::One(id) => of_type(id),
+                Types::Many(types) => types.iter().all(of_type),
+            }
+        };
+        let parents = &graph.nodes[node].parents;
+        let others = parents.iter().filter(|parent| !is_trait(parent)).count();
+        if others < parents.len() && next.len() >= others {
+            next.retain(is_trait);
         }
     }
 
@@ -833,6 +883,9 @@ impl<'a> Resolver<'a> {
                 } else if path.is_empty() {
                     add(Place::Name(file, container));
                 }
+                if let Some(owner) = self.partial_owner((file, position)) {
+                    add(Place::Type(owner));
+                }
                 if symbol.receiver_type.is_some() && symbol.name == container {
                     add(Place::AnyFile(container));
                 }
@@ -867,6 +920,9 @@ impl<'a> Resolver<'a> {
                 found.retain(|id| id.0 == owner.0);
             }
             return found;
+        }
+        if let Some(first) = self.partials().first.get(&owner) {
+            return at(Place::Type(*first)).collect();
         }
         at(Place::Path(owner.0, path))
             .chain(at(Place::Name(owner.0, name)))
