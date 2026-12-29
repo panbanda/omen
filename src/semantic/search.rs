@@ -2,13 +2,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::core::Result;
 
 use super::cache::{CachedSymbol, EmbeddingCache};
-use super::tfidf::{DocMeta, TfidfEngine};
+use super::tfidf::{DocMeta, MatchBasis, TfidfEngine};
 
 /// A search result with similarity score and optional quality metrics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,14 +104,21 @@ impl<'a> SearchEngine<'a> {
         filters: &SearchFilters,
         accepts_file: impl Fn(&str) -> bool,
     ) -> Result<Found> {
-        let engine = TfidfEngine::fit(&documents(self.cache, None)?);
-        Ok(find(&engine, query, filters, accepts_file))
+        find(query, filters, accepts_file, |basis| {
+            let docs = documents(self.cache, None)?;
+            Ok(Arc::new(TfidfEngine::fit_by(basis, &docs)))
+        })
     }
 }
 
 /// The definitions that a search finds, without the cut to the first results.
 #[derive(Debug, Clone)]
 pub struct Found {
+    /// The number of documents in which the search looked.
+    pub total_symbols: usize,
+    /// The terms that the search compared. It is `None` when no definition has
+    /// a term of the query.
+    pub matched: Option<MatchBasis>,
     /// The definitions that each filter accepts, the best first.
     pub results: Vec<SearchResult>,
     /// The number of test definitions that `exclude_tests` removed, when the
@@ -120,13 +128,19 @@ pub struct Found {
 
 /// Runs one query. The CLI, the MCP tool, and the library use this function,
 /// thus they give the same results.
+///
+/// The search compares full words. Only when no document has a word of the
+/// query does it compare the parts of the identifiers. The filters do not
+/// start this second search: a definition that they remove was found.
+/// `engine_of` gives the engine for a basis.
 pub fn find(
-    engine: &TfidfEngine,
     query: &str,
     filters: &SearchFilters,
     accepts_file: impl Fn(&str) -> bool,
-) -> Found {
-    let mut results = ranked_definitions(engine, query, usize::MAX, |meta, score| {
+    engine_of: impl FnMut(MatchBasis) -> Result<Arc<TfidfEngine>>,
+) -> Result<Found> {
+    let (engine, matched) = matching_engine(query, engine_of)?;
+    let mut results = ranked_definitions(&engine, query, usize::MAX, |meta, score| {
         filters.accept(meta, score) && accepts_file(&meta.file_path)
     });
     let accepted = results.len();
@@ -134,10 +148,28 @@ pub fn find(
         results.retain(|result| !result.is_test);
         accepted - results.len()
     });
-    Found {
+    Ok(Found {
+        total_symbols: engine.len(),
+        matched,
         results,
         tests_excluded,
+    })
+}
+
+/// The first engine that has a term of the query, with its basis.
+fn matching_engine(
+    query: &str,
+    mut engine_of: impl FnMut(MatchBasis) -> Result<Arc<TfidfEngine>>,
+) -> Result<(Arc<TfidfEngine>, Option<MatchBasis>)> {
+    let words = engine_of(MatchBasis::Words)?;
+    if words.has_term_of(query) {
+        return Ok((words, Some(MatchBasis::Words)));
     }
+    let parts = engine_of(MatchBasis::IdentifierParts)?;
+    let matched = parts
+        .has_term_of(query)
+        .then_some(MatchBasis::IdentifierParts);
+    Ok((parts, matched))
 }
 
 /// The definitions that agree best with the query, the best first.
@@ -276,6 +308,10 @@ pub struct SearchOutput {
     pub root: String,
     /// Number of indexed symbols searched.
     pub total_symbols: usize,
+    /// The terms that the search compared: `words`, or `identifier_parts` when
+    /// no symbol has a word of the query. `null` when the two find nothing.
+    #[serde(rename = "match")]
+    pub matched: Option<MatchBasis>,
     /// Search results.
     pub results: Vec<SearchResult>,
     /// The number of test definitions that `exclude_tests` removed. Absent
@@ -285,20 +321,20 @@ pub struct SearchOutput {
 }
 
 impl SearchOutput {
-    /// Create a new search output.
-    pub fn new(
-        query: String,
-        root: &Path,
-        total_symbols: usize,
-        results: Vec<SearchResult>,
-    ) -> Self {
-        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    /// The output of one search, with the first `count` results.
+    pub fn new(query: &str, root: &Path, mut found: Found, count: usize) -> Self {
+        found.results.truncate(count);
         Self {
-            query,
-            root: root.to_string_lossy().into_owned(),
-            total_symbols,
-            results,
-            tests_excluded: None,
+            query: query.to_string(),
+            root: root
+                .canonicalize()
+                .unwrap_or_else(|_| root.to_path_buf())
+                .to_string_lossy()
+                .into_owned(),
+            total_symbols: found.total_symbols,
+            matched: found.matched,
+            results: found.results,
+            tests_excluded: found.tests_excluded,
         }
     }
 }
@@ -337,6 +373,7 @@ mod tests {
             query: "test query".to_string(),
             root: "/work/app".to_string(),
             total_symbols: 100,
+            matched: Some(MatchBasis::Words),
             results: vec![SearchResult {
                 file: "src/main.rs".to_string(),
                 symbol_name: "test".to_string(),
@@ -605,6 +642,61 @@ mod tests {
         assert_eq!(excluded(&filters, "b.rs"), Some(0));
         filters.max_complexity = Some(1);
         assert_eq!(excluded(&filters, "a.rs"), Some(2));
+    }
+
+    #[test]
+    fn the_parts_of_identifiers_are_compared_only_when_no_word_agrees() {
+        let cache = EmbeddingCache::in_memory().unwrap();
+        for (name, is_test) in [("DoubledReal", false), ("RealTest", true), ("plain", false)] {
+            let text = format!("[a.rs] {name}\nvalue");
+            cache
+                .upsert_symbol(&CachedSymbol {
+                    is_test,
+                    ..test_symbol("a.rs", name, &text, "h")
+                })
+                .unwrap();
+        }
+        let engine = SearchEngine::new(&cache);
+        let find = |query: &str, filters: &SearchFilters| {
+            let found = engine.find(query, filters, |_| true).unwrap();
+            let names: Vec<String> = found
+                .results
+                .into_iter()
+                .map(|result| result.symbol_name)
+                .collect();
+            (found.matched, names, found.tests_excluded)
+        };
+        let all = SearchFilters::default();
+        let (matched, mut names, _) = find("real", &all);
+        names.sort();
+        assert_eq!(matched, Some(MatchBasis::IdentifierParts));
+        assert_eq!(names, ["DoubledReal", "RealTest"]);
+
+        // `plain` is a full word, so the search does not look at `real`.
+        let words = Some(MatchBasis::Words);
+        assert_eq!(find("real plain", &all).0, words);
+        assert_eq!(find("real plain", &all).1, ["plain"]);
+        // A filter removes the only result. The words of the query agree, thus
+        // the search does not look for the parts.
+        let none = SearchFilters {
+            min_score: 1.5,
+            ..SearchFilters::default()
+        };
+        assert_eq!(find("plain", &none), (words, vec![], None));
+        assert_eq!(find("absent", &all), (None, vec![], None));
+
+        let production = SearchFilters {
+            exclude_tests: true,
+            ..SearchFilters::default()
+        };
+        assert_eq!(
+            find("real", &production),
+            (
+                Some(MatchBasis::IdentifierParts),
+                vec!["DoubledReal".to_string()],
+                Some(1)
+            )
+        );
     }
 
     #[test]

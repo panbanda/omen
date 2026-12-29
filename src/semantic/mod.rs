@@ -149,20 +149,9 @@ impl SemanticSearch {
         filters: &SearchFilters,
         accepts_file: impl Fn(&str) -> bool,
     ) -> Result<SearchOutput> {
-        let mut found = SearchEngine::new(&self.cache).find(query, filters, accepts_file)?;
-        found
-            .results
-            .truncate(top_k.unwrap_or(self.config.max_results));
-        let total_symbols = self.cache.symbol_count()?;
-        Ok(SearchOutput {
-            tests_excluded: found.tests_excluded,
-            ..SearchOutput::new(
-                query.to_string(),
-                &self.root_path,
-                total_symbols,
-                found.results,
-            )
-        })
+        let found = SearchEngine::new(&self.cache).find(query, filters, accepts_file)?;
+        let count = top_k.unwrap_or(self.config.max_results);
+        Ok(SearchOutput::new(query, &self.root_path, found, count))
     }
 
     /// True if an index run read the project. The index of a project without

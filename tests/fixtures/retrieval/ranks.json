@@ -37,7 +37,7 @@
   },
   {
     "id": "bash/i-part-receiver",
-    "rank": null
+    "rank": 1
   },
   {
     "id": "bash/i-pick",
@@ -117,7 +117,7 @@
   },
   {
     "id": "c/i-part-area",
-    "rank": null
+    "rank": 1
   },
   {
     "id": "c/i-part-tag",
@@ -201,7 +201,7 @@
   },
   {
     "id": "cpp/i-part-overload",
-    "rank": null
+    "rank": 1
   },
   {
     "id": "cpp/i-part-scaled",
@@ -289,7 +289,7 @@
   },
   {
     "id": "csharp/i-part-real",
-    "rank": null
+    "rank": 1
   },
   {
     "id": "csharp/i-perimeter",
@@ -365,7 +365,7 @@
   },
   {
     "id": "go/i-part-here",
-    "rank": null
+    "rank": 1
   },
   {
     "id": "go/i-part-local",
@@ -453,7 +453,7 @@
   },
   {
     "id": "java/i-part-real",
-    "rank": null
+    "rank": 1
   },
   {
     "id": "java/i-perimeter",
@@ -633,7 +633,7 @@
   },
   {
     "id": "jsx/i-part-click",
-    "rank": null
+    "rank": 1
   },
   {
     "id": "jsx/i-twice",
@@ -893,7 +893,7 @@
   },
   {
     "id": "ruby/i-part-parens",
-    "rank": null
+    "rank": 1
   },
   {
     "id": "ruby/i-twice",
@@ -965,7 +965,7 @@
   },
   {
     "id": "rust/i-part-here",
-    "rank": null
+    "rank": 2
   },
   {
     "id": "rust/i-part-local",
@@ -1057,7 +1057,7 @@
   },
   {
     "id": "tsx/i-part-click",
-    "rank": null
+    "rank": 1
   },
   {
     "id": "tsx/i-part-props",

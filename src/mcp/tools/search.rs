@@ -12,7 +12,7 @@ use crate::mcp::envelope::Truncation;
 use crate::mcp::error::{ErrorCode, ToolError};
 use crate::mcp::McpServer;
 use crate::semantic::multi_repo::{file_in_project, file_label, Notice, Projects, UnknownLabel};
-use crate::semantic::search::{find, Found};
+use crate::semantic::search::find;
 use crate::semantic::{SearchFilters, SearchOutput};
 
 const TOP_K: Param = Param::integer(
@@ -55,7 +55,9 @@ pub(super) static SEARCH: ToolSpec = ToolSpec {
     name: "search",
     description: "Finds the symbols that agree best with a query. \
         The query can have the words of a description or a code snippet. \
-        The tool matches terms. It does not use embeddings.",
+        The tool compares full words. Only when no symbol has a word of the query, \
+        it compares the parts of the identifiers, and `match` is `identifier_parts`. \
+        It does not use embeddings.",
     params: &[
         Param::string("query", "The words of a description, or a code snippet.").required(),
         TOP_K,
@@ -101,30 +103,25 @@ fn search(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
             eprintln!("{notice}");
         }
     })?;
-    let engine = engines.load(&projects)?;
+    let found = find(
+        text,
+        &filters,
+        |file| files.accepts(file),
+        |basis| engines.load(&projects, basis),
+    )?;
     drop(engines);
 
-    // The filters apply before `top_k`, or a result that a filter removes
-    // takes the place of a result that the filters accept.
-    let Found {
-        mut results,
-        tests_excluded,
-    } = find(&engine, text, &filters, |file| files.accepts(file));
-    let accepted = results.len();
-    results.truncate(top_k);
-
-    let truncated = if results.len() < accepted {
+    let accepted = found.results.len();
+    let output = SearchOutput::new(text, &server.root_path, found, top_k);
+    let returned = output.results.len();
+    let truncated = if returned < accepted {
         vec![Truncation {
             path: "/results".to_string(),
             total: accepted,
-            returned: results.len(),
+            returned,
         }]
     } else {
         Vec::new()
-    };
-    let output = SearchOutput {
-        tests_excluded,
-        ..SearchOutput::new(text.to_string(), &server.root_path, engine.len(), results)
     };
     let mut result = serde_json::to_value(&output)?;
     if !include_projects.is_empty() {

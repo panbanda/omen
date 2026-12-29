@@ -2,6 +2,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::cli::{SearchQueryArgs, SearchSubcommand};
 use crate::config::Config;
@@ -9,6 +10,7 @@ use crate::core::{Error, Result};
 use crate::output::Format;
 use crate::semantic::multi_repo::Projects;
 use crate::semantic::search::find;
+use crate::semantic::tfidf::MatchBasis;
 use crate::semantic::{SearchConfig, SearchFilters, SearchOutput, SemanticSearch};
 
 /// The number of results that `search query` gives if `--top` is absent.
@@ -69,6 +71,12 @@ pub fn run(
                 Format::Markdown | Format::Text => {
                     say!(out, "Query: {}", output.query);
                     say!(out, "Total symbols indexed: {}", output.total_symbols);
+                    if output.matched == Some(MatchBasis::IdentifierParts) {
+                        say!(
+                            out,
+                            "Match: parts of identifiers, because no symbol has a word of the query"
+                        );
+                    }
                     if let Some(excluded) = output.tests_excluded {
                         say!(out, "Test definitions excluded: {excluded}");
                     }
@@ -152,13 +160,13 @@ fn query(
         max_complexity: args.max_complexity,
         exclude_tests: args.exclude_tests,
     };
-    let engine = projects.fit()?;
-    let mut found = find(&engine, &args.query, &filters, |file| filter.accepts(file));
-    found.results.truncate(count);
-    Ok(SearchOutput {
-        tests_excluded: found.tests_excluded,
-        ..SearchOutput::new(args.query.clone(), root, engine.len(), found.results)
-    })
+    let found = find(
+        &args.query,
+        &filters,
+        |file| filter.accepts(file),
+        |basis| projects.fit(basis).map(Arc::new),
+    )?;
+    Ok(SearchOutput::new(&args.query, root, found, count))
 }
 
 /// The values of a flag that takes a list with commas.

@@ -277,3 +277,67 @@ fn a_project_that_omen_cannot_write_gives_the_same_results_with_a_message() {
     let mcp = mcp_search(root, &json!({"query": "FirstThing"}));
     assert_eq!(mcp["result"], written);
 }
+
+/// One function for each language, with a name that has more than one part.
+/// `middle` and `part` are not full words of the file.
+const NAMES_WITH_PARTS: &[(&str, &str)] = &[
+    ("a.sh", "first_middle_part() {\n  echo one\n}\n"),
+    ("a.c", "int first_middle_part(void) { return 1; }\n"),
+    ("a.cpp", "int firstMiddlePart() { return 1; }\n"),
+    ("a.cs", "class A { int FirstMiddlePart() { return 1; } }\n"),
+    (
+        "a.go",
+        "package a\n\nfunc FirstMiddlePart() int { return 1 }\n",
+    ),
+    (
+        "a.java",
+        "class A { int firstMiddlePart() { return 1; } }\n",
+    ),
+    ("a.js", "function firstMiddlePart() { return 1; }\n"),
+    ("a.jsx", "function FirstMiddlePart() { return <b />; }\n"),
+    ("a.php", "<?php\nfunction firstMiddlePart() { return 1; }\n"),
+    ("a.py", "def first_middle_part():\n    return 1\n"),
+    ("a.rb", "def first_middle_part\n  1\nend\n"),
+    ("a.rs", "fn first_middle_part() -> u32 { 1 }\n"),
+    ("a.ts", "function firstMiddlePart(): number { return 1; }\n"),
+    ("a.tsx", "function FirstMiddlePart() { return <b />; }\n"),
+];
+
+#[test]
+fn a_part_of_a_name_finds_the_symbol_in_each_language_and_in_several_projects() {
+    for (file, source) in NAMES_WITH_PARTS {
+        let directory = tempfile::tempdir().unwrap();
+        let (root, other) = (
+            directory.path().join("root"),
+            directory.path().join("root/other"),
+        );
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(root.join("plain.py"), "def unrelated():\n    pass\n").unwrap();
+        std::fs::write(other.join(file), source).unwrap();
+
+        let report = cli_json(&root, &["search", "query", "middle"]);
+        assert_eq!(report["match"], "identifier_parts", "{file}: {report}");
+        assert_eq!(report["results"].as_array().unwrap().len(), 1, "{file}");
+        let mcp = mcp_search(&root, &json!({"query": "middle"}));
+        assert_eq!(mcp["result"], report, "{file}");
+
+        let full = report["results"][0]["symbol_name"].as_str().unwrap();
+        let report = cli_json(&root, &["search", "query", full]);
+        assert_eq!(report["match"], "words", "{file}");
+        let absent = cli_json(&root, &["search", "query", "zebra"]);
+        assert_eq!(absent["match"], Value::Null, "{file}");
+        assert_eq!(absent["results"], json!([]), "{file}");
+
+        // The second project has the only symbol with the part.
+        let first = directory.path().join("first");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::write(first.join("plain.py"), "def unrelated():\n    pass\n").unwrap();
+        let project = other.to_str().unwrap();
+        let report = cli_json(
+            &first,
+            &["search", "query", "middle", "--include-project", project],
+        );
+        assert_eq!(report["match"], "identifier_parts", "{file}");
+        assert_eq!(report["results"][0]["file"], format!("[other] {file}"));
+    }
+}

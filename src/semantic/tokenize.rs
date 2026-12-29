@@ -1,8 +1,9 @@
 //! Tokenizer for identifiers and code text.
 //!
-//! The search engine does not use this module. The retrieval gate rejected it
-//! for TF-IDF (see `docs/benchmarks/search-experiments.md`, experiment C). The
-//! benchmark in `src/benchmark/retrieval.rs` uses it to check queries.
+//! The search uses this module only when no symbol has a full word of the
+//! query. As the one tokenizer of the search it makes the rank of some queries
+//! worse (see `docs/benchmarks/search-experiments.md`, experiments C and D).
+//! The benchmark in `src/benchmark/retrieval.rs` uses it to check queries.
 //!
 //! No index stores these tokens. The search cache stores the text of each
 //! symbol, and the engine tokenizes the text again at each search. Thus the

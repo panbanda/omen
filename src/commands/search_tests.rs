@@ -168,13 +168,13 @@ fn test_a_query_reads_the_present_files() {
     };
     std::fs::write(path.join("a.py"), "def first_thing():\n    pass\n").expect("write");
     assert_eq!(names("first_thing"), ["first_thing"], "no index before");
-    std::fs::write(path.join("a.py"), "def second_thing():\n    pass\n").expect("write");
-    assert_eq!(names("second_thing"), ["second_thing"], "a changed file");
+    std::fs::write(path.join("a.py"), "def other_label():\n    pass\n").expect("write");
+    assert_eq!(names("other_label"), ["other_label"], "a changed file");
     assert_eq!(names("first_thing"), [""; 0], "a removed function");
-    std::fs::write(path.join("b.py"), "def third_thing():\n    pass\n").expect("write");
-    assert_eq!(names("third_thing"), ["third_thing"], "a new file");
+    std::fs::write(path.join("b.py"), "def new_name():\n    pass\n").expect("write");
+    assert_eq!(names("new_name"), ["new_name"], "a new file");
     std::fs::remove_file(path.join("b.py")).expect("remove");
-    assert_eq!(names("third_thing"), [""; 0], "a removed file");
+    assert_eq!(names("new_name"), [""; 0], "a removed file");
 }
 
 #[test]
