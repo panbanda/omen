@@ -259,14 +259,14 @@ pub fn diff_with_renames(
     }
 }
 
-/// Analyzes the tree of one commit. A commit without the directory has no files.
+/// Analyzes the directory at one commit. A commit without the directory has no files.
 fn analyze_revision(
-    repository: &Path,
+    directory: &Path,
     revision: &str,
     config: &Config,
     options: &Options,
 ) -> Result<Analysis> {
-    let source = TreeSource::new_or_empty(repository, revision)?;
+    let source = TreeSource::new_or_empty(directory, revision)?;
     let file_set = FileSet::from_tree_source(&source, config)?;
     let files: Vec<PathBuf> = file_set.index_files();
     let read = |path: &Path| source.read(path);
@@ -277,32 +277,32 @@ fn analyze_revision(
 }
 
 /// Computes the security block of `HEAD` against the merge base with `target`,
-/// for the files in the directory `repository`.
+/// for the files in `directory`, with paths relative to it.
 /// `changed` has the keys of the symbols that the change added or changed.
 pub fn compute_with(
-    repository: &Path,
+    directory: &Path,
     target: Option<&str>,
     config: &Config,
     changed: &BTreeSet<String>,
 ) -> Result<SecurityChanges> {
     let target = match target {
         Some(target) => target.to_string(),
-        None => crate::analyzers::changes::detect_default_branch(repository)?,
+        None => crate::analyzers::changes::detect_default_branch(directory)?,
     };
-    let repo = GitRepo::open(repository)?;
+    let repo = GitRepo::open(directory)?;
     let base_sha = repo.merge_base(&target, "HEAD")?;
     let head_sha = repo.head_sha()?;
     let options = crate::analyzers::security::options_of(&config.security)?;
-    let base = analyze_revision(repository, &base_sha, config, &options)?;
-    let head = analyze_revision(repository, &head_sha, config, &options)?;
-    let renames = renames_between(repository, &base_sha, &head_sha)?;
+    let base = analyze_revision(directory, &base_sha, config, &options)?;
+    let head = analyze_revision(directory, &head_sha, config, &options)?;
+    let renames = renames_between(directory, &base_sha, &head_sha)?;
     Ok(diff_with_renames(&base, &head, changed, &renames))
 }
 
 /// Computes the security block for the change set of `HEAD` against `target`, for
-/// the full repository of `repository`.
+/// the files in `directory`. It is the directory that gave `changes`.
 pub fn compute(
-    repository: &Path,
+    directory: &Path,
     target: Option<&str>,
     config: &Config,
     changes: &ChangeSet,
@@ -313,7 +313,7 @@ pub fn compute(
         .filter(|symbol| matches!(symbol.state, ChangeState::Added | ChangeState::Changed))
         .map(|symbol| symbol.key.clone())
         .collect();
-    compute_with(GitRepo::open(repository)?.root(), target, config, &changed)
+    compute_with(directory, target, config, &changed)
 }
 
 /// The section "Security" of the pull-request comment.

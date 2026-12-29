@@ -10,7 +10,6 @@ use crate::changeset::model::{ChangeSet, FileChange, NewFinding, Summary, Symbol
 use crate::changeset::security::SecurityChanges;
 use crate::config::Config;
 use crate::core::Result;
-use crate::git::GitRepo;
 use crate::output::{format_with_limits, truncate_field, Format};
 
 pub struct DiffRequest {
@@ -83,6 +82,9 @@ pub struct DiffReport {
 
 /// Write the risk of the changes. With the JSON format, add the change set.
 /// With the Markdown format, write the pull-request comment.
+///
+/// `path` is a repository or a directory in one. Each part of the result is
+/// for the files of that directory, with paths relative to it.
 pub fn run(
     path: &Path,
     config: &Config,
@@ -121,15 +123,13 @@ pub fn run(
     }
 }
 
-/// The risk of the changes in the full repository, also when `path` is a
-/// directory in it. The change set has the same scope.
+/// The risk of the changes in the directory `path`.
 fn risk(path: &Path, target: Option<&str>) -> Result<DiffResult> {
-    let repository = GitRepo::open(path)?;
-    crate::analyzers::changes::Analyzer::default().analyze_diff(repository.root(), target)
+    crate::analyzers::changes::Analyzer::default().analyze_diff(path, target)
 }
 
-/// The risk and the change set of the current branch. The MCP tool `diff`
-/// calls this function.
+/// The risk and the change set of the current branch, for the directory
+/// `path`. The MCP tool `diff` calls this function.
 pub fn analyze(
     path: &Path,
     target: Option<&str>,

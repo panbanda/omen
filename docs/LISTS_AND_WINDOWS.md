@@ -128,6 +128,23 @@ file below it, and the changes of those files. Each path is relative to the
 directory. The window ends at the date of the analyzed revision, as for the
 root of the repository.
 
+`diff` and `report generate --ref` have the same rule: the change set of a
+directory has only its files. A file that moves into the directory is added,
+and a file that moves out of it is removed.
+
+### Commits without a date
+
+Git accepts a commit time after the year 9999. The last date that omen can give
+is one day before the end of that year. A commit with a later time counts in each
+window by its time in seconds, but no report gives a date for it:
+
+- `timestamp` of the commit in `changes` is absent. Of two commits with the
+  same risk score, the one without a date is last.
+- `first_commit` and `last_commit` of `churn` come from the commits of the file
+  that have a date. They are `null` when none has a date.
+- `score trend` has no point for the commit.
+- `anchor_date` is `null` when the analyzed revision has no date.
+
 ### Renames
 
 A rename does not divide the history of a file. A change before the rename
@@ -157,7 +174,7 @@ The names of the authors come from the `.mailmap` of the repository, as
 | Key | Value |
 |---|---|
 | `days` | The width of the window. `null` is all the history. |
-| `anchor_date` | The date of the analyzed revision. The window ends at this date. |
+| `anchor_date` | The date of the analyzed revision. The window ends at this date. `null` if the revision has no date. |
 | `commits_matched` | The number of commits in the window. |
 | `history_complete` | `false` for a shallow clone. |
 | `history_note` | Present only when `history_complete` is `false`. |

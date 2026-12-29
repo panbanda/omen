@@ -389,7 +389,7 @@ expression: "responses[0]"
         "name": "changes"
       },
       {
-        "description": "Gives the risk and the change set of the current branch in relation to a target ref. `symbols` has each symbol that the branch added, removed, or changed, with its signature, its complexity, and its callers. `summary` has the complete counts. `security` has the sinks, the entry points, and the paths that the branch adds or removes. The symbols that are not test code come first. Then a changed or removed symbol comes before an added symbol. Then the symbol with more transitive callers comes first. The limit applies to the symbols. If you give no ref, the tool finds the default branch.",
+        "description": "Gives the risk and the change set of the current branch in relation to a target ref. `symbols` has each symbol that the branch added, removed, or changed, with its signature, its complexity, and its callers. `summary` has the complete counts. The result has only the changes and the callers in the directory of `path`. Its paths and keys are relative to that directory. `security` has the sinks, the entry points, and the paths that the branch adds or removes. The symbols that are not test code come first. Then a changed or removed symbol comes before an added symbol. Then the symbol with more transitive callers comes first. The limit applies to the symbols. If you give no ref, the tool finds the default branch.",
         "inputSchema": {
           "additionalProperties": false,
           "properties": {

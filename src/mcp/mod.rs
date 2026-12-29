@@ -2900,6 +2900,71 @@ mod tests {
         assert!(response.get("content").is_some());
     }
 
+    /// `diff` obeys `path` and the root of the server, and its paths and keys
+    /// are those of the other tools.
+    #[test]
+    fn test_diff_has_only_the_changes_in_the_directory() {
+        let directory = TempDir::new().unwrap();
+        let root = directory.path();
+        let git = |arguments: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(arguments)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        let files = ["pkg/a.py", "other/o.py", "root.py"];
+        let write = |source: &str| {
+            for file in files {
+                std::fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+                std::fs::write(root.join(file), source).unwrap();
+            }
+        };
+        git(&["init", "-q", "-b", "main"]);
+        write("def one(x):\n    return 1\n");
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        git(&["checkout", "-qb", "topic"]);
+        write("import os\n\n\ndef one(x):\n    os.system(x)\n");
+        git(&["commit", "-qam", "change"]);
+
+        let call = |server: &McpServer, name: &str, arguments: Value| {
+            let params = json!({"name": name, "arguments": arguments});
+            let response = server.handle_tool_call(Some(params)).unwrap();
+            let text = response["content"][0]["text"].as_str().unwrap();
+            serde_json::from_str::<Value>(text).unwrap()
+        };
+        let files_of = |rows: &Value| -> Vec<String> {
+            let rows = rows.as_array().unwrap().iter();
+            rows.map(|row| row["file"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let at_root = McpServer::new(root.to_path_buf(), Config::default());
+        let at_directory = McpServer::new(root.join("pkg"), Config::default());
+        for (server, arguments) in [
+            (&at_directory, json!({"base": "main"})),
+            (&at_root, json!({"base": "main", "path": "pkg"})),
+        ] {
+            let result = call(server, "diff", arguments)["result"].clone();
+            for list in [
+                &result["files"],
+                &result["symbols"],
+                &result["security"]["sinks_added"],
+            ] {
+                assert_eq!(files_of(list), ["a.py"], "{result}");
+            }
+            assert_eq!(result["files_modified"], 1);
+        }
+        let symbol = call(&at_directory, "get_symbol", json!({"name": "a.py#one"}));
+        assert_eq!(symbol["result"]["file"], "a.py", "{symbol}");
+        let result = call(&at_root, "diff", json!({"base": "main"}));
+        assert_eq!(files_of(&result["result"]["files"]).len(), 3);
+        let result = call(&at_directory, "diff", json!({"path": "../other"}));
+        assert_eq!(result["error"]["code"], "path_outside_root");
+    }
+
     #[test]
     fn test_all_listed_tools_have_handlers() {
         let (server, temp_dir) = create_test_server();

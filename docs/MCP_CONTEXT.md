@@ -203,6 +203,14 @@ the total without them: `max_symbols` and `max_risks` of `context`,
 
 ### The change set of `diff`
 
+`diff` is for the directory of `path`, or for the root of the server without
+`path`. When that directory is a part of a repository, the result has only the
+commits, the files, the symbols, the callers, and the sinks in the directory.
+The paths and the keys are relative to it, thus the other tools accept them
+with the same `path`. A file that moves into the directory is `added`, and a
+file that moves out of it is `removed`. The command `omen diff -p <directory>`
+has the same scope.
+
 The tool `diff` and the command `omen diff -f json` give the risk of the branch
 and its change set. The risk keys, such as `score`, `level`, and `factors`, are
 the keys that the tool gave before. The change set adds these keys:

@@ -259,6 +259,10 @@ omen -f json diff --target main --top 20
 
 The text format gives the risk only.
 
+**A directory of a repository:**
+
+When `-p` is a directory of a repository, `omen diff` is for that directory only, in each format. The risk, the change set, the comment, and the "Changes since" view of `omen report generate --ref` have only the files of the directory, with paths relative to it. A file that moves into the directory is added, and a file that moves out of it is removed. A caller in a different directory is not in the result. Run the command in the root of the repository for the full branch.
+
 **Pull-request comment:**
 
 With `-f markdown`, `omen diff` writes a comment for a pull request. The first line is `<!-- omen:diff -->`, so a CI step can find and replace its own comment. A CI step can pipe the text into `gh pr comment --body-file -`. Omen does not call a forge API.
@@ -1000,7 +1004,7 @@ omen deadcode --cargo-check
 omen -f sarif complexity --max-cyclomatic 15
 ```
 
-`-p` can be a directory of a repository. The analysis then reads only that directory, and its paths are from that directory. The branch risk of `omen diff` is always for the full repository.
+`-p` can be a directory of a repository. The analysis then reads only that directory, and its paths are from that directory. This is also true for `omen diff` and for `omen report generate --ref`: they have only the changes in that directory. The configuration is that of the directory, and omen does not read the `omen.toml` of the repository root.
 
 `-f sarif` gives one result for each finding: a debt comment, a stub, an unused definition, a clone, a smell, a flag, a class with a violation, a mutant that survived, a search result, or a sink. For `complexity`, a finding is a function above `--max-cyclomatic`, `--max-cognitive`, or the limits of the configuration. A command without findings, such as `outline` or `symbol`, gives a report without results and a note on stderr.
 
@@ -1031,7 +1035,7 @@ Omen clones to a temp directory, runs analysis, and cleans up automatically. The
 
 ## Configuration
 
-Automatic configuration discovery loads TOML from `omen.toml` and then `.omen/omen.toml` under the analyzed repository. An explicit `--config <PATH>` accepts TOML only. A path that ends in `.yaml`, `.yml`, or `.json` is an error. `OMEN_` environment variables override file values; use a double underscore for nested keys, such as `OMEN_COMPLEXITY__CYCLOMATIC_MAX=25`.
+Automatic configuration discovery loads TOML from `omen.toml` and then `.omen/omen.toml` under the directory that `-p` gives. An explicit `--config <PATH>` accepts TOML only. A path that ends in `.yaml`, `.yml`, or `.json` is an error. `OMEN_` environment variables override file values; use a double underscore for nested keys, such as `OMEN_COMPLEXITY__CYCLOMATIC_MAX=25`.
 
 The accepted top-level keys are `exclude`, `include_generated`, `exclude_tests`, `complexity`, `score`, `stubs`, `mutation`, `churn`, `hotspot`, `defect`, `changes`, `satd`, `duplicates`, `feature_flags`, and `security`. Each gated command has a table with a `gate` key. The value is `off`, `warn`, or `error`, and the `--gate` flag overrides it. Each history window is a `since` duration, such as `90d`, `6m`, or `1y`, in the table of the command. Copy [`omen.example.toml`](omen.example.toml) to `omen.toml` or `.omen/omen.toml` and customize it. The file shows each key with its default value. Configuration structs reject unknown keys, including unknown nested keys, so misspellings produce an error instead of being silently ignored. A key that 5.0 removed gives an error that names the new key.
 
@@ -1132,7 +1136,7 @@ If a JSON output exceeds the GitHub Actions output-size guard, the action return
 
 Omen includes a Model Context Protocol (MCP) server that exposes all analyzers as tools for LLMs like Claude. This enables AI assistants to analyze codebases directly.
 
-The server uses stdio transport only: `omen mcp` and `omen mcp --transport stdio` are equivalent. Tool paths are confined to the configured repository root by default; `omen mcp --allow-external-paths` opts out of that boundary for clients that intentionally need broader filesystem access. There are no host or port options for the MCP server.
+The server uses stdio transport only: `omen mcp` and `omen mcp --transport stdio` are equivalent. Tool paths are confined to the configured root by default; `omen mcp --allow-external-paths` opts out of that boundary for clients that intentionally need broader filesystem access. When the root is a directory of a repository, `diff` gives only the changes in that directory. There are no host or port options for the MCP server.
 
 ### Claude Desktop
 

@@ -1,5 +1,6 @@
 //! Git log operations.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -598,6 +599,44 @@ fn use_current_paths(commits: &mut [LogCommit]) {
     }
 }
 
+/// The changed files of one commit below the directory `prefix`, with the paths
+/// from that directory. The value is `None` when the commit changes no file
+/// there. A binary file has no lines, thus it is not in the list.
+fn files_below(changes: &[LogChange], prefix: &Path) -> Option<Vec<FileChange>> {
+    let mut touched = prefix.as_os_str().is_empty();
+    let mut files: Vec<FileChange> = Vec::with_capacity(changes.len());
+    // The place of each file. One commit can change each file of a repository,
+    // thus a search in `files` for each change is too slow.
+    let mut places: HashMap<&Path, usize> = HashMap::with_capacity(changes.len());
+    for change in changes {
+        let Ok(path) = change.path.strip_prefix(prefix) else {
+            continue;
+        };
+        touched = true;
+        let Some((additions, deletions)) = change.lines else {
+            continue;
+        };
+        // A branch can change two files that are one file at `HEAD`.
+        match places.entry(path) {
+            Entry::Occupied(place) => {
+                let file = &mut files[*place.get()];
+                file.additions += additions;
+                file.deletions += deletions;
+            }
+            Entry::Vacant(place) => {
+                place.insert(files.len());
+                files.push(FileChange {
+                    path: path.to_path_buf(),
+                    additions,
+                    deletions,
+                    change_type: change.change_type,
+                });
+            }
+        }
+    }
+    touched.then_some(files)
+}
+
 /// Get commit log with file change statistics (numstat equivalent).
 ///
 /// The path of a change is the path that the file has at `HEAD`, thus the
@@ -643,31 +682,8 @@ pub fn get_log_with_stats(
     let mut log = log_output(cmd)?;
     use_current_paths(&mut log);
     let commits = log.into_iter().filter_map(|entry| {
-        let mut touched = whole_repository;
-        let mut files: Vec<FileChange> = Vec::with_capacity(entry.changes.len());
-        for change in entry.changes {
-            let Ok(path) = change.path.strip_prefix(prefix) else {
-                continue;
-            };
-            touched = true;
-            let Some((additions, deletions)) = change.lines else {
-                continue;
-            };
-            // A branch can change two files that are one file at `HEAD`.
-            if let Some(file) = files.iter_mut().find(|file| file.path == path) {
-                file.additions += additions;
-                file.deletions += deletions;
-                continue;
-            }
-            files.push(FileChange {
-                path: path.to_path_buf(),
-                additions,
-                deletions,
-                change_type: change.change_type,
-            });
-        }
-        touched.then_some(Commit {
-            files,
+        Some(Commit {
+            files: files_below(&entry.changes, prefix)?,
             ..entry.commit
         })
     });
@@ -1258,6 +1274,62 @@ pub fn get_commits_by_author(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn change(path: &str, lines: (u32, u32)) -> LogChange {
+        LogChange {
+            change_type: ChangeType::Modified,
+            path: PathBuf::from(path),
+            old_path: None,
+            lines: Some(lines),
+        }
+    }
+
+    #[test]
+    fn two_paths_of_a_commit_that_are_one_file_give_one_row_at_the_first_place() {
+        let changes = [
+            change("pkg/b.rs", (1, 2)),
+            change("pkg/a.rs", (3, 4)),
+            change("root.rs", (9, 9)),
+            change("pkg/b.rs", (10, 20)),
+            change("pkg/c.rs", (5, 6)),
+        ];
+        let rows = |prefix: &str| -> Vec<(String, u32, u32)> {
+            files_below(&changes, Path::new(prefix))
+                .unwrap()
+                .into_iter()
+                .map(|file| {
+                    let path = file.path.to_string_lossy().into_owned();
+                    (path, file.additions, file.deletions)
+                })
+                .collect()
+        };
+        let row = |path: &str, added, deleted| (path.to_string(), added, deleted);
+        assert_eq!(
+            rows("pkg"),
+            [row("b.rs", 11, 22), row("a.rs", 3, 4), row("c.rs", 5, 6)]
+        );
+        assert_eq!(rows("").len(), 4);
+        assert!(files_below(&changes, Path::new("other")).is_none());
+        assert_eq!(files_below(&[], Path::new("")).unwrap().len(), 0);
+    }
+
+    /// The first commit of a repository, a vendored directory, or a formatter
+    /// can change each file of a repository.
+    #[test]
+    fn the_files_of_a_commit_are_read_in_linear_time() {
+        use crate::index::timing::{assert_scales_linearly, Stopwatch};
+
+        assert_scales_linearly("the files of one commit", 10_000, |size| {
+            let changes: Vec<LogChange> = (0..size)
+                .map(|file| change(&format!("src/m{}/file_{file}.rs", file / 200), (1, 0)))
+                .collect();
+            let started = Stopwatch::start();
+            let files = files_below(&changes, Path::new("src")).unwrap();
+            let elapsed = started.elapsed();
+            assert_eq!(files.len(), size);
+            elapsed
+        });
+    }
 
     #[test]
     fn test_commit_struct() {
