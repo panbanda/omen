@@ -1,0 +1,177 @@
+{
+  "version": 1,
+  "language": "typescript",
+  "split": "development",
+  "oracle": "Author-reviewed. `tsc --noEmit --strict` accepts each file. The harness does not run the code. The case checks which definition a name names at a call.",
+  "closed_world": false,
+  "symbols": [
+    {
+      "label": "save",
+      "category": "method",
+      "file": "app.ts",
+      "name": "save",
+      "kind": "method",
+      "container": "Store",
+      "start_line": 4,
+      "end_line": 6,
+      "exported": true
+    },
+    {
+      "label": "helper",
+      "category": "free_function",
+      "file": "app.ts",
+      "name": "helper",
+      "kind": "function",
+      "container": null,
+      "start_line": 9,
+      "end_line": 11,
+      "exported": false
+    },
+    {
+      "label": "other_helper",
+      "category": "free_function",
+      "file": "other.ts",
+      "name": "helper",
+      "kind": "function",
+      "container": null,
+      "start_line": 1,
+      "end_line": 3,
+      "exported": true
+    },
+    {
+      "label": "run",
+      "category": "free_function",
+      "file": "app.ts",
+      "name": "run",
+      "kind": "function",
+      "container": null,
+      "start_line": 43,
+      "end_line": 45,
+      "exported": true
+    },
+    {
+      "label": "objectPattern",
+      "category": "free_function",
+      "file": "app.ts",
+      "name": "objectPattern",
+      "kind": "function",
+      "container": null,
+      "start_line": 13,
+      "end_line": 15,
+      "exported": true
+    },
+    {
+      "label": "forName",
+      "category": "free_function",
+      "file": "app.ts",
+      "name": "forName",
+      "kind": "function",
+      "container": null,
+      "start_line": 17,
+      "end_line": 22,
+      "exported": true
+    },
+    {
+      "label": "afterBlock",
+      "category": "free_function",
+      "file": "app.ts",
+      "name": "afterBlock",
+      "kind": "function",
+      "container": null,
+      "start_line": 24,
+      "end_line": 29,
+      "exported": true
+    },
+    {
+      "label": "castReceiver",
+      "category": "free_function",
+      "file": "app.ts",
+      "name": "castReceiver",
+      "kind": "function",
+      "container": null,
+      "start_line": 31,
+      "end_line": 33,
+      "exported": true
+    },
+    {
+      "label": "typeArguments",
+      "category": "free_function",
+      "file": "app.ts",
+      "name": "typeArguments",
+      "kind": "function",
+      "container": null,
+      "start_line": 35,
+      "end_line": 37,
+      "exported": true
+    },
+    {
+      "label": "generic",
+      "category": "free_function",
+      "file": "app.ts",
+      "name": "generic",
+      "kind": "function",
+      "container": null,
+      "start_line": 39,
+      "end_line": 41,
+      "exported": false
+    }
+  ],
+  "calls": [
+    {
+      "label": "object_pattern",
+      "category": "shadowing",
+      "caller": "objectPattern",
+      "line": 14,
+      "callee_text": "helper",
+      "expected": []
+    },
+    {
+      "label": "for_of_name",
+      "category": "shadowing",
+      "caller": "forName",
+      "line": 19,
+      "callee_text": "helper",
+      "expected": []
+    },
+    {
+      "label": "name_of_an_ended_block",
+      "category": "bare_local",
+      "caller": "afterBlock",
+      "line": 28,
+      "callee_text": "helper",
+      "expected": [
+        "helper"
+      ]
+    },
+    {
+      "label": "import_alias",
+      "category": "alias",
+      "caller": "run",
+      "line": 44,
+      "callee_text": "imported",
+      "expected": [
+        "other_helper"
+      ]
+    },
+    {
+      "label": "cast_receiver",
+      "category": "declared_type_receiver",
+      "caller": "castReceiver",
+      "line": 32,
+      "callee_text": "save",
+      "expected": [
+        "save"
+      ]
+    },
+    {
+      "label": "generic_function",
+      "category": "bare_local",
+      "caller": "typeArguments",
+      "line": 36,
+      "callee_text": "generic",
+      "expected": [
+        "generic"
+      ]
+    }
+  ]
+}

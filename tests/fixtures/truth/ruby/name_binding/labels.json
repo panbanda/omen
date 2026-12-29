@@ -1,0 +1,169 @@
+{
+  "version": 1,
+  "language": "ruby",
+  "split": "development",
+  "oracle": "Author-reviewed. `ruby -wc` accepts the file. The harness does not run the code. The case checks which definition a name names at a call.",
+  "closed_world": false,
+  "symbols": [
+    {
+      "label": "save",
+      "category": "method",
+      "file": "app.rb",
+      "name": "save",
+      "kind": "method",
+      "container": "Store",
+      "start_line": 2,
+      "end_line": 4,
+      "exported": true
+    },
+    {
+      "label": "keep",
+      "category": "method",
+      "file": "app.rb",
+      "name": "keep",
+      "kind": "method",
+      "container": "Store",
+      "start_line": 6,
+      "end_line": 6,
+      "exported": true
+    },
+    {
+      "label": "hold",
+      "category": "method",
+      "file": "app.rb",
+      "name": "hold",
+      "kind": "method",
+      "container": "Store",
+      "start_line": 7,
+      "end_line": 7,
+      "exported": true
+    },
+    {
+      "label": "helper",
+      "category": "free_function",
+      "file": "app.rb",
+      "name": "helper",
+      "kind": "function",
+      "container": null,
+      "start_line": 10,
+      "end_line": 12,
+      "exported": true
+    },
+    {
+      "label": "explain",
+      "category": "method",
+      "file": "app.rb",
+      "name": "explain",
+      "kind": "method",
+      "container": "Failure",
+      "start_line": 40,
+      "end_line": 42,
+      "exported": true
+    },
+    {
+      "label": "uses_alias",
+      "category": "free_function",
+      "file": "app.rb",
+      "name": "uses_alias",
+      "kind": "function",
+      "container": null,
+      "start_line": 14,
+      "end_line": 17,
+      "exported": true
+    },
+    {
+      "label": "uses_alias_method",
+      "category": "free_function",
+      "file": "app.rb",
+      "name": "uses_alias_method",
+      "kind": "function",
+      "container": null,
+      "start_line": 19,
+      "end_line": 22,
+      "exported": true
+    },
+    {
+      "label": "block_name",
+      "category": "free_function",
+      "file": "app.rb",
+      "name": "block_name",
+      "kind": "function",
+      "container": null,
+      "start_line": 24,
+      "end_line": 26,
+      "exported": true
+    },
+    {
+      "label": "after_block",
+      "category": "free_function",
+      "file": "app.rb",
+      "name": "after_block",
+      "kind": "function",
+      "container": null,
+      "start_line": 28,
+      "end_line": 31,
+      "exported": true
+    },
+    {
+      "label": "rescued",
+      "category": "free_function",
+      "file": "app.rb",
+      "name": "rescued",
+      "kind": "function",
+      "container": null,
+      "start_line": 33,
+      "end_line": 37,
+      "exported": true
+    }
+  ],
+  "calls": [
+    {
+      "label": "alias_statement",
+      "category": "declared_type_receiver",
+      "caller": "uses_alias",
+      "line": 16,
+      "callee_text": "store.keep",
+      "expected": [
+        "save"
+      ]
+    },
+    {
+      "label": "alias_method_call",
+      "category": "declared_type_receiver",
+      "caller": "uses_alias_method",
+      "line": 21,
+      "callee_text": "store.hold",
+      "expected": [
+        "save"
+      ]
+    },
+    {
+      "label": "block_parameter",
+      "category": "shadowing",
+      "caller": "block_name",
+      "line": 25,
+      "callee_text": "helper",
+      "expected": []
+    },
+    {
+      "label": "after_a_block_parameter",
+      "category": "bare_local",
+      "caller": "after_block",
+      "line": 30,
+      "callee_text": "helper",
+      "expected": [
+        "helper"
+      ]
+    },
+    {
+      "label": "rescued_error",
+      "category": "declared_type_receiver",
+      "caller": "rescued",
+      "line": 36,
+      "callee_text": "failure.explain",
+      "expected": [
+        "explain"
+      ]
+    }
+  ]
+}

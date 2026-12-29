@@ -1,0 +1,183 @@
+{
+  "version": 1,
+  "language": "python",
+  "split": "development",
+  "oracle": "Author-reviewed. `python3 -m py_compile` accepts each file. The harness does not run the code. The case checks which definition a name names at a call.",
+  "closed_world": false,
+  "symbols": [
+    {
+      "label": "save",
+      "category": "method",
+      "file": "app.py",
+      "name": "save",
+      "kind": "method",
+      "container": "Session",
+      "start_line": 11,
+      "end_line": 12,
+      "exported": true
+    },
+    {
+      "label": "helper",
+      "category": "free_function",
+      "file": "app.py",
+      "name": "helper",
+      "kind": "function",
+      "container": null,
+      "start_line": 15,
+      "end_line": 16,
+      "exported": true
+    },
+    {
+      "label": "other_helper",
+      "category": "free_function",
+      "file": "other.py",
+      "name": "helper",
+      "kind": "function",
+      "container": null,
+      "start_line": 1,
+      "end_line": 2,
+      "exported": true
+    },
+    {
+      "label": "with_statement",
+      "category": "free_function",
+      "file": "app.py",
+      "name": "with_statement",
+      "kind": "function",
+      "container": null,
+      "start_line": 19,
+      "end_line": 21,
+      "exported": true
+    },
+    {
+      "label": "loop_name",
+      "category": "free_function",
+      "file": "app.py",
+      "name": "loop_name",
+      "kind": "function",
+      "container": null,
+      "start_line": 24,
+      "end_line": 26,
+      "exported": true
+    },
+    {
+      "label": "tuple_name",
+      "category": "free_function",
+      "file": "app.py",
+      "name": "tuple_name",
+      "kind": "function",
+      "container": null,
+      "start_line": 29,
+      "end_line": 31,
+      "exported": true
+    },
+    {
+      "label": "match_name",
+      "category": "free_function",
+      "file": "app.py",
+      "name": "match_name",
+      "kind": "function",
+      "container": null,
+      "start_line": 34,
+      "end_line": 37,
+      "exported": true
+    },
+    {
+      "label": "part_of_value",
+      "category": "free_function",
+      "file": "app.py",
+      "name": "part_of_value",
+      "kind": "function",
+      "container": null,
+      "start_line": 40,
+      "end_line": 42,
+      "exported": true
+    },
+    {
+      "label": "local_import",
+      "category": "free_function",
+      "file": "app.py",
+      "name": "local_import",
+      "kind": "function",
+      "container": null,
+      "start_line": 45,
+      "end_line": 48,
+      "exported": true
+    },
+    {
+      "label": "after_local_import",
+      "category": "free_function",
+      "file": "app.py",
+      "name": "after_local_import",
+      "kind": "function",
+      "container": null,
+      "start_line": 51,
+      "end_line": 52,
+      "exported": true
+    }
+  ],
+  "calls": [
+    {
+      "label": "context_manager",
+      "category": "declared_type_receiver",
+      "caller": "with_statement",
+      "line": 21,
+      "callee_text": "session.save",
+      "expected": [
+        "save"
+      ]
+    },
+    {
+      "label": "for_target",
+      "category": "shadowing",
+      "caller": "loop_name",
+      "line": 26,
+      "callee_text": "helper",
+      "expected": []
+    },
+    {
+      "label": "tuple_target",
+      "category": "shadowing",
+      "caller": "tuple_name",
+      "line": 31,
+      "callee_text": "helper",
+      "expected": []
+    },
+    {
+      "label": "match_capture",
+      "category": "shadowing",
+      "caller": "match_name",
+      "line": 37,
+      "callee_text": "helper",
+      "expected": []
+    },
+    {
+      "label": "conditional_value",
+      "category": "ambiguous",
+      "caller": "part_of_value",
+      "line": 42,
+      "callee_text": "session.save",
+      "expected": []
+    },
+    {
+      "label": "import_in_function",
+      "category": "cross_file_import",
+      "caller": "local_import",
+      "line": 48,
+      "callee_text": "helper",
+      "expected": [
+        "other_helper"
+      ]
+    },
+    {
+      "label": "import_in_other_function",
+      "category": "bare_local",
+      "caller": "after_local_import",
+      "line": 52,
+      "callee_text": "helper",
+      "expected": [
+        "helper"
+      ]
+    }
+  ]
+}

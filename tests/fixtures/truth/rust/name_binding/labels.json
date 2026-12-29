@@ -1,0 +1,211 @@
+{
+  "version": 1,
+  "language": "rust",
+  "split": "development",
+  "oracle": "Author-reviewed. `rustc --crate-type lib` accepts the file. The harness does not run the code. The case checks which definition a name names at a call.",
+  "closed_world": false,
+  "symbols": [
+    {
+      "label": "stack_empty",
+      "category": "method",
+      "file": "src/lib.rs",
+      "name": "empty",
+      "kind": "method",
+      "container": "Stack",
+      "start_line": 4,
+      "end_line": 6,
+      "exported": true
+    },
+    {
+      "label": "track",
+      "category": "method",
+      "file": "src/lib.rs",
+      "name": "track",
+      "kind": "method",
+      "container": "Tracked",
+      "start_line": 10,
+      "end_line": 12,
+      "exported": true
+    },
+    {
+      "label": "helper",
+      "category": "free_function",
+      "file": "src/lib.rs",
+      "name": "helper",
+      "kind": "function",
+      "container": null,
+      "start_line": 17,
+      "end_line": 19,
+      "exported": true
+    },
+    {
+      "label": "generic",
+      "category": "free_function",
+      "file": "src/lib.rs",
+      "name": "generic",
+      "kind": "function",
+      "container": null,
+      "start_line": 21,
+      "end_line": 23,
+      "exported": true
+    },
+    {
+      "label": "shadowed",
+      "category": "free_function",
+      "file": "src/lib.rs",
+      "name": "shadowed",
+      "kind": "function",
+      "container": null,
+      "start_line": 25,
+      "end_line": 28,
+      "exported": true
+    },
+    {
+      "label": "default_method",
+      "category": "free_function",
+      "file": "src/lib.rs",
+      "name": "default_method",
+      "kind": "function",
+      "container": null,
+      "start_line": 30,
+      "end_line": 32,
+      "exported": true
+    },
+    {
+      "label": "through_trait",
+      "category": "free_function",
+      "file": "src/lib.rs",
+      "name": "through_trait",
+      "kind": "function",
+      "container": null,
+      "start_line": 34,
+      "end_line": 36,
+      "exported": true
+    },
+    {
+      "label": "type_arguments",
+      "category": "free_function",
+      "file": "src/lib.rs",
+      "name": "type_arguments",
+      "kind": "function",
+      "container": null,
+      "start_line": 38,
+      "end_line": 40,
+      "exported": true
+    },
+    {
+      "label": "type_arguments_in_path",
+      "category": "free_function",
+      "file": "src/lib.rs",
+      "name": "type_arguments_in_path",
+      "kind": "function",
+      "container": null,
+      "start_line": 42,
+      "end_line": 44,
+      "exported": true
+    },
+    {
+      "label": "inner_helper",
+      "category": "free_function",
+      "file": "src/lib.rs",
+      "name": "helper",
+      "kind": "function",
+      "container": "inner",
+      "start_line": 47,
+      "end_line": 49,
+      "exported": true
+    },
+    {
+      "label": "outer",
+      "category": "free_function",
+      "file": "src/lib.rs",
+      "name": "outer",
+      "kind": "function",
+      "container": "inner",
+      "start_line": 51,
+      "end_line": 53,
+      "exported": true
+    },
+    {
+      "label": "above",
+      "category": "free_function",
+      "file": "src/lib.rs",
+      "name": "above",
+      "kind": "function",
+      "container": "deep",
+      "start_line": 56,
+      "end_line": 58,
+      "exported": true
+    }
+  ],
+  "calls": [
+    {
+      "label": "tuple_pattern",
+      "category": "shadowing",
+      "caller": "shadowed",
+      "line": 27,
+      "callee_text": "helper",
+      "expected": []
+    },
+    {
+      "label": "trait_default_method",
+      "category": "declared_type_receiver",
+      "caller": "default_method",
+      "line": 31,
+      "callee_text": "stack.track",
+      "expected": [
+        "track"
+      ]
+    },
+    {
+      "label": "qualified_trait_method",
+      "category": "static_qualified",
+      "caller": "through_trait",
+      "line": 35,
+      "callee_text": "track",
+      "expected": [
+        "track"
+      ]
+    },
+    {
+      "label": "generic_function",
+      "category": "bare_local",
+      "caller": "type_arguments",
+      "line": 39,
+      "callee_text": "generic",
+      "expected": [
+        "generic"
+      ]
+    },
+    {
+      "label": "generic_type_in_path",
+      "category": "static_qualified",
+      "caller": "type_arguments_in_path",
+      "line": 43,
+      "callee_text": "empty",
+      "expected": [
+        "stack_empty"
+      ]
+    },
+    {
+      "label": "super_of_inline_module",
+      "category": "static_qualified",
+      "caller": "outer",
+      "line": 52,
+      "callee_text": "helper",
+      "expected": [
+        "helper"
+      ]
+    },
+    {
+      "label": "super_of_nested_module",
+      "category": "static_qualified",
+      "caller": "above",
+      "line": 57,
+      "callee_text": "helper",
+      "expected": [
+        "inner_helper"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,94 @@
+{
+  "version": 1,
+  "language": "c",
+  "split": "development",
+  "oracle": "Author-reviewed. `gcc -Wall -fsyntax-only` accepts each file. The harness does not run the code. The case checks which definition a name names at a call.",
+  "closed_world": false,
+  "symbols": [
+    {
+      "label": "helper",
+      "category": "free_function",
+      "file": "main.c",
+      "name": "helper",
+      "kind": "function",
+      "container": null,
+      "start_line": 3,
+      "end_line": 5,
+      "exported": false
+    },
+    {
+      "label": "scale",
+      "category": "free_function",
+      "file": "calc.c",
+      "name": "scale",
+      "kind": "function",
+      "container": null,
+      "start_line": 3,
+      "end_line": 5,
+      "exported": true
+    },
+    {
+      "label": "comment",
+      "category": "free_function",
+      "file": "main.c",
+      "name": "comment",
+      "kind": "function",
+      "container": null,
+      "start_line": 7,
+      "end_line": 9,
+      "exported": true
+    },
+    {
+      "label": "local_pointer",
+      "category": "free_function",
+      "file": "main.c",
+      "name": "local_pointer",
+      "kind": "function",
+      "container": null,
+      "start_line": 11,
+      "end_line": 14,
+      "exported": true
+    },
+    {
+      "label": "main",
+      "category": "free_function",
+      "file": "main.c",
+      "name": "main",
+      "kind": "function",
+      "container": null,
+      "start_line": 16,
+      "end_line": 18,
+      "exported": true
+    }
+  ],
+  "calls": [
+    {
+      "label": "comment_in_arguments",
+      "category": "cross_file_import",
+      "caller": "comment",
+      "line": 8,
+      "callee_text": "scale",
+      "expected": [
+        "scale"
+      ]
+    },
+    {
+      "label": "function_pointer",
+      "category": "shadowing",
+      "caller": "local_pointer",
+      "line": 13,
+      "callee_text": "helper",
+      "expected": []
+    },
+    {
+      "label": "static_function",
+      "category": "bare_local",
+      "caller": "main",
+      "line": 17,
+      "callee_text": "helper",
+      "expected": [
+        "helper"
+      ]
+    }
+  ]
+}

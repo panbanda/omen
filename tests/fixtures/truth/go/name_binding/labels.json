@@ -1,0 +1,176 @@
+{
+  "version": 1,
+  "language": "go",
+  "split": "development",
+  "oracle": "Author-reviewed. `go vet` accepts the module. The harness does not run the code. The case checks which definition a name names at a call.",
+  "closed_world": false,
+  "symbols": [
+    {
+      "label": "start",
+      "category": "method",
+      "file": "main.go",
+      "name": "Start",
+      "kind": "method",
+      "container": "Service",
+      "start_line": 5,
+      "end_line": 5,
+      "exported": true
+    },
+    {
+      "label": "helper",
+      "category": "free_function",
+      "file": "main.go",
+      "name": "helper",
+      "kind": "function",
+      "container": null,
+      "start_line": 11,
+      "end_line": 11,
+      "exported": false
+    },
+    {
+      "label": "generic",
+      "category": "free_function",
+      "file": "main.go",
+      "name": "generic",
+      "kind": "function",
+      "container": null,
+      "start_line": 13,
+      "end_line": 13,
+      "exported": false
+    },
+    {
+      "label": "secondField",
+      "category": "free_function",
+      "file": "main.go",
+      "name": "secondField",
+      "kind": "function",
+      "container": null,
+      "start_line": 15,
+      "end_line": 17,
+      "exported": false
+    },
+    {
+      "label": "typeArguments",
+      "category": "free_function",
+      "file": "main.go",
+      "name": "typeArguments",
+      "kind": "function",
+      "container": null,
+      "start_line": 19,
+      "end_line": 21,
+      "exported": false
+    },
+    {
+      "label": "rangeName",
+      "category": "free_function",
+      "file": "main.go",
+      "name": "rangeName",
+      "kind": "function",
+      "container": null,
+      "start_line": 23,
+      "end_line": 28,
+      "exported": false
+    },
+    {
+      "label": "functionList",
+      "category": "free_function",
+      "file": "main.go",
+      "name": "functionList",
+      "kind": "function",
+      "container": null,
+      "start_line": 30,
+      "end_line": 32,
+      "exported": false
+    },
+    {
+      "label": "typeSwitch",
+      "category": "free_function",
+      "file": "main.go",
+      "name": "typeSwitch",
+      "kind": "function",
+      "container": null,
+      "start_line": 34,
+      "end_line": 40,
+      "exported": false
+    },
+    {
+      "label": "assertion",
+      "category": "free_function",
+      "file": "main.go",
+      "name": "assertion",
+      "kind": "function",
+      "container": null,
+      "start_line": 42,
+      "end_line": 44,
+      "exported": false
+    }
+  ],
+  "calls": [
+    {
+      "label": "second_name_of_a_field_list",
+      "category": "declared_type_receiver",
+      "caller": "secondField",
+      "line": 16,
+      "callee_text": "host.second.Start",
+      "expected": [
+        "start"
+      ]
+    },
+    {
+      "label": "generic_function",
+      "category": "bare_local",
+      "caller": "typeArguments",
+      "line": 20,
+      "callee_text": "generic",
+      "expected": [
+        "generic"
+      ]
+    },
+    {
+      "label": "range_name",
+      "category": "shadowing",
+      "caller": "rangeName",
+      "line": 25,
+      "callee_text": "helper",
+      "expected": []
+    },
+    {
+      "label": "element_of_a_list",
+      "category": "callback",
+      "caller": "functionList",
+      "line": 31,
+      "callee_text": "values",
+      "expected": []
+    },
+    {
+      "label": "type_switch_name",
+      "category": "declared_type_receiver",
+      "caller": "typeSwitch",
+      "line": 37,
+      "callee_text": "service.Start",
+      "expected": [
+        "start"
+      ]
+    },
+    {
+      "label": "after_type_switch",
+      "category": "bare_local",
+      "caller": "typeSwitch",
+      "line": 39,
+      "callee_text": "helper",
+      "expected": [
+        "helper"
+      ]
+    },
+    {
+      "label": "type_assertion",
+      "category": "declared_type_receiver",
+      "caller": "assertion",
+      "line": 43,
+      "callee_text": "Start",
+      "expected": [
+        "start"
+      ]
+    }
+  ]
+}
