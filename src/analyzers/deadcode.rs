@@ -8,6 +8,8 @@
 //! The analyzer does not examine variables, classes, constants, type
 //! aliases, or the statements of a function.
 
+mod macros;
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
@@ -1550,6 +1552,12 @@ fn collect_usages_and_calls(result: &parser::ParseResult, fdc: &mut FileDeadCode
     // quadratic in a deep tree.
     let mut ancestors: Vec<tree_sitter::Node<'_>> = Vec::new();
 
+    // The macro can expand in each file, thus its names are uses at module scope.
+    for name in macros::names_in_macro_bodies(source, lang) {
+        fdc.usages.insert(name.clone());
+        value_uses.insert((MODULE_SCOPE.to_string(), name, true, true));
+    }
+
     // Iterative pre-order traversal
     loop {
         let node = cursor.node();
@@ -1669,17 +1677,6 @@ fn collect_usages_and_calls(result: &parser::ParseResult, fdc: &mut FileDeadCode
             }
         }
 
-        // The body of a C macro is one text. The macro can expand in each
-        // file, thus its names are uses at module scope.
-        if matches!(lang, Language::C | Language::Cpp)
-            && matches!(kind, "preproc_def" | "preproc_function_def")
-        {
-            for name in macro_body_names(node, source) {
-                fdc.usages.insert(name.to_string());
-                value_uses.insert((MODULE_SCOPE.to_string(), name.to_string(), true, true));
-            }
-        }
-
         // `Util.replacer` reads the function `replacer` as a property.
         if kind == "property_identifier" && is_read_as_property(&node, &ancestors) {
             if let Ok(name) = node.utf8_text(source) {
@@ -1722,53 +1719,6 @@ fn collect_usages_and_calls(result: &parser::ParseResult, fdc: &mut FileDeadCode
             ancestors.pop();
         }
     }
-}
-
-/// The names in the body of a C macro: the identifiers that are not in a
-/// string or a comment, and that are not parameters of the macro.
-fn macro_body_names<'a>(definition: tree_sitter::Node<'_>, source: &'a [u8]) -> BTreeSet<&'a str> {
-    let text = |node: tree_sitter::Node<'_>| -> &'a str {
-        std::str::from_utf8(&source[node.byte_range()]).unwrap_or("")
-    };
-    let mut names = BTreeSet::new();
-    let Some(body) = definition.child_by_field_name("value").map(text) else {
-        return names;
-    };
-    let mut rest = body;
-    while let Some(first) = rest.chars().next() {
-        let length = if first.is_alphabetic() || first == '_' {
-            let is_part = |c: char| c.is_alphanumeric() || c == '_';
-            let end = rest.find(|c| !is_part(c)).unwrap_or(rest.len());
-            names.insert(&rest[..end]);
-            end
-        } else if first.is_ascii_digit() {
-            // `0xab` and `10UL` have letters that are not a name.
-            let is_part = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
-            rest.find(|c| !is_part(c)).unwrap_or(rest.len())
-        } else if first == '"' || first == '\'' {
-            let mut escaped = false;
-            let end = rest[1..].char_indices().find(|(_, c)| {
-                let ends = *c == first && !escaped;
-                escaped = *c == '\\' && !escaped;
-                ends
-            });
-            end.map_or(rest.len(), |(at, _)| at + 2)
-        } else if let Some(comment) = rest.strip_prefix("/*") {
-            comment.find("*/").map_or(rest.len(), |at| at + 4)
-        } else if rest.starts_with("//") {
-            rest.len()
-        } else {
-            first.len_utf8()
-        };
-        rest = &rest[length..];
-    }
-    if let Some(parameters) = definition.child_by_field_name("parameters") {
-        let mut cursor = parameters.walk();
-        for parameter in parameters.named_children(&mut cursor) {
-            names.remove(text(parameter));
-        }
-    }
-    names
 }
 
 /// The keys of a serde attribute whose string is the path of a function. For `with`, the
@@ -4570,6 +4520,29 @@ mod index_tests {
             ("m.c", "#include \"run.h\"\nstatic int helper(void) { return 0; }\nstatic int unused_one(void) { return 0; }\nint main(void) { return RUN(); }\n"),
         ]);
         assert_eq!(dead, ["unused_one"]);
+    }
+
+    /// A comment and a digit separator do not end the body of a macro.
+    #[test]
+    fn test_a_comment_in_the_body_of_a_macro_does_not_hide_a_name() {
+        let bodies = [
+            "#define RUN(m) do { other(m); /* idle() */ helper(m); } while (0)\n",
+            "#define RUN(m) do { \\\n  other(m); /* idle() */ \\\n  helper(m); \\\n} while (0)\n",
+            "#define RUN(m) (other(m) /* idle() */, helper(m))\n",
+            "#define RUN(m) other(m); 100'000; helper(m)\n",
+            "#define RUN(m) other(0xFF'FF), log('i', #m); helper(m)\n",
+            "#define RUN go /* idle() */ + helper + other\n#define GO(m) RUN\n",
+        ];
+        let rest = "static int other(int x) { return x; }\nstatic int helper(int x) { return x; }\nstatic int idle(void) { return 0; }\nstatic int i(void) { return 0; }\nint main(void) { RUN(1); return 0; }\n";
+        for body in bodies {
+            let one = format!("{body}{rest}");
+            let two = format!("#include \"run.h\"\n{rest}");
+            for file in ["m.c", "m.cpp"] {
+                assert_eq!(dead_names(&[(file, &one)]), ["i", "idle"], "{file} {body}");
+                let dead = dead_names(&[("run.h", body), (file, &two)]);
+                assert_eq!(dead, ["i", "idle"], "{file} and a header: {body}");
+            }
+        }
     }
 
     #[test]

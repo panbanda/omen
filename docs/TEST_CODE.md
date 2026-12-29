@@ -128,7 +128,8 @@ Other rules for Rust:
   `#[schemars(schema_with = "path")]` names a function.
 
 An identifier in the body of a C or C++ macro is a use of each function with
-that name. A name in a string or a comment of the body is not a use.
+that name. A name in a string or a comment of the body is not a use, and the
+names after a comment are uses.
 
 A Ruby symbol such as `:authenticate` names the method `authenticate`. Thus
 `before_action :authenticate` and `send(:authenticate)` use the method.
