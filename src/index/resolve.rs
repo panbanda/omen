@@ -4838,6 +4838,9 @@ impl<'a> Resolver<'a> {
         if family == Family::CSharp && !self.can_infer(exact, site.typed) {
             return None;
         }
+        if !self.can_reach(file, position, exact) {
+            return None;
+        }
         let types = self.facts(exact).parameter_types.as_ref()?;
         let takes_all = |at: usize| family == Family::Java && types[at] == "Object";
         let agrees = |other: &Id| {
@@ -4884,6 +4887,60 @@ impl<'a> Resolver<'a> {
         };
         let mut others = candidates.iter().filter(|id| **id != exact);
         others.all(agrees).then_some(exact)
+    }
+
+    /// Tells if the place of a reference can use the method `id`. Java and C#
+    /// do not select a method that the place cannot use. In C++ the access
+    /// has no effect on the selection. The answer is `false` when the modifiers
+    /// of a `protected` or an `internal` method do not give it.
+    fn can_reach(&self, file: usize, position: usize, id: Id) -> bool {
+        let family = self.family(file);
+        let symbol = self.symbol(id);
+        if family == Family::C || symbol.exported == super::model::Exported::Exported {
+            return true;
+        }
+        let container = self.containers(id);
+        let owner = self.files[file].reference_facts[position].owner;
+        let around = owner.map(|owner| {
+            let owner = (file, owner);
+            let mut path = self.containers(owner);
+            if is_container(self.symbol(owner)) {
+                path.push(self.symbol(owner).name.as_str());
+            }
+            path
+        });
+        // A private member of Java belongs to the full type at the top of the
+        // file, and a private member of C# belongs to its type.
+        let shared = match family {
+            Family::Java if file != id.0 => 0,
+            Family::Java => 1,
+            _ => container.len(),
+        };
+        let is_inside = |path: Vec<&str>| {
+            shared > 0 && path.len() >= shared && path[..shared] == container[..shared]
+        };
+        if around.is_some_and(is_inside) {
+            return true;
+        }
+        let modifiers: Vec<&str> = symbol
+            .signature
+            .split(|character: char| !is_name_character(character))
+            .take_while(|word| *word != symbol.name)
+            .collect();
+        let has = |word: &str| modifiers.contains(&word);
+        let files = [file, id.0].map(|file| &self.files[file]);
+        let one_package = match family {
+            Family::Java => directory(&files[0].file) == directory(&files[1].file),
+            _ => files[0].csharp_project == files[1].csharp_project,
+        };
+        let parent = self.facts(id).parent.map(|parent| (id.0, parent));
+        let in_interface =
+            parent.is_some_and(|parent| self.symbol(parent).kind == SymbolKind::Interface);
+        if has("public") || (in_interface && !has("private")) {
+            return true;
+        }
+        let is_private = has("private") || (family == Family::CSharp && !has("internal"));
+        one_package && !is_private
     }
 
     /// Tells if C# can call the method with or without type arguments. A call

@@ -342,8 +342,9 @@ interface of the repository that has the name of the method.
   Java a parameter of the type `Object` takes each argument, thus `check(a, "b")`
   calls `check(Object, Object)` and not `check(Object, String, Object...)`. The
   call stays ambiguous when one argument at the place of the rest can be the
-  array itself, when a C# argument has the name of its parameter, and, in C++,
-  when the other overload has a default value or a C ellipsis.
+  array itself, when a C# argument has the name of its parameter, when the place
+  of the call cannot use the exact overload in Java or C#, and, in C++, when the
+  other overload has a default value or a C ellipsis.
 - The type of a C and C++ parameter has the pointer, reference, and array marks
   of its declarator. Thus `pick(pointer)` selects `pick<int *>` and not `pick<int>`.
   The names of the parameters of a callback are not a part of its type:

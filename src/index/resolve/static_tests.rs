@@ -480,6 +480,43 @@ class Log {
     );
 }
 
+/// Java and C# do not select an overload that the place of the call cannot use.
+#[test]
+fn test_an_exact_overload_that_the_call_cannot_use_is_not_selected() {
+    let java = "package shop;\n\npublic class Log {\n    private Log() {}\n    public Log(String... names) {}\n    static void info(String text) {}\n    public static void info(String text, Object... values) {}\n    static class Inner {\n        Log make() { return new Log(); }\n    }\n}\n";
+    let main = "import shop.Log;\n\nclass Main {\n    void run(String s) {\n        new Log();\n        Log.info(s);\n    }\n}\n";
+    let near = "package shop;\n\nclass Near {\n    void run(String s) {\n        new Log();\n        Log.info(s);\n    }\n}\n";
+    let files = [
+        ("shop/Log.java", java),
+        ("Main.java", main),
+        ("shop/Near.java", near),
+    ];
+    let log = "shop/Log.java#Log";
+    assert_eq!(
+        edges(&files, "shop/Log.java"),
+        [format!("9 Log -> {log}.Log")]
+    );
+    assert_eq!(
+        edges(&files, "Main.java"),
+        ["5 Log Ambiguous", "6 Log.info Ambiguous"]
+    );
+    let info = format!("6 Log.info -> {log}.info");
+    assert_eq!(
+        edges(&files, "shop/Near.java"),
+        ["5 Log Ambiguous".to_string(), info]
+    );
+
+    let source = "public class Log {\n    Log() {}\n    public Log(params string[] names) {}\n    internal static void Info(string text) {}\n    public static void Info(string text, params object[] values) {}\n    static Log Make() { return new Log(); }\n}\nclass Main {\n    void Run(string s) {\n        new Log();\n        Log.Info(s);\n    }\n}\n";
+    assert_eq!(
+        edges(&[("Log.cs", source)], "Log.cs"),
+        [
+            "6 Log -> Log.cs#Log.Log",
+            "10 Log Ambiguous",
+            "11 Log.Info -> Log.cs#Log.Info",
+        ]
+    );
+}
+
 /// C++ prefers a function without a parameter pack. It has no such rule for a
 /// default value and for a C ellipsis: such a call does not compile.
 #[test]
