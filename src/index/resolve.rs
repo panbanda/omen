@@ -398,6 +398,8 @@ struct Resolver<'a> {
     /// The Ruby types and constants by their full path, in the order of the
     /// files and the positions.
     ruby_constants: OnceLock<HashMap<TypePath, Arc<Vec<Id>>>>,
+    /// The parent types of each C# partial type, by its first part.
+    partial_parents: RwLock<HashMap<Id, Vec<Arc<Vec<Id>>>>>,
     /// The results of `has_external_base`.
     external_bases: RwLock<HashMap<Id, bool>>,
     /// The result of `php_spellings`.
@@ -859,6 +861,7 @@ impl<'a> Resolver<'a> {
             alias_constructs_cache: RwLock::new(HashMap::new()),
             export_tables: std::sync::OnceLock::new(),
             packages: OnceLock::new(),
+            partial_parents: RwLock::default(),
             external_bases: RwLock::default(),
             php_spellings: OnceLock::new(),
             rust_traits: OnceLock::new(),
@@ -1810,17 +1813,28 @@ impl<'a> Resolver<'a> {
             let traits = self.rust_traits().get(&owner).into_iter().flatten();
             return traits.map(|id| Arc::new(vec![*id])).collect();
         }
-        self.parts(owner)
-            .into_iter()
-            .flat_map(|part| {
-                let parents = self.symbol(part).supertypes.iter();
-                parents.map(move |parent| (part.0, parent))
-            })
-            .map(|(file, parent)| {
+        let of_part = |part: Id| {
+            let supertypes = self.symbol(part).supertypes.iter();
+            supertypes.map(move |parent| {
                 let (qualifier, name) = split_type(parent);
-                self.types(&name, qualifier.as_deref(), file)
+                self.types(&name, qualifier.as_deref(), part.0)
             })
-            .collect()
+        };
+        let Some(first) = self.partials().first.get(&owner) else {
+            return of_part(owner).collect();
+        };
+        if let Some(found) = self.partial_parents.read().get(first) {
+            return found.clone();
+        }
+        // Each part can name the same parent type.
+        let mut seen = HashSet::new();
+        let found: Vec<Arc<Vec<Id>>> = self.partials().parts[first]
+            .iter()
+            .flat_map(|part| of_part(*part))
+            .filter(|types| seen.insert(Arc::clone(types)))
+            .collect();
+        self.partial_parents.write().insert(*first, found.clone());
+        found
     }
 
     /// The traits of the repository that each Rust type implements. The type
@@ -1849,13 +1863,6 @@ impl<'a> Resolver<'a> {
             }
             found
         })
-    }
-
-    /// The parts of a C# partial type, or the type itself.
-    fn parts(&self, owner: Id) -> Vec<Id> {
-        let partials = self.partials();
-        let first = partials.first.get(&owner);
-        first.map_or_else(|| vec![owner], |first| partials.parts[first].clone())
     }
 
     /// The C# partial types with two or more parts. The parts of one type are
@@ -2150,19 +2157,27 @@ impl<'a> Resolver<'a> {
     /// Tells if a parent class of the type, or of one of its parent classes,
     /// is not in the repository.
     fn has_external_base(&self, owner: Id) -> bool {
+        let partials = self.partials();
+        let first = |id: Id| partials.first.get(&id).copied().unwrap_or(id);
         // The type from which the search came to each type.
-        let mut from: HashMap<Id, Option<Id>> = HashMap::from([(owner, None)]);
-        let mut pending = vec![owner];
+        let mut from: HashMap<Id, Option<Id>> = HashMap::from([(first(owner), None)]);
+        let mut pending = vec![first(owner)];
         while let Some(id) = pending.pop() {
             let known = self.external_bases.read().get(&id).copied();
             let mut external = known == Some(true);
-            for part in known.map_or_else(|| self.parts(id), |_| Vec::new()) {
-                for base in &self.facts(part).bases {
+            let own = [id];
+            let parts = match (known, partials.parts.get(&id)) {
+                (Some(_), _) => &[],
+                (None, Some(parts)) => parts.as_slice(),
+                (None, None) => &own,
+            };
+            for part in parts {
+                for base in &self.facts(*part).bases {
                     let found = self.types(base, None, part.0);
                     external |= found.is_empty();
-                    for parent in found.iter() {
-                        from.entry(*parent).or_insert_with(|| {
-                            pending.push(*parent);
+                    for parent in found.iter().map(|parent| first(*parent)) {
+                        from.entry(parent).or_insert_with(|| {
+                            pending.push(parent);
                             Some(id)
                         });
                     }
@@ -7741,6 +7756,52 @@ mod false_edge_tests {
             "classes",
             64_000,
             calls_of_one_method_name_in_many_classes_resolve_at,
+        );
+    }
+
+    /// One C# partial class in `parts` files. Each part calls a method of the
+    /// next part, a method of the parent class that each part names, and, from
+    /// a nested class, a static method of a different part.
+    fn calls_between_the_parts_of_a_type_resolve_at(parts: usize) -> std::time::Duration {
+        let mut sources = vec![(
+            "Base.cs".to_string(),
+            "namespace N;\nclass Base {\n    protected void Top() {}\n}\npartial class A {\n    static void Shared() {}\n}\n"
+                .to_string(),
+        )];
+        for part in 0..parts {
+            sources.push((
+                format!("A{part}.cs"),
+                format!(
+                    "namespace N;\npartial class A : Base {{\n    void M{part}() {{ M{}(); Top(); base.Top(); }}\n    class C{part} {{\n        void Run() {{ Shared(); }}\n    }}\n}}\n",
+                    (part + 1) % parts
+                ),
+            ));
+        }
+        let inputs: Vec<(&str, &str)> = sources
+            .iter()
+            .map(|(path, source)| (path.as_str(), source.as_str()))
+            .collect();
+        let (mut facts, manifests) = crate::index::imports::testing::index_with_manifests(&inputs);
+        let started = crate::index::timing::Stopwatch::start();
+        super::resolve_references_with(&mut facts, &manifests);
+        let elapsed = started.elapsed();
+        let unique = facts
+            .iter()
+            .flat_map(|file| &file.references)
+            .filter(|reference| reference.resolution.status == super::Status::UniqueCandidate)
+            .count();
+        assert_eq!(unique, parts * 4);
+        elapsed
+    }
+
+    /// A call in one part of a type does not read each other part.
+    #[test]
+    #[ignore = "timing: run in release"]
+    fn timing_calls_between_the_parts_of_a_type_resolve_in_linear_time() {
+        crate::index::timing::assert_scales_linearly(
+            "parts",
+            8_000,
+            calls_between_the_parts_of_a_type_resolve_at,
         );
     }
 

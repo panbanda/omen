@@ -321,15 +321,15 @@ impl<'a> Resolver<'a> {
         for (file, facts) in self.files.iter().enumerate() {
             for (position, symbol) in facts.symbols.iter().enumerate() {
                 let id = (file, position);
+                if first_twin.contains_key(&id) {
+                    continue;
+                }
                 let prepends = self.prepended_types(id);
-                let has_parents = match facts.link_facts[position].partial {
-                    true => {
-                        let mut parts = self.parts(id).into_iter();
-                        parts.any(|part| !self.symbol(part).supertypes.is_empty())
-                    }
-                    false => !symbol.supertypes.is_empty() || self.rust_traits().contains_key(&id),
-                };
-                if first_twin.contains_key(&id) || (!has_parents && prepends.is_empty()) {
+                // A different part of a C# partial type can name the parents.
+                let has_parents = !symbol.supertypes.is_empty()
+                    || self.partials().parts.contains_key(&id)
+                    || self.rust_traits().contains_key(&id);
+                if !has_parents && prepends.is_empty() {
                     continue;
                 }
                 let parents = graph.add_lists(&self.parent_types(id), &first_twin);

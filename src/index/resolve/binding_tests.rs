@@ -546,7 +546,8 @@ fn test_a_comment_does_not_change_the_number_of_arguments() {
 /// give no edge, unless the types of the arguments select one of them.
 #[test]
 fn test_an_overload_with_a_default_or_a_rest_parameter_stays_a_candidate() {
-    let cases: &[(&[(&str, &str)], &str, &[&str])] = &[
+    type Case<'a> = (&'a [(&'a str, &'a str)], &'a str, &'a [&'a str]);
+    let cases: &[Case<'_>] = &[
         (
             &[("a.cs", "class A {\n    void Log(string s) {}\n    void Log(int a, bool b = false) {}\n    void Log(int a, bool b, int c) {}\n    void All(int a, params int[] rest) {}\n    void All(string s) {}\n    void Run(int x) {\n        Log(x + 1);\n        Log(x);\n        Log(x + 1, true);\n        All(1, 2, 3);\n        All(x + 1);\n    }\n}\n")],
             "a.cs",
