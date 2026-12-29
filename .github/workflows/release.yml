@@ -78,15 +78,20 @@ jobs:
     needs: release-please
     if: ${{ needs.release-please.outputs.release_created == 'true' }}
 
+    # A Linux binary needs the C library that its linker used. The value
+    # `glibc` is the oldest version that the binary must start with, and it does
+    # not change with the image of the runner.
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-24.04
+            glibc: "2.28"
             archive: tar.gz
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
+            glibc: "2.28"
             archive: tar.gz
           - target: x86_64-apple-darwin
             os: macos-latest
@@ -117,8 +122,32 @@ jobs:
       - name: Cache cargo registry and build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
+      - name: Install the linker for an old C library
+        if: matrix.glibc
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install cargo-zigbuild==0.25.1 ziglang==0.17.1
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+
       - name: Build release binary
+        if: ${{ !matrix.glibc }}
         run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Build release binary for an old C library
+        if: matrix.glibc
+        run: cargo zigbuild --release --target ${{ matrix.target }}.${{ matrix.glibc }}
+
+      # The macOS runner has an arm64 processor.
+      - name: Run the binary
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: target/${{ matrix.target }}/release/omen --version
+
+      - name: Run the binary on older distributions
+        if: matrix.glibc
+        run: |
+          for image in debian:12 ubuntu:22.04; do
+            docker run --rm -v "$PWD/target/${{ matrix.target }}/release/omen:/usr/local/bin/omen:ro" "$image" omen --version
+          done
 
       - name: Create archive
         run: |
@@ -239,7 +268,7 @@ jobs:
             desc "Multi-language code analysis CLI"
             homepage "https://github.com/${SOURCE_REPOSITORY}"
             version "${VERSION}"
-            license "MIT"
+            license "Apache-2.0"
 
             on_macos do
               if Hardware::CPU.arm?
@@ -296,7 +325,7 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             platform: linux/amd64
             arch: amd64
-            os: ubuntu-latest
+            os: ubuntu-24.04
           - target: aarch64-unknown-linux-gnu
             platform: linux/arm64
             arch: arm64
@@ -331,13 +360,35 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push Docker image
+      - name: Build Docker image
         env:
           TAG: ${{ needs.release-please.outputs.tag_name }}
         run: |
           VERSION="${TAG#omen-v}"
           docker build --platform ${{ matrix.platform }} -t ghcr.io/panbanda/omen:${VERSION}-${{ matrix.arch }} .
-          docker push ghcr.io/panbanda/omen:${VERSION}-${{ matrix.arch }}
+
+      # The user of the image is not the owner of the mounted repository, thus
+      # this run also tests that git accepts the repository.
+      - name: Run Docker image on a small repository
+        env:
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+        run: |
+          IMAGE="ghcr.io/panbanda/omen:${TAG#omen-v}-${{ matrix.arch }}"
+          docker run --rm "$IMAGE" --version
+
+          repository=$(mktemp -d)
+          chmod 755 "$repository"
+          echo 'fn main() {}' > "$repository/main.rs"
+          git -C "$repository" init --quiet
+          git -C "$repository" add main.rs
+          git -C "$repository" -c user.name=omen -c user.email=omen@example.com commit --quiet -m "Add main"
+          docker run --rm -v "$repository:/repo:ro" "$IMAGE" -p /repo -f json churn > churn.json
+          jq -e '[.files[].file] == ["main.rs"]' churn.json
+
+      - name: Push Docker image
+        env:
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+        run: docker push "ghcr.io/panbanda/omen:${TAG#omen-v}-${{ matrix.arch }}"
 
   docker-manifest:
     name: Create Docker Manifest

@@ -95,7 +95,7 @@ fn is_in_dead_code(node: &tree_sitter::Node<'_>, lang: Language) -> bool {
         }
 
         // Check for dead branches (if false, while false, etc.)
-        if is_in_dead_branch(&parent, lang) {
+        if is_in_dead_branch(&current, &parent, lang) {
             return true;
         }
 
@@ -110,7 +110,9 @@ fn is_in_dead_code(node: &tree_sitter::Node<'_>, lang: Language) -> bool {
     false
 }
 
-/// Check if node is after a return statement in the same block.
+/// Check if node is after a return statement in the same block. A jump can
+/// reach a label after the statement, and code before the statement can use a
+/// declaration after it.
 fn is_after_return(
     node: &tree_sitter::Node<'_>,
     parent: &tree_sitter::Node<'_>,
@@ -123,38 +125,46 @@ fn is_after_return(
 
     let mut found_return = false;
     for child in parent.children(&mut parent.walk()) {
-        if is_return_statement(child.kind(), lang) {
-            found_return = true;
-        } else if found_return
-            && child.start_byte() <= node.start_byte()
-            && node.start_byte() < child.end_byte()
-        {
-            return true;
-        } else if found_return && child.start_byte() > node.start_byte() {
-            // Node comes before any return statement
-            return false;
+        let kind = child.kind();
+        if kind.contains("label") {
+            found_return = false;
         }
+        if child == *node {
+            let is_declaration = kind.contains("function") || kind.ends_with("_item");
+            return found_return && !is_declaration;
+        }
+        // In Rust, `return x;` is an expression with a semicolon.
+        let statement = match child.child(0) {
+            Some(inner) if kind == "expression_statement" => inner,
+            _ => child,
+        };
+        found_return |= is_return_statement(statement.kind(), lang);
     }
 
     false
 }
 
-/// Check if parent is a branch that will never execute.
-fn is_in_dead_branch(parent: &tree_sitter::Node<'_>, lang: Language) -> bool {
-    let kind = parent.kind();
-
-    // Check for `if false` or `while false` patterns
-    if is_conditional_kind(kind, lang) {
-        if let Some(condition) = parent.child_by_field_name("condition") {
-            let condition_kind = condition.kind();
-            // Literal false
-            if condition_kind == "false" || condition_kind == "False" {
-                return true;
-            }
-        }
-    }
-
-    false
+/// Check if node is the part of a branch that does not execute. The condition
+/// and the `else` part execute.
+fn is_in_dead_branch(
+    node: &tree_sitter::Node<'_>,
+    parent: &tree_sitter::Node<'_>,
+    lang: Language,
+) -> bool {
+    let is_false = |condition: tree_sitter::Node<'_>| {
+        matches!(condition.kind(), "false" | "False")
+            || (condition.kind() == "boolean_literal"
+                && condition
+                    .child(0)
+                    .is_some_and(|child| child.kind() == "false"))
+    };
+    is_conditional_kind(parent.kind(), lang)
+        && parent
+            .child_by_field_name("condition")
+            .is_some_and(is_false)
+        && ["consequence", "body"]
+            .iter()
+            .any(|field| parent.child_by_field_name(field) == Some(*node))
 }
 
 fn is_conditional_kind(kind: &str, _lang: Language) -> bool {
@@ -170,17 +180,18 @@ fn is_return_statement(kind: &str, _lang: Language) -> bool {
 
 fn get_block_kinds(lang: Language) -> &'static [&'static str] {
     match lang {
-        Language::Rust => &["block", "match_arm"],
-        Language::Go => &["block"],
-        Language::Python => &["block", "suite"],
+        Language::Rust => &["block"],
+        Language::Go => &["statement_list"],
+        Language::Python => &["block"],
         Language::TypeScript | Language::JavaScript | Language::Tsx | Language::Jsx => {
             &["statement_block"]
         }
         Language::Java | Language::CSharp => &["block"],
         Language::C | Language::Cpp => &["compound_statement"],
-        Language::Ruby => &["do_block", "block"],
+        Language::Ruby => &["body_statement", "then"],
         Language::Php => &["compound_statement"],
-        Language::Bash => &["compound_statement"],
+        // The grammar has a `return` as a command.
+        Language::Bash => &[],
     }
 }
 
@@ -228,63 +239,71 @@ fn get_call_kinds(lang: Language) -> &'static [&'static str] {
         }
         Language::Java | Language::CSharp => &["method_invocation", "invocation_expression"],
         Language::C | Language::Cpp => &["call_expression"],
-        Language::Ruby => &["call", "method_call"],
-        Language::Php => &["function_call_expression", "method_call_expression"],
+        Language::Ruby => &["call"],
+        Language::Php => &["function_call_expression", "member_call_expression"],
         Language::Bash => &["command"],
     }
 }
 
+/// The name of the function that a call names, with its receiver.
 fn get_callee_name(node: &tree_sitter::Node<'_>, source: &[u8], _lang: Language) -> Option<String> {
-    // For Rust macros, get the macro name
-    if node.kind() == "macro_invocation" {
-        if let Some(macro_node) = node.child_by_field_name("macro") {
-            return macro_node.utf8_text(source).ok().map(|s| s.to_string());
-        }
-    }
-
-    // For function calls, try to get the function name
-    if let Some(fn_node) = node.child_by_field_name("function") {
-        // Handle member expressions (obj.method)
-        if fn_node.kind() == "member_expression" || fn_node.kind() == "field_expression" {
-            if let Some(prop) = fn_node.child_by_field_name("property") {
-                return prop.utf8_text(source).ok().map(|s| s.to_string());
-            }
-            if let Some(field) = fn_node.child_by_field_name("field") {
-                return field.utf8_text(source).ok().map(|s| s.to_string());
-            }
-        }
-        return fn_node.utf8_text(source).ok().map(|s| s.to_string());
-    }
-
-    // Try first child for some languages
-    if node.child_count() > 0 {
-        let first = node.child(0)?;
-        if first.kind() == "identifier" || first.kind() == "scoped_identifier" {
-            return first.utf8_text(source).ok().map(|s| s.to_string());
-        }
-    }
-
-    // For Python calls
-    if let Some(fn_node) = node.child_by_field_name("function") {
-        return fn_node.utf8_text(source).ok().map(|s| s.to_string());
-    }
-
-    None
+    let text = |field: &str| {
+        let part = node.child_by_field_name(field)?;
+        part.utf8_text(source).ok().map(str::to_string)
+    };
+    // The grammars of Java, Ruby, and PHP split a method call.
+    let receiver = text("object").or_else(|| text("receiver"));
+    let name = text("macro")
+        .or_else(|| text("function"))
+        .or_else(|| text("name"))
+        .or_else(|| text("method"))?;
+    Some(match receiver {
+        Some(receiver) => format!("{receiver}.{name}"),
+        None => name,
+    })
 }
 
-/// Check if a function name is a logging function.
+/// Check if a function writes to a log or to the terminal, from its name. The
+/// name has the receiver, for example `self.logger.info`. A function that
+/// gives its argument back, such as `dbg!`, or that stops the program is not
+/// a logging function.
 fn is_logging_function(name: &str, lang: Language) -> bool {
-    let lower_name = name.to_lowercase();
+    let segments: Vec<&str> = name
+        .split(['.', ':', '>', '?', '$'])
+        .map(|segment| segment.trim_matches('-'))
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let Some((&function, receivers)) = segments.split_last() else {
+        return false;
+    };
 
-    // Universal patterns
-    if lower_name.contains("log")
-        || lower_name.contains("debug")
-        || lower_name.contains("trace")
-        || lower_name.contains("warn")
-        || lower_name.contains("error")
-        || lower_name.contains("info")
-    {
-        return true;
+    // For example `log.Printf`, `tracing::info`, and `LOGGER.warn`.
+    if let Some(receiver) = receivers.last() {
+        let is_logger = words(receiver).iter().any(|word| {
+            matches!(
+                word.as_str(),
+                "log" | "logger" | "logging" | "slog" | "tracing" | "console"
+            )
+        });
+        let function = words(function);
+        let writes = function.first().is_some_and(|word| {
+            matches!(
+                word.as_str(),
+                "log"
+                    | "debug"
+                    | "trace"
+                    | "info"
+                    | "warn"
+                    | "warning"
+                    | "error"
+                    | "print"
+                    | "println"
+                    | "printf"
+            )
+        });
+        if is_logger && writes {
+            return true;
+        }
     }
 
     // Language-specific patterns
@@ -292,20 +311,49 @@ fn is_logging_function(name: &str, lang: Language) -> bool {
         Language::Rust => {
             matches!(
                 name,
-                "println" | "print" | "eprintln" | "eprint" | "dbg" | "tracing"
+                "println"
+                    | "print"
+                    | "eprintln"
+                    | "eprint"
+                    | "trace"
+                    | "debug"
+                    | "info"
+                    | "warn"
+                    | "error"
             )
         }
-        Language::Go => matches!(name, "Println" | "Printf" | "Print" | "Fatalf" | "Fatal"),
+        Language::Go => matches!(name, "fmt.Println" | "fmt.Printf" | "fmt.Print"),
         Language::Python => matches!(name, "print" | "pprint" | "logging"),
         Language::TypeScript | Language::JavaScript | Language::Tsx | Language::Jsx => {
-            name.starts_with("console.")
-                || matches!(name, "console" | "log" | "warn" | "error" | "info")
+            matches!(name, "console" | "log")
         }
-        Language::Java => matches!(name, "println" | "print" | "printf"),
-        Language::Ruby => matches!(name, "puts" | "print" | "p" | "pp"),
-        Language::Php => matches!(name, "echo" | "print_r" | "var_dump"),
-        _ => false,
+        Language::Java => name.starts_with("System.out.") || name.starts_with("System.err."),
+        Language::C | Language::Cpp => matches!(name, "printf" | "puts" | "perror"),
+        Language::CSharp => name.starts_with("Console.Write"),
+        Language::Ruby => matches!(name, "puts" | "print"),
+        Language::Php => matches!(name, "error_log" | "var_dump"),
+        Language::Bash => false,
     }
+}
+
+/// The words of an identifier, in lowercase.
+fn words(identifier: &str) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    let mut previous_is_lowercase = false;
+    for part in identifier.split(|character: char| !character.is_alphanumeric()) {
+        let mut is_start = true;
+        for character in part.chars() {
+            if is_start || (character.is_uppercase() && previous_is_lowercase) {
+                words.push(String::new());
+            }
+            if let Some(word) = words.last_mut() {
+                word.extend(character.to_lowercase());
+            }
+            is_start = false;
+            previous_is_lowercase = character.is_lowercase();
+        }
+    }
+    words
 }
 
 /// Check if mutation affects a return value.
@@ -544,7 +592,9 @@ mod tests {
     fn test_is_logging_function_rust() {
         assert!(is_logging_function("println", Language::Rust));
         assert!(is_logging_function("eprintln", Language::Rust));
-        assert!(is_logging_function("dbg", Language::Rust));
+        assert!(is_logging_function("tracing::info", Language::Rust));
+        // `dbg!` gives its argument back, thus a change has an effect.
+        assert!(!is_logging_function("dbg", Language::Rust));
         assert!(!is_logging_function("calculate", Language::Rust));
     }
 
@@ -561,6 +611,176 @@ mod tests {
         assert!(is_logging_function("print", Language::Python));
         assert!(is_logging_function("logging", Language::Python));
         assert!(!is_logging_function("calculate", Language::Python));
+    }
+
+    /// The features at `text`, which occurs one time in `code`.
+    fn features_at(code: &str, language: Language, text: &str) -> MutantFeatures {
+        let result = Parser::new()
+            .parse(code.as_bytes(), language, Path::new("code"))
+            .unwrap();
+        assert_eq!(code.matches(text).count(), 1, "{code}");
+        let start = code.find(text).unwrap();
+        let mutant = create_mutant("CRR", text, "0", (start, start + text.len()));
+        MutantFeatures::extract(&mutant, &result)
+    }
+
+    #[test]
+    fn test_a_logging_call_in_each_language() {
+        for (language, logging, other) in [
+            (
+                Language::Go,
+                "package a\nfunc f() { log.Printf(\"%d\", 42) }",
+                "package a\nfunc f() { errors.New(42) }",
+            ),
+            (
+                Language::Rust,
+                "fn f() { tracing::warn!(\"{}\", 42); }",
+                "fn f() { login(42); }",
+            ),
+            (
+                Language::Python,
+                "self.logger.info('a', 42)",
+                "math.log(42)",
+            ),
+            (Language::JavaScript, "console.error(42)", "Math.log(42)"),
+            (
+                Language::TypeScript,
+                "this.logger.debug(42)",
+                "api.getInfo(42)",
+            ),
+            (Language::Jsx, "console.log(42)", "dialog.show(42)"),
+            (Language::Tsx, "console.log(42)", "catalog.print(42)"),
+            (
+                Language::Java,
+                "class A { void f() { LOG.info(42); } }",
+                "class A { void f() { blog.post(42); } }",
+            ),
+            (
+                Language::CSharp,
+                "class A { void F() { _logger.LogInformation(42); } }",
+                "class A { void F() { Info(42); } }",
+            ),
+            (
+                Language::C,
+                "void f() { printf(\"%d\", 42); }",
+                "void f() { error(42); }",
+            ),
+            (
+                Language::Cpp,
+                "void f() { logger->info(42); }",
+                "void f() { std::log(42); }",
+            ),
+            (
+                Language::Ruby,
+                "Rails.logger.warn(42)",
+                "request_log.push(42)",
+            ),
+            (
+                Language::Php,
+                "<?php $this->logger->error(42);",
+                "<?php log(42);",
+            ),
+        ] {
+            assert!(features_at(logging, language, "42").in_logging, "{logging}");
+            assert!(!features_at(other, language, "42").in_logging, "{other}");
+        }
+        // The output of `echo` is the result of a Bash function.
+        assert!(!features_at("echo 42", Language::Bash, "42").in_logging);
+    }
+
+    #[test]
+    fn test_only_code_that_does_not_run_is_dead_code() {
+        for (language, code, dead) in [
+            (
+                Language::Go,
+                "package a\nfunc f() int { return 1; return 42 }",
+                true,
+            ),
+            (Language::Rust, "fn f() { return 1; g(42); }", true),
+            (
+                Language::Python,
+                "def f():\n    return 1\n    g(42)\n",
+                true,
+            ),
+            (
+                Language::JavaScript,
+                "function f() { return 1; g(42); }",
+                true,
+            ),
+            (Language::Jsx, "function f() { return 1; g(42); }", true),
+            (
+                Language::TypeScript,
+                "function f() { return 1; g(42); }",
+                true,
+            ),
+            (Language::Tsx, "function f() { return 1; g(42); }", true),
+            (
+                Language::Java,
+                "class A { int f() { return 1; g(42); } }",
+                true,
+            ),
+            (
+                Language::CSharp,
+                "class A { int F() { return 1; G(42); } }",
+                true,
+            ),
+            (Language::C, "int f() { return 1; g(42); }", true),
+            (Language::Cpp, "int f() { return 1; g(42); }", true),
+            (Language::Ruby, "def f\n  return 1\n  g(42)\nend\n", true),
+            (
+                Language::Php,
+                "<?php function f() { return 1; g(42); }",
+                true,
+            ),
+            // A `return` in a shorter block, and code before a `return`.
+            (
+                Language::Go,
+                "package a\nfunc f() int { if x { return 1 }; return 42 }",
+                false,
+            ),
+            (
+                Language::Rust,
+                "fn f() { if x { return 1; } g(42); }",
+                false,
+            ),
+            (
+                Language::JavaScript,
+                "function f() { g(42); return 1; }",
+                false,
+            ),
+            (
+                Language::Ruby,
+                "def f\n  return 1 if x\n  g(42)\nend\n",
+                false,
+            ),
+            (Language::Bash, "f() {\n  return 1\n  g 42\n}\n", false),
+            // A declaration and a label after a `return`.
+            (
+                Language::JavaScript,
+                "function f() { return g(); function g() { return 42; } }",
+                false,
+            ),
+            (
+                Language::C,
+                "int f() { goto end; return 1; end: return 42; }",
+                false,
+            ),
+            // A branch that does not execute.
+            (Language::Rust, "fn f() { if false { g(42); } }", true),
+            (
+                Language::Rust,
+                "fn f() { if false { g(1); } else { g(42); } }",
+                false,
+            ),
+            (Language::Python, "if False:\n    g(42)\n", true),
+        ] {
+            assert_eq!(
+                features_at(code, language, "42").in_dead_code,
+                dead,
+                "{code}"
+            );
+        }
+        assert!(!features_at("fn f() { while false {} }", Language::Rust, "false").in_dead_code);
     }
 
     #[test]

@@ -2,7 +2,13 @@
   "packages": {
     ".": {
       "release-type": "rust",
-      "component": "omen"
+      "component": "omen",
+      "extra-files": [
+        {
+          "type": "generic",
+          "path": "README.md"
+        }
+      ]
     },
     "plugins/development": {
       "release-type": "simple",

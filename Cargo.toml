@@ -125,6 +125,12 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
+# The optimization of a release, with a faster link step.
+[profile.timing]
+inherits = "release"
+lto = false
+codegen-units = 16
+
 [profile.dev]
 opt-level = 1
 

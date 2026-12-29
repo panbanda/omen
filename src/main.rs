@@ -366,7 +366,7 @@ fn run_with_path(cli: &Cli, path: &PathBuf) -> omen::core::Result<()> {
                 commands::mutation::run_train(path, args, &mut stdout())?;
             }
             None => {
-                commands::mutation::run(path, &config, &cmd.args, format, &mut stdout())?;
+                commands::mutation::run(path, &config, &cmd.args, cli.jobs, format, &mut stdout())?;
             }
         },
         Command::Outline(args) => {

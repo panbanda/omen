@@ -16,8 +16,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::{Error, Result};
 
-pub use blame::{BlameInfo, Blamer};
+pub use blame::{check_git_program, BlameInfo, Blamer};
 pub use changed_files::changed_files;
+pub(crate) use changed_files::paths_from_git;
 pub(crate) use log::directory_tree;
 pub use log::{
     is_since_all, parse_since_to_days, since_to_days, ChangeType, Commit, CommitStats, FileChange,

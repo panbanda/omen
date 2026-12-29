@@ -763,6 +763,11 @@ trait GateEnvironment {
     fn exit(&self, code: i32);
 }
 
+/// An interrupt came during a run. The process stops soon.
+pub(super) fn is_interrupted() -> bool {
+    INTERRUPTED.load(Ordering::SeqCst)
+}
+
 /// The single place that makes a decision about an interrupt.
 ///
 /// The interrupt watcher and each run loop make their decision below one
@@ -867,6 +872,7 @@ impl GateEnvironment for ProcessEnvironment {
         // a file after the restore.
         stop_active_test_commands();
         restore_active_mutations();
+        super::workspace::remove_active_workspaces();
     }
 
     fn exit(&self, code: i32) {

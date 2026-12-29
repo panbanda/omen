@@ -37,6 +37,16 @@ pub struct AuthorStats {
     pub last_commit: i64,
 }
 
+/// Gives an error if the `git` program cannot start. An analyzer that blames
+/// many files ignores the error of one file, thus it must do this check first.
+pub fn check_git_program() -> Result<()> {
+    std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .map(|_| ())
+        .map_err(|error| Error::git(format!("Failed to run git: {error}")))
+}
+
 /// Reads the blame of the files of one directory at `HEAD`, and not of the
 /// working tree. Threads can share it, because it has no handle of the
 /// repository.
@@ -198,8 +208,8 @@ fn parse_line_porcelain(
 }
 
 impl BlameInfo {
-    /// Calculate the bus factor (number of significant contributors).
-    pub fn bus_factor(&self) -> usize {
+    /// The number of authors that own more than 5% of the lines.
+    pub fn significant_contributors(&self) -> usize {
         self.authors
             .values()
             .filter(|stats| stats.percentage > 5.0)
@@ -261,18 +271,18 @@ mod tests {
     }
 
     #[test]
-    fn test_bus_factor_empty() {
+    fn test_significant_contributors_empty() {
         let info = BlameInfo {
             path: "test.rs".to_string(),
             total_lines: 0,
             authors: HashMap::new(),
             boundary_lines: 0,
         };
-        assert_eq!(info.bus_factor(), 0);
+        assert_eq!(info.significant_contributors(), 0);
     }
 
     #[test]
-    fn test_bus_factor_with_authors() {
+    fn test_significant_contributors_with_authors() {
         let mut authors = HashMap::new();
         authors.insert(
             "Alice".to_string(),
@@ -309,7 +319,7 @@ mod tests {
             boundary_lines: 0,
         };
 
-        assert_eq!(info.bus_factor(), 2); // Alice and Bob have >5%
+        assert_eq!(info.significant_contributors(), 2); // Alice and Bob have >5%
     }
 
     #[test]

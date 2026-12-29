@@ -84,6 +84,10 @@ fn index_tables(language: Language) -> Vec<(&'static str, Vec<&'static str>)> {
 fn tables(language: Language) -> Vec<(&'static str, Vec<&'static str>)> {
     let mut tables = analyzer_tables(language);
     tables.extend(index_tables(language));
+    #[cfg(feature = "mutation")]
+    tables.extend(crate::analyzers::mutation::operators::node_kind_tables(
+        language,
+    ));
     tables
 }
 

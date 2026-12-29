@@ -13,10 +13,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::process::Command as AsyncCommand;
-use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
-use crate::core::Result;
+use crate::core::{Error, Result};
 
 use super::mutant::{MutantStatus, MutationResult};
 use super::safety::MutationGuard;
@@ -65,10 +64,19 @@ pub type ProgressCallback = Box<dyn Fn(ProgressUpdate) + Send + Sync>;
 pub struct ExecutorConfig {
     /// Test command to run.
     pub test_command: String,
+    /// Command that compiles the code before the test command. If it fails for
+    /// a mutant, the mutant is a build error.
+    pub build_command: Option<String>,
     /// Timeout in seconds for each test run.
     pub timeout_secs: u64,
+    /// The longest time for a build command. Without a value there is no limit.
+    build_timeout: Option<Duration>,
     /// Working directory for test execution.
     pub working_dir: Option<std::path::PathBuf>,
+    /// The working directories of the parallel workers, one for each worker.
+    /// Without a value, one worker uses `working_dir`: two mutants must not be
+    /// in one directory at the same time.
+    pub working_dirs: Vec<PathBuf>,
     /// Whether to capture test output.
     pub capture_output: bool,
     /// Number of parallel workers (0 = num_cpus).
@@ -83,8 +91,10 @@ impl std::fmt::Debug for ExecutorConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ExecutorConfig")
             .field("test_command", &self.test_command)
+            .field("build_command", &self.build_command)
             .field("timeout_secs", &self.timeout_secs)
             .field("working_dir", &self.working_dir)
+            .field("working_dirs", &self.working_dirs)
             .field("capture_output", &self.capture_output)
             .field("jobs", &self.jobs)
             .field("progress_callback", &self.progress_callback.is_some())
@@ -96,8 +106,11 @@ impl Default for ExecutorConfig {
     fn default() -> Self {
         Self {
             test_command: "cargo test".to_string(),
+            build_command: None,
             timeout_secs: 30,
+            build_timeout: None,
             working_dir: None,
+            working_dirs: Vec::new(),
             capture_output: false,
             jobs: 0,
             run_id: 0,
@@ -140,6 +153,31 @@ impl ExecutorConfig {
     pub fn working_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
         self.working_dir = Some(dir.into());
         self
+    }
+
+    /// Set the working directory of each parallel worker.
+    pub fn working_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.working_dirs = dirs;
+        self
+    }
+
+    /// Set the build command.
+    pub fn build_command(mut self, command: Option<String>) -> Self {
+        self.build_command = command;
+        self
+    }
+
+    /// The configuration of each worker. The number of workers is the number
+    /// of jobs, but not more than the number of working directories.
+    fn workers(&self) -> Vec<Self> {
+        if self.working_dirs.is_empty() {
+            return vec![self.clone()];
+        }
+        self.working_dirs
+            .iter()
+            .take(self.effective_jobs())
+            .map(|dir| self.clone().working_dir(dir))
+            .collect()
     }
 
     /// Enable output capture.
@@ -269,13 +307,12 @@ pub enum ExecutionResult {
 
 /// Async executor for parallel mutation testing.
 ///
-/// This executor runs mutants in parallel using a configurable worker pool,
-/// with file-level locking to ensure only one mutant per file at a time.
+/// This executor runs mutants in parallel using a configurable worker pool.
+/// Each worker has its own working directory, and thus tests one mutant at a
+/// time.
 pub struct AsyncMutantExecutor {
     config: ExecutorConfig,
-    /// Semaphore to limit concurrency.
-    semaphore: Arc<Semaphore>,
-    /// File lock manager for per-file synchronization.
+    /// File lock manager for the callers of `execute_mutant`.
     file_locks: Arc<FileLockManager>,
     /// Shutdown flag for graceful termination.
     shutdown: Arc<AtomicBool>,
@@ -284,18 +321,53 @@ pub struct AsyncMutantExecutor {
 impl AsyncMutantExecutor {
     /// Create a new async executor with the given configuration.
     pub fn new(config: ExecutorConfig) -> Self {
-        let permits = config.effective_jobs();
         Self {
             config,
-            semaphore: Arc::new(Semaphore::new(permits)),
             file_locks: Arc::new(FileLockManager::new()),
             shutdown: Arc::new(AtomicBool::new(false)),
         }
     }
 
+    /// Run the build command and the test command in each working directory,
+    /// without a mutant and without a time limit. If a command fails there, it
+    /// also fails for each mutant, and the results have no meaning: an error.
+    pub async fn check_clean_code(mut self) -> Result<Self> {
+        let mut handles = Vec::new();
+        for worker in self.config.workers() {
+            handles.push(tokio::spawn(async move { clean_run(&worker).await }));
+        }
+        let mut longest_build = Duration::ZERO;
+        let mut longest_test = Duration::ZERO;
+        for handle in handles {
+            let (build, test) = handle
+                .await
+                .map_err(|error| Error::analysis(format!("The clean run stopped: {error}")))??;
+            longest_build = longest_build.max(build);
+            longest_test = longest_test.max(test);
+        }
+
+        let limit = Duration::from_secs(self.config.timeout_secs);
+        if longest_test >= limit {
+            let message = format!(
+                "The tests need {:.1} s without a mutant, and the timeout is {} s",
+                longest_test.as_secs_f64(),
+                self.config.timeout_secs
+            );
+            // Without a build command, this time can include a build that the
+            // tests of a mutant do not need again.
+            if self.config.build_command.is_some() {
+                return Err(Error::analysis(format!(
+                    "{message}. Increase the value of --timeout."
+                )));
+            }
+            eprintln!("Warning: {message}. A mutant can get the status timeout.");
+        }
+        // The clean run compiles all the code. A mutant cannot need much more.
+        self.config.build_timeout = Some(limit.max(longest_build * 2));
+        Ok(self)
+    }
+
     /// Execute tests against multiple mutants in parallel.
-    ///
-    /// Mutants for the same file are serialized to prevent conflicts.
     pub async fn execute_mutants(
         &self,
         mutants: &[Mutant],
@@ -316,16 +388,12 @@ impl AsyncMutantExecutor {
 
         // Spawn worker tasks
         let mut handles = Vec::new();
-        let num_workers = self.config.effective_jobs();
 
-        for _ in 0..num_workers {
-            let semaphore = Arc::clone(&self.semaphore);
-            let file_locks = Arc::clone(&self.file_locks);
+        for config in self.config.workers() {
             let shutdown = Arc::clone(&self.shutdown);
             let queue = Arc::clone(&queue);
             let results = Arc::clone(&results);
             let progress = Arc::clone(&progress);
-            let config = self.config.clone();
 
             let handle = tokio::spawn(async move {
                 while !shutdown.load(Ordering::Relaxed) {
@@ -334,13 +402,6 @@ impl AsyncMutantExecutor {
                         Some(item) => item,
                         None => break,
                     };
-
-                    // Acquire global concurrency permit
-                    let _permit = semaphore.acquire().await.ok();
-
-                    // Acquire file-specific lock
-                    let file_lock = file_locks.get_lock(&item.mutant.file_path);
-                    let _file_permit = file_lock.acquire().await.ok();
 
                     // Execute the mutant
                     let result = execute_mutant_async(&item.mutant, &item.source, &config).await;
@@ -367,7 +428,9 @@ impl AsyncMutantExecutor {
 
         // Wait for all workers to complete
         for handle in handles {
-            let _ = handle.await;
+            handle
+                .await
+                .map_err(|error| Error::analysis(format!("A mutation worker stopped: {error}")))?;
         }
 
         let mutex = Arc::try_unwrap(results)
@@ -432,8 +495,13 @@ async fn execute_mutant_async(
         return MutationResult::new(mutant.clone(), MutantStatus::BuildError, 0);
     }
 
-    // Run tests asynchronously
-    let status = run_tests_async(config).await;
+    // Run tests asynchronously. A mutant that does not compile tells nothing
+    // about the tests.
+    let status = if run_build_async(config).await {
+        run_tests_async(config).await
+    } else {
+        MutantStatus::BuildError
+    };
     let duration_ms = start.elapsed().as_millis() as u64;
 
     // Restore original file
@@ -442,15 +510,69 @@ async fn execute_mutant_async(
     MutationResult::new(mutant.clone(), status, duration_ms)
 }
 
+/// Run the build command and the test command on the code without a mutant.
+/// The result is the time of each one.
+async fn clean_run(config: &ExecutorConfig) -> Result<(Duration, Duration)> {
+    let mut times = [Duration::ZERO; 2];
+    let commands = [config.build_command.as_ref(), Some(&config.test_command)];
+    for (command, time) in commands.into_iter().zip(&mut times) {
+        let Some(command) = command else { continue };
+        let output = tempfile::NamedTempFile::new().map_err(Error::Io)?;
+        let start = Instant::now();
+        let status = run_command_async(command, config, None, Some(output.as_file())).await;
+        *time = start.elapsed();
+        if status != ExecutionResult::Success {
+            let text = fs::read(output.path()).unwrap_or_default();
+            return Err(Error::analysis(format!(
+                "`{command}` fails without a mutant, thus the mutation run did not start. The command runs in a copy of the checkout. The end of its output:\n{}",
+                last_lines(&String::from_utf8_lossy(&text))
+            )));
+        }
+    }
+    let [build, test] = times;
+    Ok((build, test))
+}
+
+/// The last 20 lines of a text.
+fn last_lines(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(20)..].join("\n")
+}
+
+/// Run the build command, if there is one. The result is `false` if the code
+/// does not compile, or if the build does not stop in time.
+async fn run_build_async(config: &ExecutorConfig) -> bool {
+    let Some(command) = &config.build_command else {
+        return true;
+    };
+    run_command_async(command, config, config.build_timeout, None).await == ExecutionResult::Success
+}
+
 /// Run tests asynchronously with timeout.
 async fn run_tests_async(config: &ExecutorConfig) -> MutantStatus {
+    let limit = Duration::from_secs(config.timeout_secs);
+    match run_command_async(&config.test_command, config, Some(limit), None).await {
+        ExecutionResult::Success => MutantStatus::Survived,
+        ExecutionResult::Failed => MutantStatus::Killed,
+        ExecutionResult::Timeout => MutantStatus::Timeout,
+        ExecutionResult::Error => MutantStatus::BuildError,
+    }
+}
+
+/// Run a shell command in the working directory. `output` gets its output.
+async fn run_command_async(
+    command: &str,
+    config: &ExecutorConfig,
+    limit: Option<Duration>,
+    output: Option<&fs::File>,
+) -> ExecutionResult {
     let mut cmd = if cfg!(windows) {
         let mut c = AsyncCommand::new("cmd");
-        c.args(["/C", &config.test_command]);
+        c.args(["/C", command]);
         c
     } else {
         let mut c = AsyncCommand::new("sh");
-        c.args(["-c", &config.test_command]);
+        c.args(["-c", command]);
         c
     };
 
@@ -458,18 +580,18 @@ async fn run_tests_async(config: &ExecutorConfig) -> MutantStatus {
         cmd.current_dir(dir);
     }
 
-    cmd.stdout(Stdio::null());
-    cmd.stderr(Stdio::null());
+    let stream = || output.and_then(|file| file.try_clone().ok());
+    cmd.stdin(Stdio::null());
+    cmd.stdout(stream().map_or_else(Stdio::null, Stdio::from));
+    cmd.stderr(stream().map_or_else(Stdio::null, Stdio::from));
     #[cfg(unix)]
     cmd.process_group(0);
-
-    let timeout_duration = Duration::from_secs(config.timeout_secs);
 
     #[cfg(unix)]
     let (mut child, mut group) =
         match super::safety::ProcessGroup::spawn(|| cmd.spawn(), |child| child.id()) {
             Ok(spawned) => spawned,
-            Err(_) => return MutantStatus::BuildError,
+            Err(_) => return ExecutionResult::Error,
         };
     // `_tree` stops the descendants of the test command when it drops, at
     // the end of this function: before the caller restores the file.
@@ -477,23 +599,22 @@ async fn run_tests_async(config: &ExecutorConfig) -> MutantStatus {
     let (mut child, _tree) =
         match super::safety::ProcessTree::spawn(|| cmd.spawn(), |child| child.id()) {
             Ok(spawned) => spawned,
-            Err(_) => return MutantStatus::BuildError,
+            Err(_) => return ExecutionResult::Error,
         };
     #[cfg(not(any(unix, windows)))]
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(_) => return MutantStatus::BuildError,
+        Err(_) => return ExecutionResult::Error,
     };
 
-    let status = match timeout(timeout_duration, child.wait()).await {
-        Ok(Ok(status)) => {
-            if status.success() {
-                MutantStatus::Survived
-            } else {
-                MutantStatus::Killed
-            }
-        }
-        Ok(Err(_)) => MutantStatus::BuildError,
+    let waited = match limit {
+        Some(limit) => timeout(limit, child.wait()).await,
+        None => Ok(child.wait().await),
+    };
+    let status = match waited {
+        Ok(Ok(status)) if status.success() => ExecutionResult::Success,
+        Ok(Ok(_)) => ExecutionResult::Failed,
+        Ok(Err(_)) => ExecutionResult::Error,
         Err(_) => {
             // Kill the group before the wait call, while the leader still
             // holds the group id.
@@ -502,7 +623,7 @@ async fn run_tests_async(config: &ExecutorConfig) -> MutantStatus {
                 group.kill();
             }
             let _ = child.kill().await;
-            MutantStatus::Timeout
+            ExecutionResult::Timeout
         }
     };
 
@@ -652,6 +773,22 @@ pub fn detect_test_command(path: &Path) -> Option<String> {
     }
 
     None
+}
+
+/// Detect the command that compiles the code and the tests of a project. A
+/// language without a compiler has no command. The order of the projects is the
+/// order of `detect_test_command`.
+pub fn detect_build_command(path: &Path) -> Option<String> {
+    let command = match detect_test_command(path)?.as_str() {
+        "cargo test" => "cargo test --no-run",
+        // `-run` selects no test, thus the command only compiles.
+        "go test ./..." => "go test -run \"^$\" ./...",
+        "mvn test" => "mvn test-compile",
+        "./gradlew test" => "./gradlew testClasses",
+        "dotnet test" => "dotnet build",
+        _ => return None,
+    };
+    Some(command.to_string())
 }
 
 /// Check if a directory contains any file with the given extension.
@@ -1115,6 +1252,130 @@ mod tests {
             .unwrap();
 
         assert_eq!(result.status, MutantStatus::Timeout);
+    }
+
+    /// Each worker has a copy with the files `a.txt` and `b.txt`. The test
+    /// command fails if the two files have a mutant at the same time.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_a_tree_has_one_mutant_at_a_time() {
+        for (trees, jobs) in [(1, 4), (3, 4)] {
+            let directories: Vec<TempDir> = (0..trees).map(|_| TempDir::new().unwrap()).collect();
+            for directory in &directories {
+                fs::write(directory.path().join("a.txt"), "1").unwrap();
+                fs::write(directory.path().join("b.txt"), "1").unwrap();
+            }
+            let mutants: Vec<Mutant> = (0..12)
+                .map(|number| {
+                    let file = ["a.txt", "b.txt"][number % 2];
+                    Mutant::new(number.to_string(), file, "CRR", 1, 1, "1", "0", "", (0, 1))
+                })
+                .collect();
+            let sources = ["a.txt", "b.txt"]
+                .map(|name| (PathBuf::from(name), b"1".to_vec()))
+                .into();
+            let config =
+                ExecutorConfig::with_command("sleep 0.02; [ \"$(cat a.txt b.txt)\" != 00 ]")
+                    .jobs(jobs)
+                    .working_dirs(
+                        directories
+                            .iter()
+                            .map(|directory| directory.path().to_path_buf())
+                            .collect(),
+                    );
+
+            let results = AsyncMutantExecutor::new(config)
+                .execute_mutants(&mutants, &sources)
+                .await
+                .unwrap();
+
+            assert_eq!(results.len(), 12);
+            assert!(results
+                .iter()
+                .all(|result| result.status == MutantStatus::Survived));
+        }
+    }
+
+    #[test]
+    fn test_the_number_of_workers() {
+        let trees = |count: usize| vec![PathBuf::from("x"); count];
+        let workers = |jobs: usize, directories: Vec<PathBuf>| {
+            ExecutorConfig::with_command("true")
+                .jobs(jobs)
+                .working_dirs(directories)
+                .workers()
+                .len()
+        };
+        assert_eq!(workers(8, Vec::new()), 1);
+        assert_eq!(workers(8, trees(3)), 3);
+        assert_eq!(workers(2, trees(3)), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_a_command_that_fails_without_a_mutant_stops_the_run() {
+        let directory = TempDir::new().unwrap();
+        let config = || ExecutorConfig::with_command("true").working_dir(directory.path());
+
+        let mut failing_test = config();
+        failing_test.test_command = "echo the reason; echo more >&2; false".to_string();
+        let error = AsyncMutantExecutor::new(failing_test)
+            .check_clean_code()
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("the reason\nmore"), "{error}");
+
+        let failing_build = config().build_command(Some("exit 3".to_string()));
+        assert!(AsyncMutantExecutor::new(failing_build)
+            .check_clean_code()
+            .await
+            .is_err());
+        assert!(AsyncMutantExecutor::new(config())
+            .check_clean_code()
+            .await
+            .is_ok());
+    }
+
+    /// The time of the clean run tells that each mutant would get a timeout.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_tests_that_are_slower_than_the_timeout_stop_the_run() {
+        let config = ExecutorConfig::with_command("sleep 1.1").timeout(1);
+        let with_build = config.clone().build_command(Some("true".to_string()));
+
+        let error = AsyncMutantExecutor::new(with_build)
+            .check_clean_code()
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("--timeout"), "{error}");
+        assert!(AsyncMutantExecutor::new(config)
+            .check_clean_code()
+            .await
+            .is_ok());
+    }
+
+    #[test]
+    fn test_detect_build_command() {
+        for (file, command) in [
+            ("Cargo.toml", Some("cargo test --no-run")),
+            ("go.mod", Some("go test -run \"^$\" ./...")),
+            ("pom.xml", Some("mvn test-compile")),
+            ("build.gradle", Some("./gradlew testClasses")),
+            ("App.csproj", Some("dotnet build")),
+            ("pyproject.toml", None),
+            ("package.json", None),
+        ] {
+            let directory = TempDir::new().unwrap();
+            fs::write(directory.path().join(file), "{}").unwrap();
+            assert_eq!(
+                detect_build_command(directory.path()).as_deref(),
+                command,
+                "{file}"
+            );
+        }
     }
 
     #[tokio::test]

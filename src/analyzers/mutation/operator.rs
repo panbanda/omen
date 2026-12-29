@@ -1,6 +1,6 @@
 //! Mutation operator trait and registry.
 
-use crate::core::Language;
+use crate::core::{Error, Language, Result};
 use crate::parser::ParseResult;
 
 use super::Mutant;
@@ -62,6 +62,44 @@ impl OperatorRegistry {
             .filter(|op| names.contains(&op.name()))
             .map(|op| op.as_ref())
             .collect()
+    }
+
+    /// The operators of the registry, for a generator.
+    pub fn into_operators(self) -> Vec<Box<dyn MutationOperator>> {
+        self.operators
+    }
+
+    /// The operators with these names, in the order of the registry. A name
+    /// can have upper case and lower case letters. A name that no operator
+    /// has is an error, because a run without the operator gives a score that
+    /// does not answer the question.
+    pub fn select(self, names: &[String]) -> Result<Vec<Box<dyn MutationOperator>>> {
+        let known: Vec<&str> = self.operators.iter().map(|op| op.name()).collect();
+        let unknown: Vec<&str> = names
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !known.iter().any(|known| known.eq_ignore_ascii_case(name)))
+            .collect();
+        if !unknown.is_empty() {
+            return Err(Error::InvalidArgument(format!(
+                "unknown mutation operator: {}. The operators are: {}",
+                unknown
+                    .iter()
+                    .map(|name| format!("`{name}`"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                known.join(", ")
+            )));
+        }
+        Ok(self
+            .operators
+            .into_iter()
+            .filter(|op| {
+                names
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(op.name()))
+            })
+            .collect())
     }
 
     /// Get operators that support the given language.
@@ -148,6 +186,32 @@ mod tests {
 
         let ops = registry.get_by_names(&["NONEXISTENT"]);
         assert!(ops.is_empty());
+    }
+
+    #[test]
+    fn test_operator_registry_select_ignores_case_and_keeps_the_registry_order() {
+        let mut registry = OperatorRegistry::new();
+        registry.register(Box::new(TestOperator));
+        registry.register(Box::new(RustOnlyOperator));
+
+        let names = ["rust".to_string(), "Test".to_string()];
+        let selected = registry.select(&names).unwrap();
+
+        let names: Vec<&str> = selected.iter().map(|op| op.name()).collect();
+        assert_eq!(names, ["TEST", "RUST"]);
+    }
+
+    #[test]
+    fn test_operator_registry_select_refuses_an_unknown_name() {
+        let mut registry = OperatorRegistry::new();
+        registry.register(Box::new(TestOperator));
+        registry.register(Box::new(RustOnlyOperator));
+
+        let names = ["TEST".to_string(), "NOPE".to_string()];
+        let error = registry.select(&names).err().unwrap().to_string();
+
+        assert!(error.contains("`NOPE`"), "{error}");
+        assert!(error.contains("TEST, RUST"), "{error}");
     }
 
     #[test]

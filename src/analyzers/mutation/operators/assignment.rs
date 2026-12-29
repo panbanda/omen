@@ -33,7 +33,6 @@ impl MutationOperator for AssignmentOperator {
 
     fn generate_mutants(&self, result: &ParseResult, mutant_id_prefix: &str) -> Vec<Mutant> {
         let assignment_types = get_assignment_expression_types(result.language);
-        let lang = result.language;
         let mut counter = 0;
         walk_and_collect_mutants(result, |node| {
             let kind = node.kind();
@@ -60,29 +59,6 @@ impl MutationOperator for AssignmentOperator {
                         }
                     }
                 }
-            } else if is_compound_assignment_statement(kind, lang) {
-                if let Some(replacements) = get_replacement_for_node_kind(kind) {
-                    if let Ok(node_text) = node.utf8_text(&result.source) {
-                        for (op, replacement) in replacements {
-                            if node_text.contains(op) {
-                                counter += 1;
-                                let id = format!("{}-{}", mutant_id_prefix, counter);
-                                let start = node.start_position();
-                                mutants.push(Mutant::new(
-                                    id,
-                                    result.path.clone(),
-                                    self.name(),
-                                    (start.row + 1) as u32,
-                                    (start.column + 1) as u32,
-                                    op,
-                                    replacement,
-                                    format!("Replace {} with {}", op, replacement),
-                                    find_operator_byte_range(&result.source, node.start_byte(), op),
-                                ));
-                            }
-                        }
-                    }
-                }
             }
 
             mutants
@@ -95,31 +71,21 @@ impl MutationOperator for AssignmentOperator {
 }
 
 /// Get node types for assignment expressions.
-fn get_assignment_expression_types(lang: Language) -> &'static [&'static str] {
+pub(super) fn get_assignment_expression_types(lang: Language) -> &'static [&'static str] {
     match lang {
-        Language::Rust => &["compound_assignment_expr", "assignment_expression"],
+        Language::Rust => &["compound_assignment_expr"],
         Language::Go => &["assignment_statement"],
         Language::Python => &["augmented_assignment"],
         Language::TypeScript | Language::JavaScript | Language::Tsx | Language::Jsx => {
-            &["augmented_assignment_expression", "assignment_expression"]
+            &["augmented_assignment_expression"]
         }
         Language::Java | Language::CSharp => &["assignment_expression"],
         Language::C | Language::Cpp => &["assignment_expression"],
         Language::Ruby => &["operator_assignment"],
         Language::Php => &["augmented_assignment_expression"],
-        Language::Bash => &["assignment"],
+        // `x+=1` has no opposite form in Bash. `(( x += 1 ))` has one.
+        Language::Bash => &["binary_expression"],
     }
-}
-
-/// Check if a node kind is a compound assignment statement.
-fn is_compound_assignment_statement(kind: &str, _lang: Language) -> bool {
-    matches!(
-        kind,
-        "compound_assignment_expr"
-            | "augmented_assignment"
-            | "augmented_assignment_expression"
-            | "operator_assignment"
-    )
 }
 
 /// Check if a node kind is a compound assignment operator.
@@ -144,36 +110,6 @@ fn get_assignment_replacements(op: &str) -> Vec<String> {
         ">>=" => vec!["<<=".to_string()],
         "%=" => vec!["*=".to_string()],
         _ => vec![],
-    }
-}
-
-/// Get replacement pairs for compound assignment node kinds.
-fn get_replacement_for_node_kind(kind: &str) -> Option<Vec<(&'static str, &'static str)>> {
-    match kind {
-        "compound_assignment_expr" | "augmented_assignment" | "augmented_assignment_expression" => {
-            Some(vec![
-                ("+=", "-="),
-                ("-=", "+="),
-                ("*=", "/="),
-                ("/=", "*="),
-                ("&=", "|="),
-                ("|=", "&="),
-            ])
-        }
-        _ => None,
-    }
-}
-
-/// Find the byte range of an operator within a source slice.
-fn find_operator_byte_range(source: &[u8], start: usize, op: &str) -> (usize, usize) {
-    let op_bytes = op.as_bytes();
-    if let Some(pos) = source[start..]
-        .windows(op_bytes.len())
-        .position(|w| w == op_bytes)
-    {
-        (start + pos, start + pos + op_bytes.len())
-    } else {
-        (start, start + op.len())
     }
 }
 
@@ -361,13 +297,6 @@ mod tests {
 
         assert!(plus_count > 0, "Expected at least one += mutation");
         assert!(mul_count > 0, "Expected at least one *= mutation");
-    }
-
-    #[test]
-    fn test_find_operator_byte_range() {
-        let source = b"x += 1";
-        let range = find_operator_byte_range(source, 0, "+=");
-        assert_eq!(range, (2, 4));
     }
 
     #[test]

@@ -41,12 +41,17 @@ pub fn changed_files(directory: &Path, base: &str, target: Option<&str>) -> Resu
         )));
     }
 
-    Ok(output
-        .stdout
+    Ok(paths_from_git(&output.stdout))
+}
+
+/// The paths in the output of a git command with `-z`, which puts a zero byte
+/// after each path.
+pub(crate) fn paths_from_git(output: &[u8]) -> Vec<PathBuf> {
+    output
         .split(|byte| *byte == 0)
         .filter(|name| !name.is_empty())
         .map(path_from_git)
-        .collect())
+        .collect()
 }
 
 /// A path that git writes with `-z`: the bytes of the name, without a change.

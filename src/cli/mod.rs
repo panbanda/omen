@@ -768,17 +768,27 @@ pub struct MutationArgs {
     #[command(flatten)]
     pub common: AnalyzerArgs,
 
-    /// Test command to run (auto-detected if omitted)
+    /// Test command to run (auto-detected if omitted). The global option
+    /// --jobs gives the number of parallel workers. The default is 1
     #[arg(long)]
     pub test_command: Option<String>,
 
-    /// Timeout per mutant in seconds
+    /// Command that compiles the code before the tests of each mutant. If it
+    /// fails, the mutant is a build error and has no effect on the score. If
+    /// you give no test command, omen detects both commands
+    #[arg(long)]
+    pub build_command: Option<String>,
+
+    /// Timeout of the test command in seconds
     #[arg(long, default_value = "30")]
     pub timeout: u64,
 
-    /// Mutation operators to use (comma-separated: CRR,ROR,AOR)
-    #[arg(long, default_value = "CRR,ROR,AOR")]
-    pub operators: String,
+    /// Mutation operators to use (comma-separated). They replace the operators
+    /// of the mode. The names are CRR, ROR, AOR, COR, UOR, BVO, BOR, ASR, SDL,
+    /// RVR, RustOption, RustResult, RustBorrow, GER, GNR, TER, TOR, PIR, PCR,
+    /// RNR, and RSM.
+    #[arg(long, value_delimiter = ',', num_args = 1)]
+    pub operators: Vec<String>,
 
     #[command(flatten)]
     pub gate: GateArgs,
@@ -791,19 +801,27 @@ pub struct MutationArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Path to coverage JSON file
-    #[arg(long)]
+    /// Coverage report. Only a mutant on a line that ran is tested. The formats
+    /// are llvm-cov JSON, Istanbul JSON, coverage.py JSON, and a Go cover profile
+    #[arg(long, value_name = "FILE")]
     pub coverage: Option<PathBuf>,
 
-    /// Only test mutants in changed files (incremental mode)
+    /// Only test mutants in files that changed since the merge base of HEAD
+    /// and the default branch
     #[arg(long)]
     pub incremental: bool,
 
-    /// Skip likely-equivalent mutants
+    /// Reference to compare with in place of the default branch
+    #[arg(long, value_name = "REF", requires = "incremental")]
+    pub base_ref: Option<String>,
+
+    /// Do not test the mutants in log calls and in code that does not run.
+    /// This is an estimate: a test can kill such a mutant
     #[arg(long)]
     pub skip_equivalent: bool,
 
-    /// Mutation mode: all, fast, thorough
+    /// The operators of the run: all (CRR, ROR, AOR), fast (ROR, AOR), or
+    /// thorough (each operator)
     #[arg(long, value_enum, default_value = "all")]
     pub mode: MutationMode,
 
@@ -832,11 +850,11 @@ pub struct MutationArgs {
 #[derive(Clone, Copy, Debug, ValueEnum)]
 #[cfg(feature = "mutation")]
 pub enum MutationMode {
-    /// All operators, all mutants
+    /// The default operators: CRR, ROR, and AOR
     All,
-    /// Skip equivalent, limit per-location
+    /// ROR and AOR
     Fast,
-    /// All + language-specific operators
+    /// Each operator, also the operators for one language
     Thorough,
 }
 
@@ -1917,7 +1935,8 @@ mod tests {
     fn test_mutation_defaults() {
         let args = parse_mutation_args(&["omen", "mutation"]);
         assert_eq!(args.timeout, 30);
-        assert_eq!(args.operators, "CRR,ROR,AOR");
+        // The mode selects the operators.
+        assert!(args.operators.is_empty());
         assert!((args.min_score - 0.8).abs() < 0.001);
         assert!(!args.dry_run);
         assert!(args.coverage.is_none());
@@ -1955,7 +1974,7 @@ mod tests {
     fn test_mutation_operators() {
         assert_eq!(
             parse_mutation_args(&["omen", "mutation", "--operators", "CRR,ROR"]).operators,
-            "CRR,ROR"
+            ["CRR", "ROR"]
         );
     }
 

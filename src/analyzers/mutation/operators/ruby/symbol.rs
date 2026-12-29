@@ -4,7 +4,6 @@
 //! - `:symbol` -> `"symbol"` (symbol to string)
 //! - `{ |x| ... }` -> `{ }` (empty block)
 //! - `do |x| ... end` -> `do end` (empty do block)
-//! - `&:method` -> `{ |x| x }` (proc shorthand expansion)
 //!
 //! Kill probability estimate: ~65-75%
 
@@ -32,7 +31,7 @@ impl MutationOperator for RubySymbolOperator {
     fn generate_mutants(&self, result: &ParseResult, mutant_id_prefix: &str) -> Vec<Mutant> {
         let mut counter = 0;
         walk_and_collect_mutants(result, |node| match node.kind() {
-            "symbol" | "simple_symbol" => self
+            "simple_symbol" => self
                 .mutate_symbol(&node, result, mutant_id_prefix, &mut counter)
                 .map(|m| vec![m])
                 .unwrap_or_default(),
@@ -95,11 +94,11 @@ impl RubySymbolOperator {
         let node_text = node.utf8_text(&result.source).ok()?;
 
         // Skip already empty blocks
-        if node_text.trim() == "{}" || node_text.trim() == "do end" {
+        if node.named_child_count() == 0 {
             return None;
         }
 
-        let replacement = if node_text.contains("do") {
+        let replacement = if node.kind() == "do_block" {
             "do end".to_string()
         } else {
             "{ }".to_string()
