@@ -33,7 +33,10 @@ pub fn get_decision_node_types(lang: Language) -> &'static [&'static str] {
             "elif_clause",
             "except_clause",
             "case_clause",
-            "comprehension",
+            // Each `for` and each `if` of a comprehension. The guard of a
+            // `case` is also an `if_clause`, see `is_guard_of_case`.
+            "for_in_clause",
+            "if_clause",
             "conditional_expression",
         ],
         Language::TypeScript | Language::JavaScript | Language::Tsx | Language::Jsx => &[
@@ -74,14 +77,17 @@ pub fn get_decision_node_types(lang: Language) -> &'static [&'static str] {
             "do_statement",
             "case_statement",
             "conditional_expression",
+            "seh_except_clause",
         ],
         Language::Cpp => &[
             "if_statement",
             "for_statement",
+            "for_range_loop",
             "while_statement",
             "do_statement",
             "case_statement",
             "catch_clause",
+            "seh_except_clause",
             "conditional_expression",
         ],
         Language::Ruby => &[
@@ -95,6 +101,11 @@ pub fn get_decision_node_types(lang: Language) -> &'static [&'static str] {
             "rescue",
             "elsif",
             "conditional",
+            "if_modifier",
+            "unless_modifier",
+            "while_modifier",
+            "until_modifier",
+            "rescue_modifier",
         ],
         Language::Php => &[
             "if_statement",
@@ -111,6 +122,7 @@ pub fn get_decision_node_types(lang: Language) -> &'static [&'static str] {
         Language::Bash => &[
             "if_statement",
             "for_statement",
+            "c_style_for_statement",
             "while_statement",
             "case_item",
             "elif_clause",
@@ -218,6 +230,11 @@ pub fn get_nesting_node_types(lang: Language) -> &'static [&'static str] {
             "case_match",
             "rescue",
             "conditional",
+            "if_modifier",
+            "unless_modifier",
+            "while_modifier",
+            "until_modifier",
+            "rescue_modifier",
         ],
         Language::Go => &[
             "if_statement",
@@ -279,14 +296,17 @@ pub fn get_nesting_node_types(lang: Language) -> &'static [&'static str] {
             "do_statement",
             "switch_statement",
             "conditional_expression",
+            "seh_except_clause",
         ],
         Language::Cpp => &[
             "if_statement",
             "for_statement",
+            "for_range_loop",
             "while_statement",
             "do_statement",
             "switch_statement",
             "catch_clause",
+            "seh_except_clause",
             "conditional_expression",
         ],
         Language::Php => &[
@@ -303,6 +323,7 @@ pub fn get_nesting_node_types(lang: Language) -> &'static [&'static str] {
         Language::Bash => &[
             "if_statement",
             "for_statement",
+            "c_style_for_statement",
             "while_statement",
             "case_statement",
             "ternary_expression",
@@ -342,24 +363,18 @@ pub fn get_flat_node_types(lang: Language) -> &'static [&'static str] {
             "else_if_clause",
             "break_statement",
             "continue_statement",
+            "goto_statement",
         ],
         Language::Bash => &["elif_clause", "else_clause"],
     }
 }
 
 /// Get node kinds that introduce a nested function-like scope: named nested
-/// functions/methods, closures, lambdas, arrow functions, and (for Ruby)
-/// blocks.
+/// functions/methods, closures, lambdas, and arrow functions.
 ///
-/// Used to bound per-function complexity analysis: when walking a function's
-/// body to count decision points, cognitive complexity, or nesting depth,
-/// traversal must stop upon entering one of these node kinds so a nested
-/// function's own control flow is attributed to itself, not to the enclosing
-/// function. This list is intentionally broader than
-/// `parser::get_function_node_types` (which drives what gets reported as its
-/// own top-level function entry) -- it also covers scopes such as JS
-/// `function_expression` and Ruby blocks that create a new scope but are not
-/// independently reported.
+/// The task context stops at these scopes when it reads the uses of one
+/// function. The complexity analysis does not use this list: it reads
+/// `parser::is_function_node` and `parser::is_anonymous_function`.
 pub fn get_nested_scope_node_types(lang: Language) -> &'static [&'static str] {
     match lang {
         Language::Go => &["func_literal"],
@@ -454,6 +469,53 @@ pub fn get_boolean_expression_types(lang: Language) -> &'static [&'static str] {
         Language::Python => &["boolean_operator"],
         _ => get_binary_expression_types(lang),
     }
+}
+
+/// Get node types for the expressions whose `&&`, `||`, `and`, or `or` tokens
+/// are decision points. The complexity counts the tokens, because a Rust
+/// `let_chain` has one node for `a && b && c`.
+///
+/// A Bash `list` is `a && b` or `a || b` for two commands: the second command
+/// runs only for one result of the first.
+pub fn get_logical_expression_types(lang: Language) -> &'static [&'static str] {
+    match lang {
+        Language::Rust => &["binary_expression", "let_chain"],
+        Language::Bash => &["binary_expression", "list"],
+        _ => get_boolean_expression_types(lang),
+    }
+}
+
+/// Get node types for the parts of a function that the compiler evaluates: an
+/// annotation or an attribute, and the C++ `noexcept(...)`, `requires`, and
+/// `static_assert`. An operator in them is not a decision of the function.
+pub fn get_constant_node_types(lang: Language) -> &'static [&'static str] {
+    match lang {
+        Language::Java => &["annotation"],
+        Language::CSharp | Language::Php => &["attribute_list"],
+        Language::Cpp => &[
+            "attribute_declaration",
+            "noexcept",
+            "requires_clause",
+            "static_assert_declaration",
+        ],
+        Language::Go
+        | Language::Rust
+        | Language::Python
+        | Language::TypeScript
+        | Language::JavaScript
+        | Language::Tsx
+        | Language::Jsx
+        | Language::C
+        | Language::Ruby
+        | Language::Bash => &[],
+    }
+}
+
+/// Whether the node is the guard of a Python `case`, which has the kind of
+/// the `if` of a comprehension. A guard adds no decision point: the `case`
+/// adds the one of its branch, as a guarded branch of a `switch` does.
+pub fn is_guard_of_case(kind: &str, parent_kind: &str) -> bool {
+    kind == "if_clause" && parent_kind == "case_clause"
 }
 
 /// Get node types for comparison/relational expressions.

@@ -314,6 +314,18 @@ impl CodeIndex {
         Self { files: facts }
     }
 
+    /// Builds the index of one file from its tree. The index has no fact of a
+    /// different file: a name of a different file has no definition here.
+    pub fn of_file(parsed: &crate::parser::ParseResult) -> Self {
+        let file = parsed.path.to_string_lossy().replace('\\', "/");
+        let mut facts = vec![extract_file(parsed, &file)];
+        link_files(&mut facts);
+        let manifests = Manifests::default();
+        resolve_imports(&mut facts, &manifests);
+        resolve_references_with(&mut facts, &manifests);
+        Self { files: facts }
+    }
+
     /// Builds the index of `files` from the file system.
     pub fn from_files(root: &Path, files: &[PathBuf]) -> Self {
         Self::build(

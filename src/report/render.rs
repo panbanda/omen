@@ -11,8 +11,8 @@ use minijinja::value::Serde;
 use minijinja::{context, AutoEscape, Environment, Value};
 use pulldown_cmark::{html, Event, Options, Parser, Tag, TagEnd};
 
-use crate::core::Language;
 use crate::core::Result;
+use crate::core::{is_dot_h, HeaderLanguage, Language};
 use crate::report::types::*;
 
 /// The embedded HTML template (matches Go version exactly).
@@ -1002,9 +1002,14 @@ fn filter_severity(items: Vec<Value>, severities: Vec<String>) -> Vec<Value> {
         .collect()
 }
 
-/// Map a file path to its language display name.
+/// Map a file path to its language display name. The renderer has no source, so
+/// a `.h` file has the two languages that its path permits.
 fn lang_from_path(path: &str) -> String {
-    Language::detect(Path::new(path))
+    let path = Path::new(path);
+    if is_dot_h(path) && HeaderLanguage::of_process() == HeaderLanguage::Auto {
+        return "C/C++".to_string();
+    }
+    Language::detect(path)
         .map(|l: Language| l.display_name().to_string())
         .unwrap_or_default()
 }
@@ -1716,6 +1721,8 @@ mod tests {
         assert_eq!(lang_from_path("app/server.go"), "Go");
         assert_eq!(lang_from_path("lib/utils.py"), "Python");
         assert_eq!(lang_from_path("index.tsx"), "TSX");
+        assert_eq!(lang_from_path("area.h"), "C/C++");
+        assert_eq!(lang_from_path("area.hpp"), "C++");
         assert_eq!(lang_from_path("README.md"), "");
     }
 

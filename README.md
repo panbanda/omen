@@ -45,6 +45,8 @@ There are two types of complexity:
 
 Omen does not measure a file of more than 1 MB, because it is usually generated. `summary.files_over_size_limit` gives the number of these files, and `summary.skipped_files` gives their names.
 
+[docs/COMPLEXITY.md](docs/COMPLEXITY.md) gives the rules for each construct, for a function in a function, and for a closure.
+
 </details>
 
 <details>
@@ -375,15 +377,16 @@ TDG combines multiple metrics into a single score (0-100 scale, higher is better
 
 | Component             | Max Points | What it measures                        |
 | --------------------- | ---------- | --------------------------------------- |
-| Structural Complexity | 20         | Cyclomatic complexity and nesting depth |
-| Semantic Complexity   | 15         | Cognitive complexity                    |
+| Structural Complexity | 20         | Largest cyclomatic value of a function  |
+| Semantic Complexity   | 15         | Largest nesting depth of a function     |
 | Duplication           | 15         | Amount of cloned code                   |
-| Coupling              | 15         | Dependencies on other modules           |
+| Coupling              | 15         | Number of different imported modules    |
 | Hotspot               | 10         | Churn x complexity interaction          |
 | Temporal Coupling     | 10         | Co-change patterns with other files     |
 | Consistency           | 10         | Code style and pattern adherence        |
-| Entropy               | 10         | Pattern entropy and code uniformity     |
-| Documentation         | 5          | Comment coverage                        |
+| Documentation         | 5          | Part of the lines that have a comment   |
+
+The structural complexity loses points above a cyclomatic complexity of 30, the semantic complexity above a nesting depth of 4, and the coupling above 20 modules. The code outside the functions counts as one function. A Python docstring is a comment, and a shebang line is not. A file with a critical defect, such as `eval` of a variable or `.unwrap()` in Rust, has the score 0. Test code has no critical defect.
 
 **Why it matters:** Technical debt is like financial debt - a little is fine, too much kills you. [Cunningham coined the term in 1992](http://c2.com/doc/oopsla92.html), and [Kruchten et al. (2012)](https://ieeexplore.ieee.org/document/6336722) formalized how to measure and manage it. TDG gives you a single number to track over time and compare across files.
 
@@ -1041,7 +1044,9 @@ Omen clones to a temp directory, runs analysis, and cleans up automatically. The
 
 Automatic configuration discovery loads TOML from `omen.toml` and then `.omen/omen.toml` under the directory that `-p` gives. An explicit `--config <PATH>` accepts TOML only. A path that ends in `.yaml`, `.yml`, or `.json` is an error. `OMEN_` environment variables override file values; use a double underscore for nested keys, such as `OMEN_COMPLEXITY__CYCLOMATIC_MAX=25`.
 
-The accepted top-level keys are `exclude`, `include_generated`, `exclude_tests`, `complexity`, `score`, `stubs`, `mutation`, `churn`, `hotspot`, `defect`, `changes`, `satd`, `duplicates`, `feature_flags`, and `security`. Each gated command has a table with a `gate` key. The value is `off`, `warn`, or `error`, and the `--gate` flag overrides it. Each history window is a `since` duration, such as `90d`, `6m`, or `1y`, in the table of the command. Copy [`omen.example.toml`](omen.example.toml) to `omen.toml` or `.omen/omen.toml` and customize it. The file shows each key with its default value. Configuration structs reject unknown keys, including unknown nested keys, so misspellings produce an error instead of being silently ignored. A key that 5.0 removed gives an error that names the new key.
+The accepted top-level keys are `exclude`, `include_generated`, `exclude_tests`, `languages`, `complexity`, `score`, `stubs`, `mutation`, `churn`, `hotspot`, `defect`, `changes`, `satd`, `duplicates`, `feature_flags`, and `security`. Each gated command has a table with a `gate` key. The value is `off`, `warn`, or `error`, and the `--gate` flag overrides it. Each history window is a `since` duration, such as `90d`, `6m`, or `1y`, in the table of the command. Copy [`omen.example.toml`](omen.example.toml) to `omen.toml` or `.omen/omen.toml` and customize it. The file shows each key with its default value. Configuration structs reject unknown keys, including unknown nested keys, so misspellings produce an error instead of being silently ignored. A key that 5.0 removed gives an error that names the new key.
+
+C and C++ share the extension `.h`. A `.h` file that is correct C is C. Each other `.h` file is C++ when it has a construct that C does not have, such as a class, a namespace, a template, or a reference, outside `#ifdef __cplusplus`. Code in `#ifdef __cplusplus` counts only when the file has no other code. If the file has no such construct, it is C. To set the language for each `.h` file, use `h = "c"` or `h = "cpp"` in the `[languages]` table. The default is `h = "auto"`.
 
 See the [migration guide](docs/MIGRATING-5.0.md) for the changes from 4.x to 5.0.
 

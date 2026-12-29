@@ -592,6 +592,7 @@ impl Analyzer {
                     Ok(result) => result,
                     Err(_) => return file_refs,
                 };
+                let language = parse_result.language;
 
                 let root = parse_result.root_node();
                 for query in queries {

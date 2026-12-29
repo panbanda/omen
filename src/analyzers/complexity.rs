@@ -11,6 +11,8 @@
 //!   for nesting. Based on SonarSource's methodology.
 //!   Reference: https://www.sonarsource.com/docs/CognitiveComplexity.pdf
 //!
+//! `docs/COMPLEXITY.md` gives the rules for each language.
+//!
 //! # Example
 //!
 //! ```no_run
@@ -38,12 +40,14 @@ use serde::{Deserialize, Serialize};
 use crate::core::{
     percentile, AnalysisContext, Analyzer as AnalyzerTrait, Error, Language, Result, SourceFile,
 };
-use crate::index::model::Symbol;
+use crate::index::build::CodeIndex;
+use crate::index::model::{ReferenceKind, ResolutionBasis, ResolutionStatus, Symbol};
 use crate::parser::queries::{
-    get_decision_node_types, get_flat_node_types, get_nested_scope_node_types,
-    get_nesting_node_types, get_operator, is_default_branch, is_logical_operator, is_short_ternary,
+    get_boolean_expression_types, get_constant_node_types, get_decision_node_types,
+    get_flat_node_types, get_logical_expression_types, get_nesting_node_types, get_operator,
+    is_default_branch, is_guard_of_case, is_logical_operator, is_short_ternary,
 };
-use crate::parser::{self, ParseResult, Parser};
+use crate::parser::{self, FunctionNode, ParseResult, Parser};
 
 use std::path::Path;
 
@@ -329,7 +333,8 @@ pub struct Metrics {
     pub cyclomatic: u32,
     /// Cognitive complexity.
     pub cognitive: u32,
-    /// Maximum nesting depth.
+    /// Maximum nesting depth in the function itself. The functions around it
+    /// do not add to this value.
     pub max_nesting: u32,
     /// Number of lines.
     pub lines: u32,
@@ -373,11 +378,11 @@ pub struct AnalysisSummary {
 
 /// Analyze a parsed file and extract complexity metrics.
 fn analyze_parse_result(result: &ParseResult) -> FileResult {
-    let functions = parser::extract_functions(result);
+    let measures = FileMeasures::of(result);
     let mut file_result = FileResult {
         file: result.path.to_string_lossy().to_string(),
         language: result.language.to_string(),
-        functions: Vec::with_capacity(functions.len()),
+        functions: Vec::with_capacity(measures.functions.len()),
         total_cyclomatic: 0,
         total_cognitive: 0,
         avg_cyclomatic: 0.0,
@@ -390,18 +395,17 @@ fn analyze_parse_result(result: &ParseResult) -> FileResult {
         &result.source,
         result.language,
     );
-    let nodes = FunctionNodes::of(result);
-    for func in functions {
-        let node = nodes.find(result, func.start_line, func.body_byte_range);
-        let metrics = measure_node(node, func.start_line, func.end_line, result);
+    for measure in measures.functions {
+        let func = &measure.function;
+        let metrics = measure.metrics(func.start_line, func.end_line);
         file_result.total_cyclomatic += metrics.cyclomatic;
         file_result.total_cognitive += metrics.cognitive;
 
         file_result.functions.push(FunctionResult {
             is_test: crate::index::test_code::is_in_lines(&test_lines, func.start_line),
-            name: func.name,
-            start_line: func.start_line,
-            end_line: func.end_line,
+            name: measure.function.name,
+            start_line: measure.function.start_line,
+            end_line: measure.function.end_line,
             metrics,
         });
     }
@@ -415,39 +419,24 @@ fn analyze_parse_result(result: &ParseResult) -> FileResult {
     file_result
 }
 
-/// Whether `node`'s body is itself a nested function scope rather than a
-/// block of statements belonging to `node`.
-fn body_is_a_nested_function(node: &tree_sitter::Node<'_>, lang: Language) -> bool {
-    node.child_by_field_name("body")
-        .is_some_and(|body| get_nested_scope_node_types(lang).contains(&body.kind()))
-}
-
-/// Analyze complexity for a single function from its parse result.
-pub fn analyze_function_complexity(func: &parser::FunctionNode, result: &ParseResult) -> Metrics {
-    measure_function(func.start_line, func.end_line, func.body_byte_range, result)
-}
-
 /// Analyze complexity for a definition of the shared index. The index holds
 /// the parse result of the file in the same bytes, thus the body range of the
 /// symbol locates the function node.
 pub fn analyze_symbol_complexity(symbol: &Symbol, result: &ParseResult) -> Metrics {
-    measure_function(
-        symbol.range.start_line,
-        symbol.range.end_line,
-        symbol
-            .body_range
-            .map(|body| (body.start_byte, body.end_byte)),
-        result,
-    )
+    analyze_symbols_complexity([symbol], result)
+        .pop()
+        .unwrap_or_default()
 }
 
-/// The metrics of each symbol, in the order of `symbols`. It finds the nodes
-/// of all symbols in one walk; see [`analyze_symbol_complexity`].
+/// The metrics of each symbol, in the order of `symbols`. It measures the
+/// file in one walk; see [`analyze_symbol_complexity`].
 pub fn analyze_symbols_complexity<'symbol>(
     symbols: impl IntoIterator<Item = &'symbol Symbol>,
     result: &ParseResult,
 ) -> Vec<Metrics> {
-    let nodes = FunctionNodes::of(result);
+    let measures = FileMeasures::of(result);
+    let lines = measures.by_line();
+    let bodies = measures.by_body();
     symbols
         .into_iter()
         .map(|symbol| {
@@ -455,281 +444,462 @@ pub fn analyze_symbols_complexity<'symbol>(
             let body = symbol
                 .body_range
                 .map(|body| (body.start_byte, body.end_byte));
-            let node = nodes.find(result, line, body);
-            measure_node(node, line, symbol.range.end_line, result)
+            // The body identifies the function also when more than one
+            // function starts on the line, as in minified code. Without a
+            // body, the innermost function that starts on the line or
+            // contains it is the function.
+            let position = body
+                .and_then(|body| bodies.get(&body))
+                .or_else(|| lines.get(&line))
+                .copied()
+                .or_else(|| {
+                    measures.functions.iter().rposition(|measure| {
+                        measure.function.start_line <= line && line <= measure.function.end_line
+                    })
+                });
+            match position {
+                Some(position) => measures.functions[position].metrics(line, symbol.range.end_line),
+                None => Measure::default().metrics(line, symbol.range.end_line),
+            }
         })
         .collect()
 }
 
-/// The maximum nesting depth of a file: the code outside the functions, and
-/// each function from its own body, as `Metrics::max_nesting` measures it.
-pub fn max_nesting_of_file(result: &ParseResult) -> u32 {
-    let outside = calculate_max_nesting(&result.root_node(), result.language, 0);
-    let nodes = FunctionNodes::of(result);
-    parser::extract_functions(result)
-        .iter()
-        .filter_map(|func| nodes.find(result, func.start_line, func.body_byte_range))
-        .filter(|node| !body_is_a_nested_function(node, result.language))
-        .map(|node| {
-            let body = node.child_by_field_name("body").unwrap_or(node);
-            calculate_max_nesting(&body, result.language, 0)
-        })
-        .fold(outside, u32::max)
+/// The structure of a file for the Technical Debt Gradient.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStructure {
+    /// The largest cyclomatic complexity of a function. The code outside the
+    /// functions counts as one function, because a script can have no function.
+    pub max_cyclomatic: u32,
+    /// The largest `Metrics::max_nesting` of a function, or of the code
+    /// outside the functions.
+    pub max_nesting: u32,
 }
 
-fn measure_function(
-    start_line: u32,
-    end_line: u32,
-    body_byte_range: Option<(usize, usize)>,
-    result: &ParseResult,
-) -> Metrics {
-    let node = find_function_node(
-        &result.root_node(),
-        start_line,
-        body_byte_range,
-        result.language,
-    );
-    measure_node(node, start_line, end_line, result)
-}
-
-fn measure_node(
-    func_node: Option<tree_sitter::Node<'_>>,
-    start_line: u32,
-    end_line: u32,
-    result: &ParseResult,
-) -> Metrics {
-    let (cyclomatic, cognitive, max_nesting) = match func_node {
-        // A concise arrow body can itself be another function, as in
-        // `a => b => ...`. The walkers exempt their own starting node from
-        // the nested-scope check, so handing them that inner function would
-        // make the outer one absorb all of its complexity. The inner
-        // function is extracted and measured in its own right.
-        Some(node) if body_is_a_nested_function(&node, result.language) => (1, 0, 0),
-        Some(node) => {
-            let body = node.child_by_field_name("body").unwrap_or(node);
-            (
-                1 + count_decision_points(&body, &result.source, result.language),
-                calculate_cognitive_complexity(&body, &result.source, result.language, 0),
-                calculate_max_nesting(&body, result.language, 0),
-            )
-        }
-        None => (1, 0, 0),
-    };
-
-    Metrics {
-        cyclomatic,
-        cognitive,
-        max_nesting,
-        lines: end_line.saturating_sub(start_line) + 1,
+/// The structure of the file, from the measures of `omen complexity`.
+pub fn structure_of_file(result: &ParseResult) -> FileStructure {
+    let measures = FileMeasures::without_recursion(result);
+    let units = || std::iter::once(&measures.outside).chain(&measures.functions);
+    FileStructure {
+        max_cyclomatic: units().map(|unit| 1 + unit.decisions).max().unwrap_or(1),
+        max_nesting: units().map(|unit| unit.max_nesting).max().unwrap_or(0),
     }
 }
 
-/// The function nodes of a file, from one walk. A search from the root for
-/// each function costs time in proportion to the number of functions, so a
-/// file with many functions took quadratic time.
-struct FunctionNodes<'tree> {
-    /// The first node in pre-order for each body byte range.
-    by_body: HashMap<(usize, usize), tree_sitter::Node<'tree>>,
-    /// The last node in pre-order, thus the innermost, for each start row.
-    by_start_row: HashMap<usize, tree_sitter::Node<'tree>>,
+/// The measures of one function, or of the code outside the functions.
+#[derive(Debug, Default)]
+struct Measure {
+    function: FunctionNode,
+    decisions: u32,
+    cognitive: u32,
+    max_nesting: u32,
+    /// The nesting level at which the code of the function starts.
+    start_depth: u32,
+    /// A function in this function is one level deeper. See `is_transparent`.
+    raises_nesting: bool,
 }
 
-impl<'tree> FunctionNodes<'tree> {
-    fn of(result: &'tree ParseResult) -> Self {
-        let function_kinds = parser::get_function_node_types(result.language);
-        let mut nodes = Self {
-            by_body: HashMap::new(),
-            by_start_row: HashMap::new(),
+impl Measure {
+    fn metrics(&self, start_line: u32, end_line: u32) -> Metrics {
+        Metrics {
+            cyclomatic: 1 + self.decisions,
+            cognitive: self.cognitive,
+            max_nesting: self.max_nesting,
+            lines: end_line.saturating_sub(start_line) + 1,
+        }
+    }
+}
+
+/// The measures of a file, from one walk of the tree.
+///
+/// Each node adds to one function: the nearest function around it that the
+/// reports show. A closure or a lambda that the reports do not show is a part
+/// of the function that contains it. Thus no control flow of a function is
+/// absent, and none counts two times.
+struct FileMeasures {
+    /// The code that is in no function.
+    outside: Measure,
+    /// The functions in the order of the source, as `parser::extract_functions`
+    /// gives them.
+    functions: Vec<Measure>,
+}
+
+/// What the walk knows about the node at one level of the cursor.
+#[derive(Clone, Copy)]
+struct Level<'tree> {
+    node: tree_sitter::Node<'tree>,
+    /// The function that contains the children of the node, as a position in
+    /// `FileMeasures::functions`.
+    function: Option<usize>,
+    /// The nesting level of the children of the node.
+    depth: u32,
+}
+
+impl FileMeasures {
+    fn of(result: &ParseResult) -> Self {
+        let (mut measures, candidates) = Self::walk(result);
+        if !candidates.is_empty() {
+            for position in measures.recursive_functions(result, &candidates) {
+                measures.functions[position].cognitive += 1;
+            }
+        }
+        measures
+    }
+
+    /// The measures without the increment of the cognitive complexity for
+    /// recursion. This needs no resolution of the calls.
+    fn without_recursion(result: &ParseResult) -> Self {
+        Self::walk(result).0
+    }
+
+    /// The measures, and the functions whose body has their own name.
+    fn walk(result: &ParseResult) -> (Self, BTreeSet<usize>) {
+        let (source, lang) = (result.source.as_slice(), result.language);
+        let decision_types = get_decision_node_types(lang);
+        let nesting_types = get_nesting_node_types(lang);
+        let flat_types = get_flat_node_types(lang);
+        let logical_types = get_logical_expression_types(lang);
+        let constant_types = get_constant_node_types(lang);
+
+        let mut measures = Self {
+            outside: Measure::default(),
+            functions: Vec::new(),
         };
+        // The ancestors of the node of the cursor, the nearest last.
+        // `Node::parent` searches from the root, so a call for each node is
+        // quadratic in a deep tree.
+        let mut levels: Vec<Level<'_>> = Vec::new();
+        let mut runs = LogicalRuns::new(lang);
+        let mut conditions = ConditionDepths::default();
+        let mut own_names = OwnNames::default();
         let mut cursor = result.root_node().walk();
+
         loop {
             let node = cursor.node();
-            if function_kinds.contains(&node.kind()) {
-                if let Some(body) = parser::function_body_byte_range(&node) {
-                    nodes.by_body.entry(body).or_insert(node);
+            let kind = node.kind();
+            let level = levels.len();
+            let parent = levels.last();
+            let parent_kind = parent.map_or("", |parent| parent.node.kind());
+            let function = parent.and_then(|parent| parent.function);
+            let field = cursor.field_name();
+
+            let operators = runs.visit(&node, source, level);
+            let depth = conditions.depth(
+                parent.map_or(0, |parent| parent.depth),
+                kind,
+                parent_kind,
+                field,
+                level,
+                lang,
+            );
+            let mut inside = Level {
+                node,
+                function,
+                depth,
+            };
+
+            let ancestors = levels.iter().rev().map(|level| level.node);
+            if let Some(found) = parser::function_at(&node, function.is_some(), ancestors, result) {
+                // A function in a different function is one nesting level
+                // deeper than its place there.
+                let start_depth = match function {
+                    Some(outer) => depth + u32::from(measures.functions[outer].raises_nesting),
+                    None => 0,
+                };
+                inside.function = Some(measures.functions.len());
+                inside.depth = start_depth;
+                own_names.enter(&found, level, measures.functions.len());
+                measures.functions.push(Measure {
+                    function: found,
+                    start_depth,
+                    raises_nesting: !is_transparent(&node, lang),
+                    ..Measure::default()
+                });
+            } else {
+                let measure = match function {
+                    Some(function) => &mut measures.functions[function],
+                    None => &mut measures.outside,
+                };
+                measure.max_nesting = measure
+                    .max_nesting
+                    .max(depth.saturating_sub(measure.start_depth));
+
+                // Requires `is_named()`: in grammars where a statement kind
+                // is a bare keyword (Ruby `if`, `while`, `case`), the keyword
+                // token has the kind of its statement.
+                if node.is_named()
+                    && decision_types.contains(&kind)
+                    && !is_guard_of_case(kind, parent_kind)
+                    && !is_default_branch(&node, source, lang)
+                {
+                    measure.decisions += 1;
                 }
-                nodes.by_start_row.insert(node.start_position().row, node);
+                if !node.is_named()
+                    && is_logical_operator(kind)
+                    && logical_types.contains(&parent_kind)
+                {
+                    measure.decisions += 1;
+                }
+
+                measure.cognitive += operators;
+                let branch = if node.is_named() && parent.is_some() {
+                    chain_branch(kind, parent_kind, field, lang)
+                } else {
+                    ChainBranch::None
+                };
+                // An `else` body without braces adds 1 for the `else`, and
+                // the body then gets its own score below.
+                if branch == ChainBranch::BareElse {
+                    measure.cognitive += 1;
+                }
+                if branch == ChainBranch::ElseIf {
+                    // SonarSource gives `else if` +1, with no nesting
+                    // increment. An `else_clause` parent already added the +1.
+                    if parent_kind != "else_clause" {
+                        measure.cognitive += 1;
+                    }
+                } else if is_nesting_node(&node, nesting_types, lang) {
+                    measure.cognitive += 1 + depth;
+                    inside.depth += 1;
+                } else if node.is_named()
+                    && flat_types.contains(&kind)
+                    && !is_jump_without_label(&node, source, lang)
+                    && !is_else_of_case(kind, parent_kind)
+                {
+                    measure.cognitive += 1;
+                } else if function.is_some() && parser::is_anonymous_function(&node, source, lang) {
+                    inside.depth += 1;
+                }
+                own_names.visit(&node, source);
             }
-            if cursor.goto_first_child() {
+
+            if !constant_types.contains(&kind) && cursor.goto_first_child() {
+                levels.push(inside);
                 continue;
             }
+            // A function without a child has no level to leave.
+            own_names.leave(level);
             while !cursor.goto_next_sibling() {
                 if !cursor.goto_parent() {
-                    return nodes;
+                    return (measures, own_names.found);
                 }
+                levels.pop();
+                own_names.leave(levels.len());
             }
         }
     }
 
-    /// The node that `find_function_node` gives, from the index. A function
-    /// with no node that starts on its line uses the search.
-    fn find(
+    /// The first function for each body.
+    fn by_body(&self) -> HashMap<(usize, usize), usize> {
+        let mut positions = HashMap::new();
+        for (position, measure) in self.functions.iter().enumerate() {
+            if let Some(body) = measure.function.body_byte_range {
+                positions.entry(body).or_insert(position);
+            }
+        }
+        positions
+    }
+
+    /// The last function, thus the innermost, for each start line.
+    fn by_line(&self) -> HashMap<u32, usize> {
+        self.functions
+            .iter()
+            .enumerate()
+            .map(|(position, measure)| (measure.function.start_line, position))
+            .collect()
+    }
+
+    /// The functions of `candidates` that call themselves.
+    ///
+    /// The shared index resolves the calls of the file, thus a local name, an
+    /// overload, or a different receiver is not a recursion. A call counts
+    /// only when the evidence selects one definition: a call on a value of an
+    /// unknown type does not count. The call can be in a function that the
+    /// recursive function contains.
+    fn recursive_functions(
         &self,
-        result: &'tree ParseResult,
-        start_line: u32,
-        body_byte_range: Option<(usize, usize)>,
-    ) -> Option<tree_sitter::Node<'tree>> {
-        let row = start_line.saturating_sub(1) as usize;
-        let contains_row = |node: &tree_sitter::Node<'_>| {
-            node.start_position().row <= row && row <= node.end_position().row
+        result: &ParseResult,
+        candidates: &BTreeSet<usize>,
+    ) -> BTreeSet<usize> {
+        let index = CodeIndex::of_file(result);
+        let Some(facts) = index.files.first() else {
+            return BTreeSet::new();
         };
-        body_byte_range
-            .and_then(|body| self.by_body.get(&body).copied())
-            .filter(contains_row)
-            .or_else(|| self.by_start_row.get(&row).copied())
-            .or_else(|| {
-                find_function_node(
-                    &result.root_node(),
-                    start_line,
-                    body_byte_range,
-                    result.language,
-                )
+        let bodies = self.by_body();
+        // The body and the position here of each symbol that is a candidate.
+        let symbols: HashMap<&str, (std::ops::Range<usize>, usize)> = facts
+            .symbols
+            .iter()
+            .filter_map(|symbol| {
+                let body = symbol.body_range?;
+                let range = body.start_byte..body.end_byte;
+                let position = *bodies.get(&(range.start, range.end))?;
+                candidates
+                    .contains(&position)
+                    .then_some((symbol.key.as_str(), (range, position)))
             })
+            .collect();
+        facts
+            .references
+            .iter()
+            .filter(|call| {
+                call.kind == ReferenceKind::Call
+                    && call.resolution.status == ResolutionStatus::UniqueCandidate
+                    && !matches!(
+                        call.resolution.basis,
+                        None | Some(ResolutionBasis::NameOnly | ResolutionBasis::Implementation)
+                    )
+            })
+            .flat_map(|call| {
+                let at = call.name_range.start_byte;
+                call.resolution
+                    .candidates
+                    .iter()
+                    .filter_map(|key| symbols.get(key.as_str()))
+                    .filter(move |(body, _)| body.contains(&at))
+                    .map(|(_, position)| *position)
+            })
+            .collect()
     }
 }
 
-/// Find the exact AST node that `func` (from `parser::extract_functions`) was
-/// extracted from.
-/// Uses iterative cursor traversal for performance.
-///
-/// Resolving by line number alone is ambiguous whenever more than one
-/// function starts on the same line -- common in minified/generated code
-/// (e.g. `function a() {} function b(x) { if (x) {} }`), and also for a
-/// nested function whose declaration happens to start on the same line as
-/// its enclosing function/method. So this prefers matching on
-/// `func.body_byte_range`, which uniquely identifies the specific node: it
-/// is computed by `parser::function_body_byte_range` both when `func` was
-/// extracted and here when re-locating it, so an exact match can only come
-/// from the same node.
-///
-/// Falls back to line-based resolution (preferring an exact start-line
-/// match, then the innermost containing node) only when `func` has no body
-/// byte range to match against.
-///
-/// Only considers nodes whose kind is one of `lang`'s actual function/method
-/// definition kinds (`parser::get_function_node_types`), not a loose
-/// `kind.contains("function")` substring match, which can admit
-/// non-definition kinds in some grammars.
-fn find_function_node<'a>(
-    root: &tree_sitter::Node<'a>,
-    start_line: u32,
-    body_byte_range: Option<(usize, usize)>,
-    lang: Language,
-) -> Option<tree_sitter::Node<'a>> {
-    let function_kinds = parser::get_function_node_types(lang);
-    let line = start_line.saturating_sub(1); // Convert to 0-indexed
-    let mut cursor = root.walk();
-    let mut exact_line_match: Option<tree_sitter::Node<'a>> = None;
-    let mut innermost_containing: Option<tree_sitter::Node<'a>> = None;
+/// Finds the functions whose body has their own name. Only these functions
+/// can call themselves, and only their file needs the resolution of the calls.
+#[derive(Default)]
+struct OwnNames {
+    /// The functions around the node: the level, the name, the start of the
+    /// body, and the position. The nearest is the last.
+    around: Vec<(usize, Option<Vec<u8>>, usize, usize)>,
+    /// The positions in `around` for each name, the nearest last.
+    by_name: HashMap<Vec<u8>, Vec<usize>>,
+    found: BTreeSet<usize>,
+}
 
-    loop {
-        let node = cursor.node();
-        let start = node.start_position().row as u32;
-        let end = node.end_position().row as u32;
-
-        // Only descend if line is within this node's range
-        if start <= line && line <= end {
-            let kind = node.kind();
-            if function_kinds.contains(&kind) {
-                if let Some(target_range) = body_byte_range {
-                    if parser::function_body_byte_range(&node) == Some(target_range) {
-                        // Unambiguous: this node's body occupies exactly the
-                        // same bytes `func`'s body was extracted from.
-                        return Some(node);
-                    }
-                }
-                // Remember as fallbacks, but keep descending: a more
-                // specific (nested) function node may also contain this
-                // line and should take precedence. The last recorded match
-                // at each tier is the innermost one, since traversal is
-                // depth-first.
-                if start == line {
-                    exact_line_match = Some(node);
-                }
-                innermost_containing = Some(node);
-            }
-
-            // Try to go deeper
-            if cursor.goto_first_child() {
-                continue;
-            }
+impl OwnNames {
+    fn enter(&mut self, function: &FunctionNode, level: usize, position: usize) {
+        let name = function
+            .binding_name
+            .as_ref()
+            .map(|name| name.as_bytes().to_vec());
+        if let Some(name) = &name {
+            self.by_name
+                .entry(name.clone())
+                .or_default()
+                .push(self.around.len());
         }
+        let body = function.body_byte_range.map_or(0, |(start, _)| start);
+        self.around.push((level, name, body, position));
+    }
 
-        // Move to next sibling or go up
-        loop {
-            if cursor.goto_next_sibling() {
-                break;
-            }
-            if !cursor.goto_parent() {
-                return exact_line_match.or(innermost_containing);
+    fn visit(&mut self, node: &tree_sitter::Node<'_>, source: &[u8]) {
+        if self.by_name.is_empty() || !node.is_named() || node.child_count() != 0 {
+            return;
+        }
+        let nearest = self.by_name.get(&source[node.byte_range()]);
+        let Some(index) = nearest.and_then(|around| around.last()) else {
+            return;
+        };
+        let (_, _, body, position) = &self.around[*index];
+        if *body <= node.start_byte() {
+            self.found.insert(*position);
+        }
+    }
+
+    /// The walk leaves the node at `level`.
+    fn leave(&mut self, level: usize) {
+        if self.around.last().is_none_or(|(at, ..)| *at != level) {
+            return;
+        }
+        let Some((_, Some(name), ..)) = self.around.pop() else {
+            return;
+        };
+        if let Some(around) = self.by_name.get_mut(&name) {
+            around.pop();
+            if around.is_empty() {
+                self.by_name.remove(&name);
             }
         }
     }
 }
 
-/// Count decision points for cyclomatic complexity.
-/// Uses iterative cursor traversal for performance.
+/// Whether a function in this function is at the nesting level of this
+/// function. The Cognitive Complexity paper gives two cases ("Compensating
+/// usages"):
 ///
-/// Does not descend into nested function-like scopes (closures, lambdas,
-/// nested function/method definitions) -- their decision points belong to
-/// themselves, not to the function whose body is being walked here. The
-/// starting `node` itself is exempt from this check, since callers may pass
-/// the function node directly when it has no separate `body` field.
-///
-/// Only considers named nodes: in some grammars (notably Ruby, where
-/// statement kinds are bare keywords like `"if"`/`"while"`/`"case"`) the
-/// anonymous keyword token that starts a construct has the same `kind()`
-/// string as the construct's own named node, e.g. an `if` node's own literal
-/// `if` keyword is itself a child node of kind `"if"`. Without the
-/// `is_named()` guard, that keyword token would be counted as a second,
-/// phantom decision point on top of the statement it belongs to.
-fn count_decision_points(node: &tree_sitter::Node<'_>, source: &[u8], lang: Language) -> u32 {
-    let decision_types = get_decision_node_types(lang);
-    let boundary_types = get_nested_scope_node_types(lang);
-    let mut count = 0;
-    let mut cursor = node.walk();
-    // `TreeCursor::depth` counts the cursor stack at each call, so the walk
-    // keeps its own level.
-    let mut level = 0usize;
-
-    loop {
-        let current = cursor.node();
-        let kind = current.kind();
-
-        // Count decision points
-        if current.is_named()
-            && decision_types.contains(&kind)
-            && !is_default_branch(&current, source, lang)
-        {
-            count += 1;
+/// - A JavaScript function that contains only declarations at its top level
+///   is a namespace or a class. A statement with a structural increment there
+///   makes it a usual function.
+/// - A Python decorator contains only a nested function and a `return`.
+fn is_transparent(function: &tree_sitter::Node<'_>, lang: Language) -> bool {
+    let Some(body) = function.child_by_field_name("body") else {
+        return false;
+    };
+    let mut cursor = body.walk();
+    let statements: Vec<_> = body
+        .named_children(&mut cursor)
+        .filter(|statement| !statement.is_extra())
+        .collect();
+    match lang {
+        Language::Python => {
+            let [nested, last] = statements.as_slice() else {
+                return false;
+            };
+            let nested = match nested.kind() {
+                "decorated_definition" => nested.child_by_field_name("definition"),
+                _ => Some(*nested),
+            };
+            nested.is_some_and(|nested| nested.kind() == "function_definition")
+                && last.kind() == "return_statement"
         }
-
-        // Count logical operators as additional decision points
-        if kind == "binary_expression" || kind == "logical_expression" {
-            if let Some(op) = get_operator(&current, source) {
-                if op == "&&" || op == "||" || op == "and" || op == "or" {
-                    count += 1;
-                }
-            }
+        Language::JavaScript | Language::TypeScript | Language::Tsx | Language::Jsx => {
+            body.kind() == "statement_block"
+                && !statements.is_empty()
+                && statements.iter().all(is_js_declaration)
+                && !statements
+                    .iter()
+                    .any(|statement| has_structural_increment(*statement, lang))
         }
-
-        // Traverse tree, stopping at nested function-scope boundaries.
-        let is_nested_scope_boundary = level != 0 && boundary_types.contains(&kind);
-        if !is_nested_scope_boundary && cursor.goto_first_child() {
-            level += 1;
-            continue;
-        }
-
-        loop {
-            if cursor.goto_next_sibling() {
-                break;
-            }
-            if !cursor.goto_parent() {
-                return count;
-            }
-            level -= 1;
-        }
+        _ => false,
     }
+}
+
+/// Whether the statement only declares: a declaration, an assignment such as
+/// `shop.open = function () {}`, or a directive such as `"use strict"`.
+fn is_js_declaration(statement: &tree_sitter::Node<'_>) -> bool {
+    match statement.kind() {
+        "function_declaration"
+        | "generator_function_declaration"
+        | "class_declaration"
+        | "abstract_class_declaration"
+        | "lexical_declaration"
+        | "variable_declaration"
+        | "interface_declaration"
+        | "type_alias_declaration"
+        | "enum_declaration"
+        | "empty_statement" => true,
+        "expression_statement" => statement.named_child(0).is_some_and(|expression| {
+            matches!(expression.kind(), "assignment_expression" | "string")
+        }),
+        _ => false,
+    }
+}
+
+/// Whether the statement has a nesting construct outside the functions in it.
+fn has_structural_increment(statement: tree_sitter::Node<'_>, lang: Language) -> bool {
+    let function_types = parser::get_function_node_types(lang);
+    let nesting_types = get_nesting_node_types(lang);
+    let mut found = false;
+    parser::walk_preorder(statement, |node| {
+        if function_types.contains(&node.kind()) {
+            return parser::Walk::SkipChildren;
+        }
+        if is_nesting_node(&node, nesting_types, lang) {
+            found = true;
+            return parser::Walk::Stop;
+        }
+        parser::Walk::Children
+    });
+    found
 }
 
 const IF_KINDS: &[&str] = &["if_statement", "if_expression"];
@@ -742,6 +912,8 @@ const IF_CONDITION_OWNERS: &[&str] = &[
     "if_expression",
     "if",
     "unless",
+    "if_modifier",
+    "unless_modifier",
     "elif_clause",
     "else_if_clause",
     "elsif",
@@ -893,12 +1065,13 @@ fn is_nesting_node(node: &tree_sitter::Node<'_>, nesting_types: &[&str], lang: L
     node.is_named() && nesting_types.contains(&node.kind()) && !is_short_ternary(node, lang)
 }
 
-/// The binary logical operator of the node: `&&`, `||`, `and`, or `or`.
-fn logical_operator<'a>(node: &tree_sitter::Node<'a>, source: &'a [u8]) -> Option<&'a str> {
-    if !matches!(
-        node.kind(),
-        "binary_expression" | "logical_expression" | "boolean_operator" | "binary"
-    ) {
+/// The logical operator of the node: `&&`, `||`, `and`, or `or`.
+fn logical_operator<'a>(
+    node: &tree_sitter::Node<'a>,
+    source: &'a [u8],
+    logical_types: &[&str],
+) -> Option<&'a str> {
+    if !node.is_named() || !logical_types.contains(&node.kind()) {
         return None;
     }
     get_operator(node, source).filter(|operator| is_logical_operator(operator))
@@ -924,8 +1097,9 @@ fn is_one_expression_in_parentheses(node: &tree_sitter::Node<'_>) -> bool {
 /// around an operand do not end the expression, so `a && (b && c)` has one
 /// run. Each other node that is not a logical operator, such as a negation,
 /// starts a new expression.
-#[derive(Default)]
 struct LogicalRuns<'a> {
+    /// The kinds of the logical expressions of the language.
+    logical_types: &'static [&'static str],
     /// The logical operator of the node at each cursor level.
     operator_at_level: Vec<Option<&'a str>>,
     /// The cursor level of the top node of the expression that the node at
@@ -938,6 +1112,19 @@ struct LogicalRuns<'a> {
 }
 
 impl<'a> LogicalRuns<'a> {
+    fn new(lang: Language) -> Self {
+        Self {
+            // A Bash list of commands is not a logical expression.
+            logical_types: match lang {
+                Language::Bash => get_boolean_expression_types(lang),
+                _ => get_logical_expression_types(lang),
+            },
+            operator_at_level: Vec::new(),
+            top_at_level: Vec::new(),
+            last_at_level: Vec::new(),
+        }
+    }
+
     /// Record the node at the cursor level. Give 1 if the node is an operator
     /// token that starts a new run.
     fn visit(&mut self, node: &tree_sitter::Node<'a>, source: &'a [u8], level: usize) -> u32 {
@@ -951,7 +1138,7 @@ impl<'a> LogicalRuns<'a> {
             Some(parent) => (self.operator_at_level[parent], self.top_at_level[parent]),
             None => (None, None),
         };
-        let operator = logical_operator(node, source);
+        let operator = logical_operator(node, source, self.logical_types);
         self.operator_at_level[level] = operator;
         if operator.is_some() {
             if parent_top.is_none() {
@@ -970,223 +1157,6 @@ impl<'a> LogicalRuns<'a> {
         let new_run = self.last_at_level[top] != parent;
         self.last_at_level[top] = parent;
         u32::from(new_run)
-    }
-}
-
-/// Calculate cognitive complexity with nesting penalties.
-/// Uses iterative cursor traversal with depth tracking for performance.
-///
-/// Per SonarSource Cognitive Complexity specification:
-/// - Nesting constructs (if, for, while, etc.) add +1 plus nesting depth
-/// - Flat constructs (else, elif, break, continue) add +1 only (no nesting penalty)
-/// - Each run of like logical operators (&&, ||, and, or) adds +1, with no
-///   nesting penalty. See `LogicalRuns`.
-///
-/// Like `count_decision_points`, this does not descend into nested
-/// function-like scopes: a nested function's own control flow is scored
-/// separately, not attributed to the enclosing function. The starting
-/// `node` itself is exempt from this boundary check.
-fn calculate_cognitive_complexity(
-    node: &tree_sitter::Node<'_>,
-    source: &[u8],
-    lang: Language,
-    initial_depth: u32,
-) -> u32 {
-    let nesting_types = get_nesting_node_types(lang);
-    let flat_types = get_flat_node_types(lang);
-    let boundary_types = get_nested_scope_node_types(lang);
-
-    let mut complexity = 0;
-    let mut cursor = node.walk();
-    // `TreeCursor::depth` counts the cursor stack at each call, so the walk
-    // keeps its own level.
-    let mut level = 0usize;
-
-    // Track nesting depth separately from cursor depth
-    // Use a small stack to track depth changes at each cursor level
-    let mut depth_at_level: Vec<u32> = vec![initial_depth; 64];
-    // The kind of the node at each cursor level. `Node::parent` searches from
-    // the root, so a call for each node is quadratic in a deep tree.
-    let mut kind_at_level: Vec<&str> = vec![""; 64];
-    let mut runs = LogicalRuns::default();
-    let mut conditions = ConditionDepths::default();
-
-    loop {
-        let current = cursor.node();
-        let kind = current.kind();
-
-        // Ensure we have space for this level
-        // Room for the children of this node, which are written below.
-        if level + 1 >= depth_at_level.len() {
-            depth_at_level.resize(level + 16, initial_depth);
-            kind_at_level.resize(level + 16, "");
-        }
-        kind_at_level[level] = kind;
-        let parent_kind = if level == 0 {
-            ""
-        } else {
-            kind_at_level[level - 1]
-        };
-
-        complexity += runs.visit(&current, source, level);
-
-        let current_depth = conditions.depth(
-            depth_at_level[level],
-            kind,
-            parent_kind,
-            cursor.field_name(),
-            level,
-            lang,
-        );
-        let branch = if current.is_named() && level != 0 {
-            chain_branch(kind, parent_kind, cursor.field_name(), lang)
-        } else {
-            ChainBranch::None
-        };
-
-        // Check if this is a complexity-adding construct. Requires
-        // `is_named()`: in grammars where a statement kind is a bare
-        // keyword (e.g. Ruby's "if"/"while"/"case"), the anonymous keyword
-        // token itself shares that kind string with its parent statement
-        // node, and must not be double-counted as a second construct.
-        // An `else` body without braces adds 1 for the `else`, and the body
-        // then gets its own score below.
-        if branch == ChainBranch::BareElse {
-            complexity += 1;
-        }
-        if branch == ChainBranch::ElseIf {
-            // SonarSource gives `else if` +1, with no nesting increment. An
-            // `else_clause` parent already added the +1.
-            if parent_kind != "else_clause" {
-                complexity += 1;
-            }
-            depth_at_level[level + 1] = current_depth;
-        } else if is_nesting_node(&current, nesting_types, lang) {
-            // Nesting constructs: +1 base plus nesting penalty
-            complexity += 1 + current_depth;
-            // Children will have increased depth
-            depth_at_level[level + 1] = current_depth + 1;
-        } else if current.is_named() && flat_types.contains(&kind) {
-            // Flat constructs: +1 only, NO nesting penalty per SonarSource spec
-            if !is_jump_without_label(&current, source, lang) && !is_else_of_case(kind, parent_kind)
-            {
-                complexity += 1;
-            }
-            // Children stay at same depth
-            depth_at_level[level + 1] = current_depth;
-        } else {
-            // Non-complexity node, children inherit current depth
-            depth_at_level[level + 1] = current_depth;
-        }
-
-        // Traverse tree, stopping at nested function-scope boundaries. The
-        // starting node (level 0) is exempt so the
-        // function's own top node is always descended into.
-        let is_nested_scope_boundary = level != 0 && boundary_types.contains(&kind);
-        if !is_nested_scope_boundary && cursor.goto_first_child() {
-            level += 1;
-            continue;
-        }
-
-        loop {
-            if cursor.goto_next_sibling() {
-                break;
-            }
-            if !cursor.goto_parent() {
-                return complexity;
-            }
-            level -= 1;
-        }
-    }
-}
-
-/// Calculate maximum nesting depth. The nesting kinds are those of the
-/// cognitive complexity (`get_nesting_node_types`).
-/// Uses iterative cursor traversal with depth tracking for performance.
-///
-/// Like `count_decision_points`, does not descend into nested function-like
-/// scopes: a nested function's own nesting depth is measured separately, not
-/// folded into the enclosing function's. The starting `node` itself is
-/// exempt from this boundary check.
-fn calculate_max_nesting(node: &tree_sitter::Node<'_>, lang: Language, initial_depth: u32) -> u32 {
-    let nesting_types = get_nesting_node_types(lang);
-    let boundary_types = get_nested_scope_node_types(lang);
-    let mut max_depth = initial_depth;
-    let mut cursor = node.walk();
-    // `TreeCursor::depth` counts the cursor stack at each call, so the walk
-    // keeps its own level.
-    let mut level = 0usize;
-
-    // Track nesting depth at each cursor level
-    let mut depth_at_level: Vec<u32> = vec![initial_depth; 64];
-    let mut kind_at_level: Vec<&str> = vec![""; 64];
-    let mut conditions = ConditionDepths::default();
-
-    loop {
-        let current = cursor.node();
-        let kind = current.kind();
-
-        // Room for the children of this node, which are written below.
-        if level + 1 >= depth_at_level.len() {
-            depth_at_level.resize(level + 16, initial_depth);
-            kind_at_level.resize(level + 16, "");
-        }
-        kind_at_level[level] = kind;
-        let parent_kind = if level == 0 {
-            ""
-        } else {
-            kind_at_level[level - 1]
-        };
-
-        let current_depth = conditions.depth(
-            depth_at_level[level],
-            kind,
-            parent_kind,
-            cursor.field_name(),
-            level,
-            lang,
-        );
-
-        // Track max depth seen
-        if current_depth > max_depth {
-            max_depth = current_depth;
-        }
-
-        // Set depth for children. Requires `is_named()` for the same reason
-        // as `count_decision_points`: Ruby's bare-keyword statement kinds
-        // (e.g. "if") collide with their own anonymous keyword token, which
-        // must not be treated as a second nesting construct.
-        let is_else_if = current.is_named()
-            && level != 0
-            && chain_branch(kind, parent_kind, cursor.field_name(), lang) == ChainBranch::ElseIf;
-        let child_depth = if is_else_if {
-            current_depth
-        } else if is_nesting_node(&current, nesting_types, lang) {
-            current_depth + 1
-        } else {
-            current_depth
-        };
-
-        depth_at_level[level + 1] = child_depth;
-
-        // Traverse tree, stopping at nested function-scope boundaries. The
-        // starting node (level 0) is exempt so the
-        // function's own top node is always descended into.
-        let is_nested_scope_boundary = level != 0 && boundary_types.contains(&kind);
-        if !is_nested_scope_boundary && cursor.goto_first_child() {
-            level += 1;
-            continue;
-        }
-
-        loop {
-            if cursor.goto_next_sibling() {
-                break;
-            }
-            if !cursor.goto_parent() {
-                return max_depth;
-            }
-            level -= 1;
-        }
     }
 }
 
@@ -1514,7 +1484,7 @@ mod tests {
         crate::index::timing::assert_scales_linearly("functions", 20_000, |size| {
             let result = parse_many_functions(size);
             let started = crate::index::timing::Stopwatch::start();
-            let nesting = max_nesting_of_file(&result);
+            let nesting = structure_of_file(&result).max_nesting;
             let elapsed = started.elapsed();
             assert_eq!(nesting, 1);
             elapsed
@@ -2552,12 +2522,13 @@ fn nested_if_else(x: i32, y: i32) -> i32 {
             // A Ruby operator that is not a logical operator adds nothing.
             (Language::Ruby, "a.rb", "def f\n  a + b - c\nend\n", 0),
             // In Bash, parentheses can contain more than one expression, with
-            // commas between them. Each expression has its own run.
+            // commas between them. Each expression has its own run. The loop
+            // adds 1.
             (
                 Language::Bash,
                 "a.sh",
                 "f() {\n  for ((; a && (b && c, d && e); )); do :; done\n}\n",
-                3,
+                4,
             ),
         ];
         let mut failures = Vec::new();
@@ -2635,37 +2606,43 @@ fn complex(a: bool, b: bool, c: bool) {
     }
 
     #[test]
-    fn test_nested_closure_does_not_add_to_the_outer_function() {
-        let cases: [(&[u8], Language, &str); 4] = [
+    fn test_only_a_function_with_its_own_row_does_not_add_to_the_outer_function() {
+        // A closure without a row is a part of the outer function. A local
+        // function has a row.
+        let cases: [(&[u8], Language, &str, u32); 4] = [
             (
                 b"<?php\nfunction outer($x) {\n    $f = function($y) { return $y ? 1 : 0; };\n    return 0;\n}\n",
                 Language::Php,
                 "a.php",
+                2,
             ),
             (
                 b"class A { int outer(int x) { Function<Integer, Integer> f = y -> y > 0 ? 1 : 0; return 0; } }",
                 Language::Java,
                 "A.java",
+                2,
             ),
             (
                 b"class A { int Outer(int x) { int Local(int y) { return y > 0 ? 1 : 0; } return 0; } }",
                 Language::CSharp,
                 "A.cs",
+                1,
             ),
             (
                 b"class A { int Outer(int x) { var f = delegate(int y) { return y > 0 ? 1 : 0; }; return 0; } }",
                 Language::CSharp,
                 "B.cs",
+                2,
             ),
         ];
-        for (code, language, file) in cases {
+        for (code, language, file, expected) in cases {
             let result = parse_and_analyze(code, language, file);
             let outer = result
                 .functions
                 .iter()
                 .find(|function| function.name.eq_ignore_ascii_case("outer"))
                 .unwrap_or_else(|| panic!("{language:?}: no outer function"));
-            assert_eq!(outer.metrics.cyclomatic, 1, "{language:?}");
+            assert_eq!(outer.metrics.cyclomatic, expected, "{language:?}");
         }
     }
 
@@ -3248,7 +3225,8 @@ fn drain(v: &mut Vec<i32>) {
     // function's complexity was reported as its parent's), and the decision
     // counters walked into nested function bodies (so a parent's complexity
     // absorbed its children's). Every function must report only its own
-    // decision points, not those of functions nested inside it.
+    // decision points, not those of functions nested inside it. A closure
+    // that has no row of its own is a part of the function around it.
 
     fn find_fn<'a>(result: &'a FileResult, name: &str) -> &'a FunctionResult {
         result
@@ -3372,12 +3350,11 @@ func outer(x int) int {
         let result = parse_and_analyze(code, Language::Go, "test.go");
 
         let outer = find_fn(&result, "outer");
-        // outer's own 5 ifs only; the func literal's `if y > 0` must not leak
-        // into outer's count even though Go func literals are not extracted
-        // as their own top-level function entries.
+        // The baseline, outer's 5 ifs, and the `if y > 0` of the func literal.
+        // A func literal has no entry of its own, thus it is a part of outer.
         assert_eq!(
-            outer.metrics.cyclomatic, 6,
-            "outer must not absorb the func literal's decision point"
+            outer.metrics.cyclomatic, 7,
+            "the func literal's decision point must be in one function"
         );
     }
 
@@ -3588,7 +3565,8 @@ end
                     .iter()
                     .find(|f| f.name.starts_with("<anonymous>:"))
                     .unwrap_or_else(|| panic!("{lang:?}: no anonymous callback in {code:?}"));
-                assert_eq!(callback.metrics.cognitive, 1, "{lang:?}: {code:?}");
+                // 1 for the `if`, and 1 because the callback is in `outer`.
+                assert_eq!(callback.metrics.cognitive, 2, "{lang:?}: {code:?}");
             }
         }
     }
@@ -3636,7 +3614,9 @@ export default function anon(a) { if (a) {} return a; }
                 .find(|f| f.name.starts_with("<anonymous>:"))
                 .expect("inner arrow should be extracted");
             assert_eq!(inner.metrics.cyclomatic, 3, "{lang:?}: inner cyclomatic");
-            assert_eq!(inner.metrics.cognitive, 3, "{lang:?}: inner cognitive");
+            // The inner arrow is in the outer arrow: 2 for `if (a)`, and 3
+            // for `if (b)`.
+            assert_eq!(inner.metrics.cognitive, 5, "{lang:?}: inner cognitive");
             assert_eq!(inner.metrics.max_nesting, 2, "{lang:?}: inner nesting");
         }
     }
@@ -3799,5 +3779,568 @@ mod symbol_tests {
 
         assert_eq!(cyclomatic("a"), 1);
         assert_eq!(cyclomatic("b"), 2);
+    }
+}
+
+/// The rules of `docs/COMPLEXITY.md`, with one case for each language.
+#[cfg(test)]
+mod rule_tests {
+    use super::*;
+
+    /// Each function of the file as `name cyclomatic/cognitive/nesting`.
+    fn rows(file: &str, code: &str) -> Vec<String> {
+        analyze_parse_result(&parse(file, code))
+            .functions
+            .iter()
+            .map(|function| {
+                let metrics = &function.metrics;
+                format!(
+                    "{} {}/{}/{}",
+                    function.name, metrics.cyclomatic, metrics.cognitive, metrics.max_nesting
+                )
+            })
+            .collect()
+    }
+
+    fn parse(file: &str, code: &str) -> ParseResult {
+        let path = Path::new(file);
+        let language = Language::detect(path).unwrap();
+        let parsed = Parser::new()
+            .parse(code.as_bytes(), language, path)
+            .unwrap();
+        assert!(!parsed.root_node().has_error(), "{file}: {code}");
+        parsed
+    }
+
+    fn assert_rows(cases: &[(&str, &str, &[&str])]) {
+        for (file, code, expected) in cases {
+            assert_eq!(&rows(file, code), expected, "{file}: {code}");
+        }
+    }
+
+    #[test]
+    fn test_the_constructs_of_the_paper_in_the_ecmascript_family() {
+        let cases = [
+            ("ternary", "function f(a) { return a ? 1 : 0; }", 1),
+            (
+                "switch",
+                "function f(a) { switch (a) { case 1: return 1; case 2: return 2; case 3: return 3; case 4: return 4; default: return 0; } }",
+                1,
+            ),
+            (
+                "else if",
+                "function f(a) { if (a > 2) { return 1; } else if (a > 1) { return 2; } else { return 3; } }",
+                3,
+            ),
+            ("operator run", "function f(a, b, c) { if (a && b && c) { return 1; } return 0; }", 2),
+            (
+                "try",
+                "function f(run) { try { run(); } catch { return 1; } finally { run(); } return 0; }",
+                1,
+            ),
+            ("continue", "function f(xs) { for (const x of xs) { continue; } return 0; }", 1),
+            (
+                "nested function",
+                "function outer(a) { function inner() { if (a) { return 1; } return 0; } return inner(); }",
+                2,
+            ),
+            ("recursion", "function f(n) { return f(n); }", 1),
+        ];
+        for extension in ["js", "ts", "tsx", "jsx"] {
+            for (name, code, expected) in cases {
+                let result = analyze_parse_result(&parse(&format!("a.{extension}"), code));
+                assert_eq!(result.total_cognitive, expected, "{extension}: {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_a_nested_function_raises_the_nesting_level() {
+        // An `if` in a function in a function: 1, and 1 for the nesting.
+        assert_rows(&[
+            (
+                "a.py",
+                "def outer(a):\n    x = 1\n    def inner():\n        if a: g()\n    return inner()\n",
+                &["outer 1/0/0", "inner 2/2/1"],
+            ),
+            (
+                "a.rs",
+                "fn outer(a: bool) { fn inner(a: bool) { if a { g(); } } inner(a); }",
+                &["outer 1/0/0", "inner 2/2/1"],
+            ),
+            (
+                "a.js",
+                "function outer(a) { function inner() { if (a) { g(); } } return inner(); }",
+                &["outer 1/0/0", "inner 2/2/1"],
+            ),
+            (
+                "a.ts",
+                "class C { m(a: boolean) { return () => { if (a) { g(); } }; } }",
+                &["m 1/0/0", "<anonymous>:1 2/2/1"],
+            ),
+            (
+                "A.cs",
+                "class A { int Outer(int a) { int Inner(int b) { if (b > 1) { G(); } return b; } return Inner(a); } }",
+                &["Outer 1/0/0", "Inner 2/2/1"],
+            ),
+            (
+                "a.php",
+                "<?php\nfunction outer($a) { function inner($a) { if ($a) { g(); } } return inner($a); }\n",
+                &["outer 1/0/0", "inner 2/2/1"],
+            ),
+            (
+                "a.rb",
+                "def outer(a)\n  def inner(a)\n    g if a\n  end\nend\n",
+                &["outer 1/0/0", "inner 2/2/1"],
+            ),
+            (
+                "a.sh",
+                "outer() {\n  inner() {\n    if [ -n \"$1\" ]; then g; fi\n  }\n  inner \"$1\"\n}\n",
+                &["outer 1/0/0", "inner 2/2/1"],
+            ),
+            // A class in a function has methods in a function.
+            (
+                "A.java",
+                "class A { void outer(boolean a) { new Object() { void inner() { if (a) { g(); } } }; } }",
+                &["outer 1/0/0", "inner 2/2/1"],
+            ),
+            (
+                "a.cpp",
+                "void outer(bool a) { struct S { void inner(bool a) { if (a) { g(); } } }; }",
+                &["outer 1/0/0", "inner 2/2/1"],
+            ),
+            // The place of the function gives the level.
+            (
+                "b.js",
+                "function outer(a) { if (a) { function inner() { if (a) { g(); } } } }",
+                &["outer 2/1/1", "inner 2/3/1"],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn test_a_closure_is_a_part_of_the_function_that_contains_it() {
+        // The closure has no row. Its `if` is one level deeper.
+        assert_rows(&[
+            (
+                "a.go",
+                "package p\nfunc Outer() func(int) {\n\treturn func(x int) {\n\t\tif x > 1 {\n\t\t\tg()\n\t\t}\n\t}\n}\n",
+                &["Outer 2/2/2"],
+            ),
+            (
+                "a.rs",
+                "fn outer() { let f = |x: i32| { if x > 1 { g(); } }; f(1); }",
+                &["outer 2/2/2"],
+            ),
+            (
+                "a.py",
+                "def outer():\n    return lambda x: 1 if x else 2\n",
+                &["outer 2/2/2"],
+            ),
+            (
+                "A.java",
+                "class A { Runnable outer(int x) { return () -> { if (x > 1) { g(); } }; } }",
+                &["outer 2/2/2"],
+            ),
+            (
+                "a.cpp",
+                "void outer(int x) { auto f = [&] { if (x) { g(); } }; f(); }",
+                &["outer 2/2/2"],
+            ),
+            (
+                "A.cs",
+                "class A { void Outer(int x) { Action f = () => { if (x > 1) { G(); } }; } }",
+                &["Outer 2/2/2"],
+            ),
+            (
+                "B.cs",
+                "class A { void Outer(int x) { Action f = delegate { if (x > 1) { G(); } }; } }",
+                &["Outer 2/2/2"],
+            ),
+            (
+                "a.rb",
+                "def outer(x)\n  f = -> { g if x }\n  f.call\nend\n",
+                &["outer 2/2/2"],
+            ),
+            (
+                "b.rb",
+                "def outer(x)\n  f = lambda { g if x }\n  f.call\nend\n",
+                &["outer 2/2/2"],
+            ),
+            (
+                "a.php",
+                "<?php\nfunction outer($x) { return function() use ($x) { if ($x) { g(); } }; }\n",
+                &["outer 2/2/2"],
+            ),
+            (
+                "b.php",
+                "<?php\nfunction outer($x) { return fn() => $x ? 1 : 2; }\n",
+                &["outer 2/2/2"],
+            ),
+            // A Ruby block is a part of the statement that has it.
+            (
+                "c.rb",
+                "def outer(xs)\n  xs.each { |x| g if x }\nend\n",
+                &["outer 2/1/1"],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn test_a_closure_outside_a_function_has_a_row() {
+        assert_rows(&[
+            (
+                "a.go",
+                "package p\nvar f = func(x int) {\n\tif x > 1 {\n\t\tg()\n\t}\n}\n",
+                &["<anonymous>:2 2/1/1"],
+            ),
+            (
+                "a.rs",
+                "static F: fn(i32) = |x| { if x > 1 { g(); } };\n",
+                &["<anonymous>:1 2/1/1"],
+            ),
+            (
+                "a.py",
+                "f = lambda x: 1 if x else 2\n",
+                &["<anonymous>:1 2/1/1"],
+            ),
+            (
+                "A.java",
+                "class A { Runnable f = () -> { if (B) { g(); } }; }",
+                &["<anonymous>:1 2/1/1"],
+            ),
+            (
+                "a.cpp",
+                "auto f = [](int x) { if (x) { g(); } };",
+                &["<anonymous>:1 2/1/1"],
+            ),
+            (
+                "A.cs",
+                "class A { Action f = () => { if (B) { G(); } }; }",
+                &["<anonymous>:1 2/1/1"],
+            ),
+            ("a.rb", "f = ->(x) { g if x }\n", &["<anonymous>:1 2/1/1"]),
+            (
+                "a.php",
+                "<?php\n$f = function($x) { if ($x) { g(); } };\n",
+                &["<anonymous>:2 2/1/1"],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn test_each_named_member_has_a_row() {
+        assert_rows(&[
+            (
+                "A.cs",
+                "class A {\n  int size;\n  int Size { get { if (size > 1) { return 1; } return size; } set { if (value > 1) { size = value; } } }\n  int Short => size > 1 ? 1 : 2;\n  int Body { get => size > 1 ? 1 : 2; }\n  int this[int i] { get { return i > 1 ? 1 : 2; } }\n  ~A() { if (size > 1) { G(); } }\n  public static A operator +(A a, A b) { return a == b ? a : b; }\n  public static implicit operator int(A a) { return a == null ? 1 : 2; }\n}\n",
+                &[
+                    "Size.get 2/1/1",
+                    "Size.set 2/1/1",
+                    "Short.get 2/1/1",
+                    "Body.get 2/1/1",
+                    "this[].get 2/1/1",
+                    "~A 2/1/1",
+                    "operator + 2/1/1",
+                    "operator int 2/1/1",
+                ],
+            ),
+            (
+                "P.java",
+                "record P(int x) { P { if (x < 0) { throw new IllegalArgumentException(); } } }",
+                &["P 2/1/1"],
+            ),
+            (
+                "a.php",
+                "<?php\nclass A { public int $size { get { return $this->size > 1 ? 1 : 2; } set(int $v) { if ($v) { $this->size = $v; } } } }\n",
+                &["size.get 2/1/1", "size.set 2/1/1"],
+            ),
+            (
+                "a.cpp",
+                "struct A { ~A() { if (x) { g(); } } A operator+(A b) { return x ? b : *this; } int x; };",
+                &["~A 2/1/1", "operator+ 2/1/1"],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn test_the_compensating_usages_of_the_paper() {
+        assert_rows(&[
+            // A decorator contains only a function and a `return`.
+            (
+                "a.py",
+                "def a_decorator(a, b):\n    def inner(func):\n        if a: print(b)\n        func()\n    return inner\n",
+                &["a_decorator 1/0/0", "inner 2/1/1"],
+            ),
+            (
+                "b.py",
+                "def not_a_decorator(a, b):\n    my_var = a*b\n    def inner(func):\n        if a: print(b)\n        func()\n    return inner\n",
+                &["not_a_decorator 1/0/0", "inner 2/2/1"],
+            ),
+            (
+                "c.py",
+                "def decorator_generator(a):\n    def generator(func):\n        def decorator(func):\n            if a: print(1)\n            return func()\n        return decorator\n    return generator\n",
+                &[
+                    "decorator_generator 1/0/0",
+                    "generator 1/0/0",
+                    "decorator 2/1/1",
+                ],
+            ),
+            // A function that only declares is a namespace.
+            (
+                "a.js",
+                "function ns() { this.x = 1; ns.f = function (a) { if (a) { g(); } }; }",
+                &["ns 1/0/0", "f 2/1/1"],
+            ),
+            (
+                "b.js",
+                "function ns() { var f = function (a) { if (a) { g(); } }; g(f); }",
+                &["ns 1/0/0", "f 2/2/1"],
+            ),
+            (
+                "c.js",
+                "function ns(b) { var c = b ? 1 : 2; var f = function (a) { if (a) { g(); } }; }",
+                &["ns 2/1/1", "f 2/2/1"],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn test_a_function_that_calls_itself_has_one_more_cognitive_point() {
+        assert_rows(&[
+            (
+                "a.go",
+                "package p\nfunc f(n int) int { return f(n) + f(n) }\ntype S struct{}\nfunc (s S) m() { s.m() }\n",
+                &["f 1/1/0", "m 1/1/0"],
+            ),
+            (
+                "a.rs",
+                "fn f(n: u8) -> u8 { f(n) }\nstruct S;\nimpl S { fn m(&self) { self.m(); } fn n() { Self::n(); } }\n",
+                &["f 1/1/0", "m 1/1/0", "n 1/1/0"],
+            ),
+            (
+                "a.py",
+                "def f(n):\n    return f(n)\nclass C:\n    def m(self):\n        self.m()\n",
+                &["f 1/1/0", "m 1/1/0"],
+            ),
+            (
+                "a.js",
+                "function f(n) { return f(n); }\nconst h = (n) => h(n);\nclass C { m() { this.m(); } }\n",
+                &["f 1/1/0", "h 1/1/0", "m 1/1/0"],
+            ),
+            (
+                "a.ts",
+                "function f(n: number): number { return f(n); }\nclass C { m(): void { this.m(); } }\n",
+                &["f 1/1/0", "m 1/1/0"],
+            ),
+            (
+                "a.tsx",
+                "function f(n: number): number { return f(n); }\n",
+                &["f 1/1/0"],
+            ),
+            ("a.jsx", "function f(n) { return f(n); }\n", &["f 1/1/0"]),
+            (
+                "A.java",
+                "class A { int f(int n) { return f(n); } void m() { this.m(); } static void s() { A.s(); } }",
+                &["f 1/1/0", "m 1/1/0", "s 1/1/0"],
+            ),
+            ("a.c", "int f(int n) { return f(n); }\n", &["f 1/1/0"]),
+            (
+                "a.cpp",
+                "int f(int n) { return f(n); }\nstruct S { void m() { this->m(); } };\n",
+                &["f 1/1/0", "m 1/1/0"],
+            ),
+            (
+                "A.cs",
+                "class A { int F(int n) { return F(n); } void M() { this.M(); } }",
+                &["F 1/1/0", "M 1/1/0"],
+            ),
+            (
+                "a.rb",
+                "class A\n  def f(n)\n    f(n)\n  end\n  def m\n    self.m\n  end\nend\n",
+                &["f 1/1/0", "m 1/1/0"],
+            ),
+            (
+                "a.php",
+                "<?php\nfunction f($n) { return f($n); }\nclass A { function m() { $this->m(); } static function s() { self::s(); } }\n",
+                &["f 1/1/0", "m 1/1/0", "s 1/1/0"],
+            ),
+            ("a.sh", "f() {\n  f \"$1\"\n}\n", &["f 1/1/0"]),
+            // The call can be in a closure or in a nested function.
+            (
+                "b.js",
+                "function f(xs) { return xs.map((x) => f(x)); }\n",
+                &["f 1/1/0", "<anonymous>:1 1/0/0"],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn test_a_call_of_a_different_function_with_the_name_is_not_a_recursion() {
+        assert_rows(&[
+            // The receiver is a different object, or its type is not known.
+            (
+                "a.go",
+                "package p\ntype S struct{ next T }\ntype T struct{}\nfunc (s S) m() { s.next.m() }\nfunc (t T) m() {}\n",
+                &["m 1/0/0", "m 1/0/0"],
+            ),
+            (
+                "a.rs",
+                "struct S { b: Vec<u8> }\nimpl S { fn len(&self) -> usize { self.b.len() } }\n",
+                &["len 1/0/0"],
+            ),
+            (
+                "a.py",
+                "class C(B):\n    def m(self):\n        super().m()\n",
+                &["m 1/0/0"],
+            ),
+            (
+                "a.js",
+                "function f(f) { return f(1); }\nclass C extends B { m() { super.m(); } n(o) { o.n(); } }\n",
+                &["f 1/0/0", "m 1/0/0", "n 1/0/0"],
+            ),
+            (
+                "A.java",
+                "class A { void f(int n) { f(\"x\", 1); } void f(String s, int n) { } void m() { super.m(); } }",
+                &["f 1/0/0", "f 1/0/0", "m 1/0/0"],
+            ),
+            (
+                "A.cs",
+                "class A : B { void M() { base.M(); } void N(A other) { x.N(); } }",
+                &["M 1/0/0", "N 1/0/0"],
+            ),
+            (
+                "a.rb",
+                "class A < B\n  def m\n    super\n  end\n  def n(o)\n    o.n\n  end\nend\n",
+                &["m 1/0/0", "n 1/0/0"],
+            ),
+            (
+                "a.php",
+                "<?php\nclass A extends B { function m() { parent::m(); } function n($o) { $o->n(); } }\n",
+                &["m 1/0/0", "n 1/0/0"],
+            ),
+            // The name in a comment, in a string, or as a value.
+            (
+                "a.c",
+                "void *f(void) { /* f() */ g(\"f()\"); return f; }\n",
+                &["f 1/0/0"],
+            ),
+            ("a.sh", "f() {\n  echo f # f\n}\n", &["f 1/0/0"]),
+        ]);
+    }
+
+    #[test]
+    fn test_the_decision_points_of_each_language() {
+        assert_rows(&[
+            (
+                "a.cpp",
+                "void f(std::vector<int> v) { for (int x : v) { if (x) { g(); } } }",
+                &["f 3/3/2"],
+            ),
+            (
+                "a.rb",
+                "def f(a, b)\n  return 1 if a\n  return 2 unless b\n  a += 1 while a < 3\n  b += 1 until b > 3\n  x = foo rescue nil\nend\n",
+                &["f 6/5/1"],
+            ),
+            ("b.rb", "def f(a, b)\n  if a && b || a\n    g\n  end\nend\n", &["f 4/3/1"]),
+            ("c.rb", "def f(a, b)\n  if a and b or a\n    g\n  end\nend\n", &["f 4/3/1"]),
+            ("a.py", "def f(a, b, c):\n    if a and b or c:\n        g()\n", &["f 4/3/1"]),
+            (
+                "b.py",
+                "def f(xs):\n    return [x for x in xs if x if x > 1]\n",
+                &["f 4/0/0"],
+            ),
+            (
+                "c.py",
+                "def f(x):\n    match x:\n        case 1 if x: g()\n        case _: h()\n",
+                &["f 2/1/1"],
+            ),
+            (
+                "a.sh",
+                "f() {\n  for ((i=0;i<3;i++)); do\n    if [ -n \"$i\" ]; then g; fi\n  done\n}\n",
+                &["f 3/3/2"],
+            ),
+            ("b.sh", "f() {\n  a && b || c\n}\n", &["f 3/0/0"]),
+            (
+                "a.rs",
+                "fn f(x: Option<u8>, b: bool) { if let Some(y) = x && b && y > 1 { g(); } }",
+                &["f 4/2/1"],
+            ),
+            ("a.php", "<?php\nfunction f($a) { if ($a and $a or $a) { g(); } }\n", &["f 4/3/1"]),
+            ("a.go", "package p\nfunc f(a bool) { for a { if a && a { g() } } }\n", &["f 4/4/2"]),
+            ("a.js", "function f(a) { for (const x of a) { if (a && a) { g(); } } }", &["f 4/4/2"]),
+            ("a.ts", "function f(a: any) { for (const x of a) { if (a && a) { g(); } } }", &["f 4/4/2"]),
+            ("A.java", "class A { void f(int[] a) { for (int x : a) { if (B && B) { g(); } } } }", &["f 4/4/2"]),
+            ("A.cs", "class A { void F(int[] a) { foreach (int x in a) { if (B && B) { G(); } } } }", &["F 4/4/2"]),
+            ("a.c", "void f(int a) { for (;;) { if (a && a) { g(); } } }", &["f 4/4/2"]),
+        ]);
+    }
+
+    #[test]
+    fn test_the_parameters_and_the_initializers_are_a_part_of_the_function() {
+        assert_rows(&[
+            (
+                "a.js",
+                "function f(a = b ? 1 : 2) { return a; }",
+                &["f 2/1/1"],
+            ),
+            (
+                "a.cpp",
+                "struct A { int x; A(int y) : x(y ? 1 : 2) {} };",
+                &["A 2/1/1"],
+            ),
+            (
+                "a.py",
+                "def f(a=1 if B else 2):\n    return a\n",
+                &["f 2/1/1"],
+            ),
+            // The compiler evaluates these parts.
+            (
+                "b.cpp",
+                "void f() noexcept(A && B) { static_assert(A && B); }",
+                &["f 1/0/0"],
+            ),
+            (
+                "A.java",
+                "class A { @T(x = B ? 1 : 2) void f() {} }",
+                &["f 1/0/0"],
+            ),
+            (
+                "A.cs",
+                "class A { [T(B ? 1 : 2)] void F() {} }",
+                &["F 1/0/0"],
+            ),
+        ]);
+    }
+
+    /// Each decision point of a file is in exactly one function, or outside
+    /// the functions.
+    #[test]
+    fn test_each_decision_point_counts_one_time() {
+        let nested = [
+            ("a.go", "package p\nvar v = func(a bool) { if a { g() } }\nfunc f(a bool) { if a { h := func() { if a { g() } }; h() } }\n", 3),
+            ("a.rs", "static V: fn(bool) = |a| { if a { g(); } };\nfn f(a: bool) { if a { g(); } fn h(a: bool) { let k = || if a { g(); }; } }\n", 3),
+            ("a.py", "if A: g()\nclass C:\n    x = 1 if A else 2\n    def f(self):\n        if A: g()\n        h = lambda: 1 if A else 2\n", 4),
+            ("a.js", "if (A) { g(); }\nfunction f(a) { if (a) { g(() => a ? 1 : 2); } class K { m() { if (a) { g(); } } } }\n", 4),
+            ("a.ts", "if (A) { g(); }\nfunction f(a: any) { if (a) { g(() => a ? 1 : 2); } class K { m() { if (a) { g(); } } } }\n", 4),
+            ("a.tsx", "const F = () => <div>{A ? 1 : 2}</div>;\nif (A) { g(); }\n", 2),
+            ("a.jsx", "const F = () => <div>{A ? 1 : 2}</div>;\nif (A) { g(); }\n", 2),
+            ("A.java", "class A { int x = B ? 1 : 2; { if (B) { g(); } } static { if (B) { g(); } } A() { if (B) { g(); } } Runnable r = () -> { if (B) { g(); } }; }", 5),
+            ("a.c", "int x = 1 ? 2 : 3;\nvoid f(int a) { if (a) { g(); } }\n", 2),
+            ("a.cpp", "struct A { int x = B ? 1 : 2; A() : x(B ? 1 : 2) { if (B) { g([] { if (B) { g(); } }); } } };\n", 4),
+            ("A.cs", "class A { int x = B ? 1 : 2; int P { get { if (B) { G(); } return 1; } } void F() { void H() { if (B) { G(() => B ? 1 : 2); } } } }", 4),
+            ("a.rb", "g if A\nclass C\n  h if A\n  def f(a)\n    g if a\n    k = -> { g if a }\n    a.each { |x| g if x }\n  end\nend\n", 5),
+            ("a.php", "<?php\nif (A) { g(); }\n$v = fn($a) => $a ? 1 : 2;\nclass C { function f($a) { if ($a) { g(function() { if (A) { g(); } }); } } }\n", 4),
+            ("a.sh", "if a; then b; fi\nf() {\n  if a; then b; fi\n  h() {\n    if a; then b; fi\n  }\n}\n", 3),
+        ];
+        for (file, code, expected) in nested {
+            let parsed = parse(file, code);
+            let measures = FileMeasures::of(&parsed);
+            let total: u32 = std::iter::once(&measures.outside)
+                .chain(&measures.functions)
+                .map(|measure| measure.decisions)
+                .sum();
+            assert_eq!(total, expected, "{file}");
+        }
     }
 }

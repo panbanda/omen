@@ -14,7 +14,7 @@ use rayon::prelude::*;
 
 use crate::analyzers::complexity::analyze_symbols_complexity;
 use crate::core::progress::is_tty;
-use crate::core::{Error, FileSet, Result, SourceFile};
+use crate::core::{is_dot_h, Error, FileSet, HeaderLanguage, Result, SourceFile};
 use crate::index::extract::extract_file;
 
 use super::cache::{CachedSymbol, EmbeddingCache};
@@ -329,10 +329,15 @@ pub struct SyncStats {
     pub errors: usize,
 }
 
-/// Hash a file's contents.
+/// Hash a file's contents. The hash of a `.h` file also has the language that
+/// the configuration gives it, because the chunks of the file depend on it.
 pub fn hash_file(path: &Path) -> Result<String> {
-    let contents = std::fs::read(path)
+    let mut contents = std::fs::read(path)
         .map_err(|e| Error::analysis(format!("Failed to read {}: {}", path.display(), e)))?;
+    let header_language = HeaderLanguage::of_process();
+    if is_dot_h(path) && header_language != HeaderLanguage::Auto {
+        contents.push(header_language as u8);
+    }
     Ok(hash_bytes(&contents))
 }
 

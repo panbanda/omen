@@ -108,21 +108,6 @@ pub fn symbol_security(analysis: &analysis::Analysis, symbol_key: &str) -> Symbo
     }
 }
 
-/// The sinks of one parsed file, with the imports and the references of that file only.
-///
-/// The index of one file cannot see a repository definition. Thus the result can have
-/// a sink that a repository index does not have.
-pub fn sinks_of_source(parsed: &crate::parser::ParseResult, file: &str) -> Vec<Sink> {
-    use super::extract::{extract_file, link_files};
-    use super::imports::{resolve_imports, Manifests};
-    use super::resolve::resolve_references;
-    let mut files = vec![extract_file(parsed, file)];
-    link_files(&mut files);
-    resolve_imports(&mut files, &Manifests::default());
-    resolve_references(&mut files);
-    find_sinks(std::slice::from_ref(parsed), &files)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SinkCategory {

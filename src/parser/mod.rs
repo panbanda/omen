@@ -1,5 +1,6 @@
 //! Tree-sitter based multi-language parser.
 
+pub mod header;
 pub mod queries;
 pub mod vue;
 
@@ -16,7 +17,7 @@ use std::sync::Arc;
 
 use tree_sitter::{Language as TsLanguage, Parser as TsParser, Tree};
 
-use crate::core::{Error, Language, Result, SourceFile};
+use crate::core::{Error, HeaderLanguage, Language, Result, SourceFile};
 
 // Thread-local parser cache to avoid lock contention in parallel parsing.
 // Each rayon worker thread gets its own set of parsers.
@@ -52,15 +53,25 @@ impl Parser {
     }
 
     /// Parse content with explicit language.
+    ///
+    /// For a `.h` file, C means that the content selects C or C++, see
+    /// `header`. `ParseResult::language` is the language of the tree.
     pub fn parse(&self, content: &[u8], lang: Language, path: &Path) -> Result<ParseResult> {
         if vue::is_component(path) {
             return self.parse_component(content, path);
         }
-        let tree = Self::parse_text(content, lang, path)?;
+        let mut tree = Self::parse_text(content, lang, path)?;
+        let mut language = lang;
+        if lang == Language::C {
+            let setting = HeaderLanguage::of_process();
+            (tree, language) = header::select(setting, path, content, tree, || {
+                Self::parse_text(content, Language::Cpp, path)
+            })?;
+        }
         Ok(ParseResult {
             tree: Arc::new(tree),
             source: content.to_vec(),
-            language: lang,
+            language,
             path: path.to_path_buf(),
             component: None,
         })
@@ -210,7 +221,7 @@ pub fn get_tree_sitter_language(lang: Language) -> Result<TsLanguage> {
 /// `const h = function named() {}` callers use `h`, while `named` is only
 /// visible inside the body. Anything that indexes symbols -- dead code, the
 /// repo map, outlines, semantic search -- must key off `binding_name` and
-/// skip functions where it is `None`. Complexity, which measures bodies
+/// skip functions where it is `None`. Complexity, which measures code
 /// rather than names, uses every function regardless.
 #[derive(Debug, Clone, Default)]
 pub struct FunctionNode {
@@ -232,23 +243,23 @@ pub struct FunctionNode {
 /// Extract functions from a parse result.
 pub fn extract_functions(result: &ParseResult) -> Vec<FunctionNode> {
     let mut functions = Vec::new();
-    let function_types = get_function_node_types(result.language);
     // The ancestors of the node of the cursor, the nearest last. `Node::parent` searches from
     // the root, so the walk gives the ancestors that it knows.
     let mut ancestors: Vec<tree_sitter::Node<'_>> = Vec::new();
+    // The number of functions around the node, and for each ancestor whether it is a function.
+    let mut functions_around = 0usize;
+    let mut is_function: Vec<bool> = Vec::new();
     let mut cursor = result.root_node().walk();
     loop {
         let node = cursor.node();
-        if function_types.contains(&node.kind()) {
-            let parents = ancestors.iter().rev().copied();
-            if let Some(func) =
-                extract_function_info(&node, parents, &result.source, result.language)
-            {
-                functions.push(func);
-            }
-        }
+        let parents = ancestors.iter().rev().copied();
+        let function = function_at(&node, functions_around > 0, parents, result);
+        let found = function.is_some();
+        functions.extend(function);
         if cursor.goto_first_child() {
             ancestors.push(node);
+            is_function.push(found);
+            functions_around += usize::from(found);
             continue;
         }
         while !cursor.goto_next_sibling() {
@@ -256,8 +267,96 @@ pub fn extract_functions(result: &ParseResult) -> Vec<FunctionNode> {
                 return functions;
             }
             ancestors.pop();
+            functions_around -= usize::from(is_function.pop().unwrap_or(false));
         }
     }
+}
+
+/// The function that starts at the node, or `None` when the node does not
+/// start a function of its own.
+///
+/// An anonymous function in a different function is a part of that function.
+/// Outside each function it is a function of its own, with the name
+/// `<anonymous>:<line>`. In JavaScript and TypeScript, each function value is
+/// a function of its own. `ancestors` gives the parent of the node, then the
+/// parent of the parent, and so on.
+pub fn function_at<'tree>(
+    node: &tree_sitter::Node<'tree>,
+    in_function: bool,
+    ancestors: impl IntoIterator<Item = tree_sitter::Node<'tree>>,
+    result: &ParseResult,
+) -> Option<FunctionNode> {
+    if is_function_node(node, &result.source, result.language) {
+        return extract_function_info(node, ancestors, &result.source, result.language);
+    }
+    if in_function || !is_anonymous_function(node, &result.source, result.language) {
+        return None;
+    }
+    let start_line = node.start_position().row as u32 + 1;
+    Some(FunctionNode {
+        name: format!("<anonymous>:{start_line}"),
+        binding_name: None,
+        is_bound: false,
+        start_line,
+        end_line: node.end_position().row as u32 + 1,
+        body_byte_range: function_body_byte_range(node),
+    })
+}
+
+/// Whether the node is a function that the reports show as its own function.
+///
+/// A C# accessor without a body, as in `{ get; set; }`, has no code. A C#
+/// property is a function only when it has the body of its `get` accessor, as
+/// `int Size => count;` has. A C or C++ node without a function name comes
+/// from a macro that the grammar cannot read.
+pub fn is_function_node(node: &tree_sitter::Node<'_>, source: &[u8], lang: Language) -> bool {
+    let kind = node.kind();
+    if !get_function_node_types(lang).contains(&kind) {
+        return false;
+    }
+    match (lang, kind) {
+        (Language::CSharp, "property_declaration" | "indexer_declaration") => {
+            expression_body(node).is_some()
+        }
+        (Language::CSharp, "accessor_declaration") | (Language::Php, "property_hook") => {
+            node.child_by_field_name("body").is_some()
+        }
+        (Language::C | Language::Cpp, _) => extract_c_function_name(node, source).is_some(),
+        _ => true,
+    }
+}
+
+/// Whether the node is a function value without a name that is a part of the
+/// function that contains it: a closure or a lambda. A Ruby block is not one:
+/// it shares the scope of its method.
+pub fn is_anonymous_function(node: &tree_sitter::Node<'_>, source: &[u8], lang: Language) -> bool {
+    let kind = node.kind();
+    if !node.is_named() || !get_anonymous_function_node_types(lang).contains(&kind) {
+        return false;
+    }
+    // The Ruby calls `lambda { }`, `proc { }`, and `Proc.new { }` make a
+    // function value from their block.
+    if lang == Language::Ruby && kind == "call" {
+        if node.child_by_field_name("block").is_none() {
+            return false;
+        }
+        let text = |field: &str| {
+            node.child_by_field_name(field)
+                .and_then(|part| part.utf8_text(source).ok())
+        };
+        return matches!(
+            (text("receiver"), text("method")),
+            (None, Some("lambda" | "proc")) | (Some("Proc"), Some("new"))
+        );
+    }
+    true
+}
+
+/// The body of a C# property or indexer that has only the expression of its
+/// `get` accessor.
+fn expression_body<'tree>(node: &tree_sitter::Node<'tree>) -> Option<tree_sitter::Node<'tree>> {
+    node.child_by_field_name("value")
+        .filter(|value| value.kind() == "arrow_expression_clause")
 }
 
 /// What a walk does after it visits a node.
@@ -311,36 +410,66 @@ pub fn find_preorder<'tree>(
     found
 }
 
-/// Get the AST node kinds that represent a function/method definition in
-/// `lang`. This is the same list `extract_functions` uses to decide what
-/// counts as its own reportable function -- reused by the complexity
-/// analyzer to identify function-definition nodes precisely (narrower than
-/// a loose `kind.contains("function")` substring match, which can admit
-/// non-definition kinds in some grammars).
-pub fn get_function_node_types(lang: Language) -> Vec<&'static str> {
+/// The node kinds of the functions that the reports show as their own
+/// function. `is_function_node` gives the conditions that some kinds have.
+pub fn get_function_node_types(lang: Language) -> &'static [&'static str] {
     match lang {
-        Language::Go => vec!["function_declaration", "method_declaration"],
-        Language::Rust => vec!["function_item", "impl_item"],
-        Language::Python => vec!["function_definition"],
-        Language::TypeScript | Language::JavaScript | Language::Tsx | Language::Jsx => {
-            // TypeScript's bodyless `function_signature`, `method_signature`
-            // and `abstract_method_signature` are deliberately absent: they
-            // declare a type, not an implementation, so there is no body to
-            // measure.
-            vec![
-                "function_declaration",
-                "generator_function_declaration",
-                "method_definition",
-                "arrow_function",
-                "function_expression",
-                "generator_function",
-            ]
-        }
-        Language::Java | Language::CSharp => vec!["method_declaration", "constructor_declaration"],
-        Language::C | Language::Cpp => vec!["function_definition"],
-        Language::Ruby => vec!["method", "singleton_method"],
-        Language::Php => vec!["function_definition", "method_declaration"],
-        Language::Bash => vec!["function_definition"],
+        Language::Go => &["function_declaration", "method_declaration"],
+        Language::Rust => &["function_item"],
+        Language::Python => &["function_definition"],
+        // TypeScript's bodyless `function_signature`, `method_signature`
+        // and `abstract_method_signature` are deliberately absent: they
+        // declare a type, not an implementation, so there is no body to
+        // measure.
+        Language::TypeScript | Language::JavaScript | Language::Tsx | Language::Jsx => &[
+            "function_declaration",
+            "generator_function_declaration",
+            "method_definition",
+            "arrow_function",
+            "function_expression",
+            "generator_function",
+        ],
+        Language::Java => &[
+            "method_declaration",
+            "constructor_declaration",
+            "compact_constructor_declaration",
+        ],
+        Language::CSharp => &[
+            "method_declaration",
+            "constructor_declaration",
+            "destructor_declaration",
+            "operator_declaration",
+            "conversion_operator_declaration",
+            "local_function_statement",
+            "accessor_declaration",
+            "property_declaration",
+            "indexer_declaration",
+        ],
+        Language::C | Language::Cpp => &["function_definition"],
+        Language::Ruby => &["method", "singleton_method"],
+        Language::Php => &["function_definition", "method_declaration", "property_hook"],
+        Language::Bash => &["function_definition"],
+    }
+}
+
+/// The node kinds of the functions without a name that are a part of the
+/// function that contains them. See `is_anonymous_function`. JavaScript and
+/// TypeScript have none, because each function value is its own function.
+pub fn get_anonymous_function_node_types(lang: Language) -> &'static [&'static str] {
+    match lang {
+        Language::Go => &["func_literal"],
+        Language::Rust => &["closure_expression"],
+        Language::Python => &["lambda"],
+        Language::Java | Language::Cpp => &["lambda_expression"],
+        Language::CSharp => &["lambda_expression", "anonymous_method_expression"],
+        Language::Ruby => &["lambda", "call"],
+        Language::Php => &["anonymous_function", "arrow_function"],
+        Language::TypeScript
+        | Language::JavaScript
+        | Language::Tsx
+        | Language::Jsx
+        | Language::C
+        | Language::Bash => &[],
     }
 }
 
@@ -526,7 +655,8 @@ fn extract_function_info<'tree>(
 
         (name, binding_name)
     } else {
-        let name = find_child_by_field(node, "name", source)
+        let name = member_function_name(node, ancestors, source)
+            .or_else(|| find_child_by_field(node, "name", source))
             .or_else(|| find_named_child(node, "identifier", source))
             .or_else(|| find_named_child(node, "property_identifier", source))
             .or_else(|| {
@@ -553,6 +683,51 @@ fn extract_function_info<'tree>(
     })
 }
 
+/// The name of a C# or PHP function that has no name of its own: an accessor
+/// (`Size.get`, `this[].set`), a destructor (`~Shop`), an operator
+/// (`operator +`), a conversion (`operator int`), and a PHP property hook
+/// (`size.get`).
+fn member_function_name<'tree>(
+    node: &tree_sitter::Node<'tree>,
+    ancestors: impl IntoIterator<Item = tree_sitter::Node<'tree>>,
+    source: &[u8],
+) -> Option<String> {
+    let of_property = |property: tree_sitter::Node<'_>| match property.kind() {
+        "indexer_declaration" => Some("this[]".to_string()),
+        _ => find_child_by_field(&property, "name", source),
+    };
+    match node.kind() {
+        "destructor_declaration" => {
+            find_child_by_field(node, "name", source).map(|name| format!("~{name}"))
+        }
+        "operator_declaration" => {
+            find_child_by_field(node, "operator", source).map(|name| format!("operator {name}"))
+        }
+        "conversion_operator_declaration" => {
+            find_child_by_field(node, "type", source).map(|name| format!("operator {name}"))
+        }
+        "property_declaration" | "indexer_declaration" => {
+            of_property(*node).map(|name| format!("{name}.get"))
+        }
+        "accessor_declaration" => {
+            let accessor = find_child_by_field(node, "name", source)?;
+            // The accessor list is the parent.
+            let property = ancestors.into_iter().nth(1)?;
+            of_property(property).map(|name| format!("{name}.{accessor}"))
+        }
+        "property_hook" => {
+            let hook = find_named_child(node, "name", source)?;
+            let property = ancestors.into_iter().nth(1)?;
+            let name = find_child_by_field(&property, "name", source).or_else(|| {
+                let element = find_node_child(&property, "property_element")?;
+                find_child_by_field(&element, "name", source)
+            })?;
+            Some(format!("{}.{hook}", name.trim_start_matches('$')))
+        }
+        _ => None,
+    }
+}
+
 /// Get a function-like node's body node, if present.
 ///
 /// Shared by `extract_function_info` (to populate
@@ -562,6 +737,7 @@ fn extract_function_info<'tree>(
 fn function_body_node<'a>(node: &tree_sitter::Node<'a>) -> Option<tree_sitter::Node<'a>> {
     node.child_by_field_name("body")
         .or_else(|| find_node_child(node, "block"))
+        .or_else(|| expression_body(node))
 }
 
 /// Get the byte range of a function-like node's body, if present.

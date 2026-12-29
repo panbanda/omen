@@ -22,6 +22,12 @@ exclude_tests = true
 # stderr. "error" also exits with status 2 on a violation.
 # The `--gate` flag overrides the value of `gate`.
 
+[languages]
+# The language of the files with the extension `.h`, which C and C++ share:
+# "auto", "c", or "cpp". With "auto", the content of each file gives the
+# language: a file is C++ when it is not correct C and has a C++ construct.
+h = "auto"
+
 [complexity]
 gate = "off"
 # The highest cyclomatic complexity that the gate accepts.

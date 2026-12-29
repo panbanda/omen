@@ -1,6 +1,7 @@
 //! Language detection and enumeration.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -24,11 +25,58 @@ pub enum Language {
     Bash,
 }
 
+/// The language of the files with the extension `.h`, as the key `h` of the
+/// `[languages]` table gives it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HeaderLanguage {
+    /// The content of each file selects C or C++. See `crate::parser::header`.
+    #[default]
+    Auto,
+    C,
+    Cpp,
+}
+
+/// The value of `HeaderLanguage` for the process. A process reads one
+/// configuration, and each parser of the process must give the same answer.
+static HEADER_LANGUAGE: AtomicU8 = AtomicU8::new(HeaderLanguage::Auto as u8);
+
+impl HeaderLanguage {
+    /// Sets the language of the `.h` files for the process. Call it after the
+    /// configuration is read and before the first parse.
+    pub fn set_for_process(self) {
+        HEADER_LANGUAGE.store(self as u8, Ordering::Relaxed);
+    }
+
+    /// The language of the `.h` files for the process.
+    pub fn of_process() -> Self {
+        match HEADER_LANGUAGE.load(Ordering::Relaxed) {
+            value if value == Self::C as u8 => Self::C,
+            value if value == Self::Cpp as u8 => Self::Cpp,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// The file has the extension `.h`, which C and C++ share.
+pub fn is_dot_h(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("h"))
+}
+
 impl Language {
     /// Detect language from file path based on extension.
+    ///
+    /// The extension `.h` gives C, or the language of the configuration. The
+    /// content of the file can make it C++: `ParseResult::language` is the
+    /// language of the file after the parse.
     pub fn detect(path: &Path) -> Option<Self> {
         let extension = path.extension()?.to_str()?;
-        Self::from_extension(extension)
+        let language = Self::from_extension(extension);
+        if is_dot_h(path) && HeaderLanguage::of_process() == HeaderLanguage::Cpp {
+            return Some(Self::Cpp);
+        }
+        language
     }
 
     /// The language of a file from its path, or from its content for a Vue

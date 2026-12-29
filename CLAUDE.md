@@ -245,12 +245,14 @@ Omen is a code analysis tool where accuracy is paramount. When making changes:
 
 Go, Rust, Python, TypeScript, JavaScript, TSX/JSX, Java, C, C++, C#, Ruby, PHP, Bash
 
+The path does not give the language of a `.h` file. `src/parser/header.rs` selects C or C++ from the content, and the key `h` of the `[languages]` table replaces the rule. After a parse, read `ParseResult::language` and not `Language::detect`.
+
 ### Multi-language requirements
 
 Any analyzer feature that operates on source code must be implemented and tested for all supported languages where the feature applies. This includes:
 
 - **TDG critical defect detection**: Each language defines its own dangerous patterns detected via tree-sitter AST (not string matching). Tests must cover both detection of real calls and rejection of false positives in string literals/comments.
-- **Complexity analysis**: Decision-point node types must be defined per language in `parser/queries.rs`.
+- **Complexity analysis**: Decision-point node types must be defined per language in `parser/queries.rs`. `docs/COMPLEXITY.md` gives the rules.
 - **Dead code detection**: Language-specific entry points, visibility rules, and export conventions must be handled.
 - **Cohesion (CK metrics)**: Class-equivalent constructs must be defined per language (e.g. Rust struct+impl, Go struct+methods).
 

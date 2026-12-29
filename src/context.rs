@@ -94,7 +94,11 @@ const ENTRY_POINT_TABLE: &[(&str, &str)] = &[
 
 /// Build the directory summary tree from a file set, depth-capped at 3 levels from root.
 /// Deeper paths are rolled up into their depth-3 ancestor directory.
-fn build_tree(root: &Path, files: &FileSet) -> Vec<DirSummary> {
+fn build_tree(
+    root: &Path,
+    files: &FileSet,
+    language_of: impl Fn(&Path) -> Option<Language>,
+) -> Vec<DirSummary> {
     // Map from directory path (depth-capped) to (file count, language set).
     let mut dir_map: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
 
@@ -128,7 +132,7 @@ fn build_tree(root: &Path, files: &FileSet) -> Vec<DirSummary> {
         let entry = dir_map.entry(dir_key).or_insert((0, BTreeSet::new()));
         entry.0 += 1;
 
-        if let Some(lang) = Language::detect(file_path) {
+        if let Some(lang) = language_of(file_path) {
             entry.1.insert(lang.display_name().to_string());
         }
     }
@@ -221,11 +225,23 @@ pub fn build_context_with_source(
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "unknown".to_string());
 
-    let languages = summarize_languages(files);
+    // The index has the language of a `.h` file, which its path does not give.
+    let index = ctx.code_index()?;
+    let language_of = |path: &Path| {
+        let name = path.strip_prefix(root).unwrap_or(path);
+        let name = name.to_string_lossy().replace('\\', "/");
+        index
+            .files
+            .binary_search_by(|facts| facts.file.as_str().cmp(&name))
+            .map(|position| index.files[position].language)
+            .ok()
+            .or_else(|| Language::detect(path))
+    };
+    let languages = summarize_languages(files, language_of);
     let symbol_limit = max_symbols.unwrap_or(25);
     let risk_limit = max_risks.unwrap_or(25);
 
-    let tree = build_tree(root, files);
+    let tree = build_tree(root, files, language_of);
     let entry_points = detect_entry_points(root, files);
 
     let repomap = repomap::Analyzer::default().analyze(&ctx)?;
@@ -424,10 +440,13 @@ impl Context {
     }
 }
 
-fn summarize_languages(files: &FileSet) -> Vec<LanguageSummary> {
+fn summarize_languages(
+    files: &FileSet,
+    language_of: impl Fn(&Path) -> Option<Language>,
+) -> Vec<LanguageSummary> {
     let mut counts = std::collections::BTreeMap::<String, usize>::new();
     for file in files.files() {
-        if let Some(language) = Language::detect(file) {
+        if let Some(language) = language_of(file) {
             *counts
                 .entry(language.display_name().to_string())
                 .or_default() += 1;
@@ -664,7 +683,7 @@ mod tests {
 
         let config = Config::default();
         let files = FileSet::from_path(temp.path(), &config).unwrap();
-        let tree = build_tree(temp.path(), &files);
+        let tree = build_tree(temp.path(), &files, Language::detect);
 
         // Sorted by path (BTreeMap guarantees this)
         let paths: Vec<&str> = tree.iter().map(|d| d.path.as_str()).collect();

@@ -1,26 +1,28 @@
 //! Technical Debt Gradient (TDG) analyzer.
 //!
 //! Computes a 0-100 score (higher is better) based on:
-//! - Structural complexity (cyclomatic)
+//! - Structural complexity (the largest cyclomatic complexity of a function)
 //! - Semantic complexity (nesting depth)
 //! - Code duplication
-//! - Coupling (imports)
-//! - Documentation coverage
+//! - Coupling (the number of different modules that the file imports)
+//! - Documentation coverage (the part of the lines that have a comment)
 //! - Consistency (indentation style)
 //! - Hotspot (churn x complexity from git history)
 //! - Temporal coupling (files that change together)
 
-use std::collections::HashMap;
-use std::ops::Range;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::analyzers::{complexity, hotspot, temporal};
-use crate::core::{AnalysisContext, Analyzer as AnalyzerTrait, Result};
-use crate::index::test_code::test_ranges_of_tree;
-use crate::parser::{ParseResult, Parser};
+use crate::core::{AnalysisContext, Analyzer as AnalyzerTrait, Language, Result};
+use crate::index::build::CodeIndex;
+use crate::index::extract::FileSymbols;
+use crate::index::model::ImportKind;
+use crate::parser::queries::get_comment_node_types;
+use crate::parser::{walk_preorder, ParseResult, Parser, Walk};
 
 /// TDG weight configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,41 +150,47 @@ impl Analyzer {
             }
         }
 
-        let language = Language::from_extension(path);
-        self.analyze_source(&content, language, path.to_string_lossy().as_ref())
+        self.analyze_source(&content, path.to_string_lossy().as_ref())
     }
 
-    /// Analyze source code and return its TDG score.
-    pub fn analyze_source(
-        &self,
-        source: &str,
-        language: Language,
-        file_path: &str,
-    ) -> Result<Score> {
+    /// Analyze source code and return its TDG score. The path gives the
+    /// language. A file without a language keeps the full points of each
+    /// component that needs the syntax.
+    pub fn analyze_source(&self, source: &str, file_path: &str) -> Result<Score> {
         let mut penalties = Vec::new();
+        let parsed = parse_source(source, file_path);
+        // The index of one file does not know a definition of a different
+        // file. Thus a sink of the file can be absent from `omen security`.
+        let index = parsed.as_ref().map(CodeIndex::of_file);
+        let facts = index.as_ref().and_then(|index| index.files.first());
+        let structure = parsed.as_ref().map(complexity::structure_of_file);
 
         let mut score = Score::new();
-        score.language = language;
-        score.confidence = language.confidence();
+        score.language = parsed
+            .as_ref()
+            .map_or(FileLanguage::Unknown, |parsed| parsed.language.into());
+        score.confidence = score.language.confidence();
         score.file = file_path.to_string();
-        let parsed = parse_source(source, language, file_path);
 
         // Analyze each component
-        score.structural_complexity = self.analyze_structural_complexity(source, &mut penalties);
-        score.semantic_complexity =
-            self.analyze_semantic_complexity(parsed.as_ref(), &mut penalties);
+        score.structural_complexity = self.analyze_structural_complexity(
+            structure.map_or(1, |structure| structure.max_cyclomatic),
+            &mut penalties,
+        );
+        score.semantic_complexity = self.analyze_semantic_complexity(
+            structure.map_or(0, |structure| structure.max_nesting),
+            &mut penalties,
+        );
         score.duplication_ratio = self.analyze_duplication(source, &mut penalties);
-        score.coupling_score = self.analyze_coupling(source);
-        score.doc_coverage = self.analyze_documentation(source, language);
+        score.coupling_score = self.analyze_coupling(facts.map_or(0, imported_module_count));
+        score.doc_coverage = self.analyze_documentation(source, parsed.as_ref());
         score.consistency_score = self.analyze_consistency(source);
 
         // Check for critical defects
-        let (defect_count, has_critical) = match &parsed {
-            Some(parsed) => self.count_critical_defects(source, language, parsed),
-            None => (0, false),
-        };
-        score.critical_defects_count = defect_count;
-        score.has_critical_defects = has_critical;
+        if let (Some(parsed), Some(index)) = (&parsed, &index) {
+            score.critical_defects_count = count_critical_defects(parsed, index);
+            score.has_critical_defects = score.critical_defects_count > 0;
+        }
 
         // Store penalty attributions
         score.penalties_applied = penalties;
@@ -195,12 +203,10 @@ impl Analyzer {
 
     fn analyze_structural_complexity(
         &self,
-        source: &str,
+        cyclomatic: u32,
         penalties: &mut Vec<PenaltyAttribution>,
     ) -> f32 {
         let mut points = self.weights.structural_complexity;
-        let lines: Vec<&str> = source.lines().collect();
-        let cyclomatic = self.estimate_cyclomatic_complexity(&lines);
 
         if cyclomatic > self.thresholds.max_cyclomatic_complexity {
             let excess = (cyclomatic - self.thresholds.max_cyclomatic_complexity) as f32;
@@ -218,14 +224,13 @@ impl Analyzer {
 
     fn analyze_semantic_complexity(
         &self,
-        parsed: Option<&ParseResult>,
+        nesting_depth: u32,
         penalties: &mut Vec<PenaltyAttribution>,
     ) -> f32 {
         let mut points = self.weights.semantic_complexity;
-        let nesting_depth = nesting_depth(parsed);
 
-        if nesting_depth > self.thresholds.max_nesting_depth as i32 {
-            let excess = (nesting_depth - self.thresholds.max_nesting_depth as i32) as f32;
+        if nesting_depth > self.thresholds.max_nesting_depth {
+            let excess = (nesting_depth - self.thresholds.max_nesting_depth) as f32;
             let penalty = excess.min(10.0);
             penalties.push(PenaltyAttribution {
                 source_metric: "semantic_complexity".to_string(),
@@ -255,19 +260,7 @@ impl Analyzer {
         points.max(0.0)
     }
 
-    fn analyze_coupling(&self, source: &str) -> f32 {
-        let mut import_count = 0;
-        for line in source.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("use ")
-                || trimmed.starts_with("import ")
-                || trimmed.starts_with("from ")
-                || trimmed.starts_with("#include ")
-            {
-                import_count += 1;
-            }
-        }
-
+    fn analyze_coupling(&self, import_count: usize) -> f32 {
         let base_score = self.weights.coupling;
         if import_count > 20 {
             let penalty = ((import_count - 20) as f32 * 0.2).min(10.0);
@@ -277,32 +270,14 @@ impl Analyzer {
         }
     }
 
-    fn analyze_documentation(&self, source: &str, language: Language) -> f32 {
-        let lines: Vec<&str> = source.lines().collect();
-        let total_lines = lines.len();
+    fn analyze_documentation(&self, source: &str, parsed: Option<&ParseResult>) -> f32 {
+        let total_lines = source.lines().count();
         if total_lines == 0 {
             return self.weights.documentation;
         }
 
-        let doc_lines = lines
-            .iter()
-            .filter(|line| self.is_doc_comment(line.trim(), language))
-            .count();
-
-        let coverage = doc_lines as f32 / total_lines as f32;
+        let coverage = parsed.map_or(0, comment_line_count) as f32 / total_lines as f32;
         (coverage * self.weights.documentation).min(self.weights.documentation)
-    }
-
-    fn is_doc_comment(&self, line: &str, language: Language) -> bool {
-        match language {
-            Language::Rust => line.starts_with("///") || line.starts_with("//!"),
-            Language::Python => line.starts_with("\"\"\"") || line.starts_with("'''"),
-            Language::JavaScript | Language::TypeScript => {
-                line.starts_with("/**") || line.starts_with('*')
-            }
-            Language::Go => line.starts_with("//"),
-            _ => line.starts_with("//") || line.starts_with("/*"),
-        }
     }
 
     fn analyze_consistency(&self, source: &str) -> f32 {
@@ -336,43 +311,6 @@ impl Analyzer {
         consistency * self.weights.consistency
     }
 
-    fn estimate_cyclomatic_complexity(&self, lines: &[&str]) -> u32 {
-        let mut complexity = 1u32; // Base complexity
-
-        for line in lines {
-            let trimmed = line.trim();
-
-            // Control flow statements
-            if trimmed.starts_with("if ") || trimmed.contains(" if ") {
-                complexity += 1;
-            }
-            if trimmed.starts_with("for ") || trimmed.contains(" for ") {
-                complexity += 1;
-            }
-            if trimmed.starts_with("while ") || trimmed.contains(" while ") {
-                complexity += 1;
-            }
-            if trimmed.starts_with("match ") || trimmed.contains(" match ") {
-                complexity += 1;
-            }
-            if trimmed.starts_with("switch ") || trimmed.contains(" switch ") {
-                complexity += 1;
-            }
-            if trimmed.starts_with("case ") {
-                complexity += 1;
-            }
-            if trimmed.starts_with("select ") || trimmed.contains(" select ") {
-                complexity += 1;
-            }
-
-            // Logical operators add to complexity
-            complexity += trimmed.matches(" && ").count() as u32;
-            complexity += trimmed.matches(" || ").count() as u32;
-        }
-
-        complexity
-    }
-
     fn estimate_duplication_ratio(&self, source: &str) -> f32 {
         let lines: Vec<&str> = source
             .lines()
@@ -398,50 +336,6 @@ impl Analyzer {
             .sum();
 
         duplicates as f32 / lines.len() as f32
-    }
-
-    #[cfg(test)]
-    fn detect_critical_defects(&self, source: &str, language: Language) -> (i32, bool) {
-        match parse_source(source, language, "<tdg>") {
-            Some(parsed) => self.count_critical_defects(source, language, &parsed),
-            None => (0, false),
-        }
-    }
-
-    fn count_critical_defects(
-        &self,
-        source: &str,
-        language: Language,
-        parsed: &ParseResult,
-    ) -> (i32, bool) {
-        if parser_language(language).is_none() {
-            return (0, false);
-        }
-
-        let test_ranges = if language == Language::Rust {
-            test_ranges_of_tree(
-                parsed.tree.root_node(),
-                source.as_bytes(),
-                crate::core::Language::Rust,
-            )
-        } else {
-            Vec::new()
-        };
-
-        let is_go_test_file = language == Language::Go && source.contains("func Test");
-
-        let mut count = 0;
-        count_defect_nodes(
-            &parsed.tree.root_node(),
-            source.as_bytes(),
-            language,
-            &test_ranges,
-            is_go_test_file,
-            &mut count,
-        );
-
-        let count = count + critical_sinks(parsed, language);
-        (count, count > 0)
     }
 
     /// Compute per-file hotspot scores using git history analysis.
@@ -537,8 +431,7 @@ impl AnalyzerTrait for Analyzer {
                     .to_string_lossy()
                     .to_string();
 
-                let language = Language::from_extension(path);
-                if let Ok(mut score) = self.analyze_source(&content, language, &file_path) {
+                if let Ok(mut score) = self.analyze_source(&content, &file_path) {
                     // Apply hotspot score (higher hotspot = more risk = lower score)
                     // Hotspot score ranges 0-1, where 1 is worst (critical hotspot)
                     if let Some(&hs) = hotspot_scores.get(&file_path) {
@@ -571,49 +464,112 @@ impl AnalyzerTrait for Analyzer {
     }
 }
 
+/// The number of critical defects of the file. The test code of the file, which
+/// the shared rule of `index::test_code` gives, has no critical defect.
+fn count_critical_defects(parsed: &ParseResult, index: &CodeIndex) -> i32 {
+    let in_test = |byte| {
+        index
+            .files
+            .first()
+            .is_some_and(|facts| facts.is_test_at(byte))
+    };
+    count_defect_nodes(parsed, in_test) + critical_sinks(parsed, index)
+}
+
 /// Walk the AST to count critical defect nodes.
 ///
 /// Each language defines dangerous patterns (e.g. `.unwrap()` in Rust,
-/// `eval()` in Python). Only actual calls/invocations are matched --
+/// `panic()` in Go). Only actual calls/invocations are matched --
 /// string literals, comments, and attributes are structurally distinct
 /// node types in the AST and are never matched.
-fn count_defect_nodes(
-    node: &tree_sitter::Node,
-    source: &[u8],
-    language: Language,
-    test_ranges: &[Range<usize>],
-    is_go_test_file: bool,
-    count: &mut i32,
-) {
-    crate::parser::walk_preorder(*node, |node| {
-        // Skip nodes inside #[cfg(test)] modules
-        let start = node.start_byte();
-        if test_ranges
-            .iter()
-            .any(|r| start >= r.start && start < r.end)
+fn count_defect_nodes(parsed: &ParseResult, in_test: impl Fn(usize) -> bool) -> i32 {
+    let mut count = 0;
+    walk_preorder(parsed.root_node(), |node| {
+        if match_defect_node(&node, &parsed.source, parsed.language) && !in_test(node.start_byte())
         {
-            return crate::parser::Walk::SkipChildren;
-        }
-
-        if match_defect_node(&node, source, language, is_go_test_file) {
-            *count += 1;
+            count += 1;
             // Don't go into children of a matched node to avoid double-counting
-            return crate::parser::Walk::SkipChildren;
+            return Walk::SkipChildren;
         }
-        crate::parser::Walk::Children
+        Walk::Children
     });
+    count
+}
+
+/// The number of different modules that the file imports. The declaration of a
+/// Rust module file is not an import.
+fn imported_module_count(facts: &FileSymbols) -> usize {
+    facts
+        .imports
+        .iter()
+        .filter(|binding| binding.kind != ImportKind::ModuleDeclaration)
+        .map(|binding| {
+            // `use A\B\C;` of PHP names the class `C`, as `import a.b.C;` of
+            // Java does. The module path of the PHP binding is `A\B`.
+            let class = (facts.language == Language::Php)
+                .then_some(binding.imported_name.as_deref())
+                .flatten();
+            (binding.module_path.as_str(), class)
+        })
+        .collect::<BTreeSet<_>>()
+        .len()
+}
+
+/// The number of lines that have a part of a comment or of a Python docstring.
+/// The rule is the same for each language. A shebang line is not a comment.
+fn comment_line_count(parsed: &ParseResult) -> usize {
+    let kinds = get_comment_node_types(parsed.language);
+    let mut count = 0;
+    let mut next_row = 0;
+    walk_preorder(parsed.root_node(), |node| {
+        let is_comment = kinds.contains(&node.kind())
+            && !(node.start_byte() == 0 && parsed.source.starts_with(b"#!"));
+        let is_docstring = parsed.language == Language::Python && is_docstring(node);
+        if !is_comment && !is_docstring {
+            return Walk::Children;
+        }
+        let first = node.start_position().row.max(next_row);
+        let end = node.end_position();
+        // A Rust doc comment includes the line break.
+        let after = end.row + usize::from(end.column > 0);
+        if after > first {
+            count += after - first;
+            next_row = after;
+        }
+        Walk::SkipChildren
+    });
+    count
+}
+
+/// The node is the string that starts a Python module, class, or function.
+fn is_docstring(node: tree_sitter::Node<'_>) -> bool {
+    if node.kind() != "string" {
+        return false;
+    }
+    let Some(statement) = node.parent().filter(|parent| {
+        parent.kind() == "expression_statement" && parent.named_child_count() == 1
+    }) else {
+        return false;
+    };
+    let mut before = statement.prev_named_sibling();
+    while let Some(comment) = before.filter(|sibling| sibling.kind() == "comment") {
+        before = comment.prev_named_sibling();
+    }
+    before.is_none()
+        && statement.parent().is_some_and(|body| match body.kind() {
+            "module" => true,
+            "block" => body.parent().is_some_and(|owner| {
+                matches!(owner.kind(), "function_definition" | "class_definition")
+            }),
+            _ => false,
+        })
 }
 
 /// Check if a single AST node matches a critical defect pattern for the given language.
-fn match_defect_node(
-    node: &tree_sitter::Node,
-    source: &[u8],
-    language: Language,
-    is_go_test_file: bool,
-) -> bool {
+fn match_defect_node(node: &tree_sitter::Node, source: &[u8], language: Language) -> bool {
     match language {
         Language::Rust => match_rust_defect(node, source),
-        Language::Go => !is_go_test_file && match_call_to(node, source, "identifier", &["panic"]),
+        Language::Go => match_call_to(node, source, "identifier", &["panic"]),
         Language::Java => match_java_defect(node, source),
         _ => false,
     }
@@ -689,11 +645,8 @@ fn match_java_defect(node: &tree_sitter::Node, source: &[u8]) -> bool {
 /// table of `index::security` gives the sinks. A command with literal arguments is not
 /// a defect, and a sink in test code is not a defect. An `unsafe` block is a fact of
 /// `security`, and it is not a defect.
-fn critical_sinks(parsed: &crate::parser::ParseResult, language: Language) -> i32 {
-    if language == Language::Unknown {
-        return 0;
-    }
-    crate::index::security::sinks_of_source(parsed, "<tdg>")
+fn critical_sinks(parsed: &ParseResult, index: &CodeIndex) -> i32 {
+    crate::index::security::find_sinks(std::slice::from_ref(parsed), &index.files)
         .iter()
         .filter(|sink| sink.category.is_critical_defect() && !sink.flags.in_test)
         .filter(|sink| {
@@ -706,10 +659,12 @@ fn critical_sinks(parsed: &crate::parser::ParseResult, language: Language) -> i3
 
 // Types
 
-/// Programming language detected from file extension.
+/// The language of a file in the output. The names do not change when a
+/// grammar gets its own `core::Language`: TSX and JSX are `typescript`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Language {
+pub enum FileLanguage {
+    /// The path has no language, or omen cannot parse the file.
     #[default]
     Unknown,
     Rust,
@@ -722,31 +677,30 @@ pub enum Language {
     Cpp,
     CSharp,
     Ruby,
-    PHP,
-    Swift,
-    Kotlin,
+    Php,
+    Bash,
 }
 
-impl Language {
-    pub fn from_extension(path: &Path) -> Self {
-        match path.extension().and_then(|e| e.to_str()) {
-            Some("rs") => Self::Rust,
-            Some("go") => Self::Go,
-            Some("py") => Self::Python,
-            Some("js") => Self::JavaScript,
-            Some("ts") | Some("tsx") | Some("jsx") => Self::TypeScript,
-            Some("java") => Self::Java,
-            Some("c") | Some("h") => Self::C,
-            Some("cpp") | Some("cc") | Some("cxx") | Some("hpp") => Self::Cpp,
-            Some("cs") => Self::CSharp,
-            Some("rb") => Self::Ruby,
-            Some("php") => Self::PHP,
-            Some("swift") => Self::Swift,
-            Some("kt") | Some("kts") => Self::Kotlin,
-            _ => Self::Unknown,
+impl From<Language> for FileLanguage {
+    fn from(language: Language) -> Self {
+        match language {
+            Language::Rust => Self::Rust,
+            Language::Go => Self::Go,
+            Language::Python => Self::Python,
+            Language::JavaScript => Self::JavaScript,
+            Language::TypeScript | Language::Tsx | Language::Jsx => Self::TypeScript,
+            Language::Java => Self::Java,
+            Language::C => Self::C,
+            Language::Cpp => Self::Cpp,
+            Language::CSharp => Self::CSharp,
+            Language::Ruby => Self::Ruby,
+            Language::Php => Self::Php,
+            Language::Bash => Self::Bash,
         }
     }
+}
 
+impl FileLanguage {
     pub fn confidence(&self) -> f32 {
         if *self == Self::Unknown {
             0.5
@@ -756,36 +710,11 @@ impl Language {
     }
 }
 
-/// The grammar of a TDG language.
-fn parser_language(language: Language) -> Option<crate::core::Language> {
-    match language {
-        Language::Rust => Some(crate::core::Language::Rust),
-        Language::Go => Some(crate::core::Language::Go),
-        Language::Python => Some(crate::core::Language::Python),
-        Language::JavaScript => Some(crate::core::Language::JavaScript),
-        Language::TypeScript => Some(crate::core::Language::TypeScript),
-        Language::Java => Some(crate::core::Language::Java),
-        Language::C => Some(crate::core::Language::C),
-        Language::Cpp => Some(crate::core::Language::Cpp),
-        Language::CSharp => Some(crate::core::Language::CSharp),
-        Language::Ruby => Some(crate::core::Language::Ruby),
-        Language::PHP => Some(crate::core::Language::Php),
-        Language::Unknown | Language::Swift | Language::Kotlin => None,
-    }
-}
-
-/// Parse the source with the grammar of its path. The TDG language has no
-/// TSX, JSX, or Bash, so the path decides first, then the TDG language.
-fn parse_source(source: &str, language: Language, file_path: &str) -> Option<ParseResult> {
+/// Parses the source with the grammar of its path.
+fn parse_source(source: &str, file_path: &str) -> Option<ParseResult> {
     let path = Path::new(file_path);
-    let grammar = crate::core::Language::detect(path).or_else(|| parser_language(language))?;
-    Parser::new().parse(source.as_bytes(), grammar, path).ok()
-}
-
-/// The maximum nesting depth of the file, with the nesting kinds of the
-/// cognitive complexity. A file that has no grammar has no nesting.
-fn nesting_depth(parsed: Option<&ParseResult>) -> i32 {
-    parsed.map_or(0, |parsed| complexity::max_nesting_of_file(parsed) as i32)
+    let language = Language::detect_with_content(path, source.as_bytes())?;
+    Parser::new().parse(source.as_bytes(), language, path).ok()
 }
 
 /// Letter grade from A+ to F.
@@ -867,6 +796,7 @@ pub struct Score {
     pub hotspot_score: f32,
     #[serde(serialize_with = "crate::core::decimal::f32_as_decimal")]
     pub temporal_coupling_score: f32,
+    /// Not a component of the score. The value is always 0.
     #[serde(serialize_with = "crate::core::decimal::f32_as_decimal")]
     pub entropy_score: f32,
 
@@ -878,7 +808,7 @@ pub struct Score {
     // Metadata
     #[serde(serialize_with = "crate::core::decimal::f32_as_decimal")]
     pub confidence: f32,
-    pub language: Language,
+    pub language: FileLanguage,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub file: String,
     pub critical_defects_count: i32,
@@ -912,7 +842,7 @@ impl Score {
             total: 100.0,
             grade: Grade::APlus,
             confidence: 1.0,
-            language: Language::Unknown,
+            language: FileLanguage::Unknown,
             file: String::new(),
             critical_defects_count: 0,
             has_critical_defects: false,
@@ -930,27 +860,16 @@ impl Score {
         self.consistency_score = self.consistency_score.clamp(0.0, 10.0);
         self.hotspot_score = self.hotspot_score.clamp(0.0, 10.0);
         self.temporal_coupling_score = self.temporal_coupling_score.clamp(0.0, 10.0);
-        self.entropy_score = self.entropy_score.clamp(0.0, 10.0);
 
-        // Sum all components
-        let raw_total = self.structural_complexity
+        // The largest values of the components add up to 100.
+        self.total = self.structural_complexity
             + self.semantic_complexity
             + self.duplication_ratio
             + self.coupling_score
             + self.doc_coverage
             + self.consistency_score
             + self.hotspot_score
-            + self.temporal_coupling_score
-            + self.entropy_score;
-
-        // Normalize to 0-100 scale
-        if raw_total <= 100.0 {
-            self.total = raw_total.clamp(0.0, 100.0);
-        } else {
-            // Scale down when entropy pushes total above 100
-            const THEORETICAL_MAX: f32 = 110.0;
-            self.total = (raw_total / THEORETICAL_MAX * 100.0).clamp(0.0, 100.0);
-        }
+            + self.temporal_coupling_score;
 
         // Auto-fail if critical defects detected
         if self.has_critical_defects {
@@ -970,7 +889,7 @@ pub struct Analysis {
     pub average_score: f32,
     pub average_grade: Grade,
     pub total_files: usize,
-    pub language_distribution: HashMap<Language, usize>,
+    pub language_distribution: HashMap<FileLanguage, usize>,
     pub grade_distribution: HashMap<String, usize>,
 }
 
@@ -994,7 +913,7 @@ fn aggregate_project_score(scores: Vec<Score>) -> Analysis {
         0.0
     };
 
-    let mut lang_dist: HashMap<Language, usize> = HashMap::new();
+    let mut lang_dist: HashMap<FileLanguage, usize> = HashMap::new();
     let mut grade_dist: HashMap<String, usize> = HashMap::new();
 
     for score in &scores {
@@ -1019,21 +938,20 @@ fn aggregate_project_score(scores: Vec<Score>) -> Analysis {
 mod tests {
     use super::*;
 
+    /// The critical defects of a source in a production file of the language.
+    fn detect_critical_defects(source: &str, language: Language) -> (i32, bool) {
+        let file = language.glob_patterns()[0].replace("**/*", "a");
+        let score = Analyzer::new().analyze_source(source, &file).unwrap();
+        (score.critical_defects_count, score.has_critical_defects)
+    }
+
     #[test]
     fn test_count_defect_nodes_in_deeply_nested_source() {
         use crate::parser::deep;
         let counts = deep::on_small_stack(|| {
-            for (source, parsed) in deep::parsed_deep_sources() {
-                let language = Language::from_extension(Path::new(&source.file));
-                let mut count = 0;
-                count_defect_nodes(
-                    &parsed.root_node(),
-                    &parsed.source,
-                    language,
-                    &[],
-                    false,
-                    &mut count,
-                );
+            for (_, parsed) in deep::parsed_deep_sources() {
+                count_defect_nodes(parsed, |_| false);
+                comment_line_count(parsed);
             }
             let code = format!(
                 "fn f() {{ {}x.unwrap(){}; }}\n",
@@ -1047,16 +965,7 @@ mod tests {
                     Path::new("a.rs"),
                 )
                 .unwrap();
-            let mut count = 0;
-            count_defect_nodes(
-                &parsed.root_node(),
-                &parsed.source,
-                Language::Rust,
-                &[],
-                false,
-                &mut count,
-            );
-            count
+            count_defect_nodes(&parsed, |_| false)
         });
         assert_eq!(counts, 1);
     }
@@ -1083,34 +992,103 @@ mod tests {
     }
 
     #[test]
-    fn test_language_detection() {
-        assert_eq!(
-            Language::from_extension(Path::new("foo.rs")),
-            Language::Rust
-        );
-        assert_eq!(Language::from_extension(Path::new("foo.go")), Language::Go);
-        assert_eq!(
-            Language::from_extension(Path::new("foo.py")),
-            Language::Python
-        );
-        assert_eq!(
-            Language::from_extension(Path::new("foo.js")),
-            Language::JavaScript
-        );
-        assert_eq!(
-            Language::from_extension(Path::new("foo.ts")),
-            Language::TypeScript
-        );
-        assert_eq!(
-            Language::from_extension(Path::new("foo.txt")),
-            Language::Unknown
-        );
+    fn test_each_extension_of_a_language_has_a_language() {
+        let languages = [
+            (Language::Go, FileLanguage::Go),
+            (Language::Rust, FileLanguage::Rust),
+            (Language::Python, FileLanguage::Python),
+            (Language::TypeScript, FileLanguage::TypeScript),
+            (Language::JavaScript, FileLanguage::JavaScript),
+            (Language::Tsx, FileLanguage::TypeScript),
+            (Language::Jsx, FileLanguage::TypeScript),
+            (Language::Java, FileLanguage::Java),
+            (Language::C, FileLanguage::C),
+            (Language::Cpp, FileLanguage::Cpp),
+            (Language::CSharp, FileLanguage::CSharp),
+            (Language::Ruby, FileLanguage::Ruby),
+            (Language::Php, FileLanguage::Php),
+            (Language::Bash, FileLanguage::Bash),
+        ];
+        for (language, expected) in languages {
+            for pattern in language.glob_patterns() {
+                let file = pattern.replace("**/*", "a");
+                let score = Analyzer::new().analyze_source("", &file).unwrap();
+                assert_eq!(score.language, expected, "{file}");
+            }
+        }
+        let text = Analyzer::new().analyze_source("", "a.txt").unwrap();
+        assert_eq!(text.language, FileLanguage::Unknown);
+    }
+
+    #[test]
+    fn test_the_extension_does_not_change_the_critical_defects() {
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "export function r(x) { return eval(x); }\n",
+                &["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"],
+            ),
+            ("def r(x):\n    return eval(x)\n", &["py", "pyi"]),
+            ("def r(x)\n  eval(x)\nend\n", &["rb", "rake", "gemspec"]),
+            (
+                "#include <stdio.h>\nvoid r(char *b) { gets(b); }\n",
+                &["c", "h", "cpp", "cc", "cxx", "hpp", "hxx", "hh"],
+            ),
+            ("r() {\n  eval \"$1\"\n}\n", &["sh", "bash"]),
+        ];
+        for (source, extensions) in cases {
+            for extension in *extensions {
+                let score = Analyzer::new()
+                    .analyze_source(source, &format!("a.{extension}"))
+                    .unwrap();
+                assert_eq!(score.critical_defects_count, 1, "{extension}");
+                assert_eq!(score.grade, Grade::F, "{extension}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_the_path_and_not_a_name_makes_go_test_code() {
+        let defects = |source: &str, file: &str| {
+            Analyzer::new()
+                .analyze_source(source, file)
+                .unwrap()
+                .critical_defects_count
+        };
+        let production =
+            "package p\n\n// func Test is a comment.\nfunc TestConn() bool {\n\tpanic(\"x\")\n}\n";
+        assert_eq!(defects(production, "conn.go"), 1);
+        let helper = "package p\n\nfunc must() {\n\tpanic(\"x\")\n}\n";
+        assert_eq!(defects(helper, "conn_test.go"), 0);
+        assert_eq!(defects(helper, "conn.go"), 1);
+    }
+
+    #[test]
+    fn test_the_test_code_of_each_defect_language_has_no_critical_defect() {
+        // One defect in production code and one in test code.
+        let cases = [
+            (
+                "a.rs",
+                "fn f(x: Option<u8>) -> u8 { x.unwrap() }\n#[cfg(test)]\nmod tests { fn t() { panic!() } }\n",
+            ),
+            (
+                "A.java",
+                "class A { void f() { System.exit(1); } }\nclass T { @Test void t() { System.exit(1); } }\n",
+            ),
+            (
+                "a.rb",
+                "def f(x)\n  eval(x)\nend\nclass T < Minitest::Test\n  def test_f(x)\n    eval(x)\n  end\nend\n",
+            ),
+        ];
+        for (file, source) in cases {
+            let score = Analyzer::new().analyze_source(source, file).unwrap();
+            assert_eq!(score.critical_defects_count, 1, "{file}");
+        }
     }
 
     #[test]
     fn test_language_confidence() {
-        assert_eq!(Language::Rust.confidence(), 0.95);
-        assert_eq!(Language::Unknown.confidence(), 0.5);
+        assert_eq!(FileLanguage::Rust.confidence(), 0.95);
+        assert_eq!(FileLanguage::Unknown.confidence(), 0.5);
     }
 
     #[test]
@@ -1137,7 +1115,7 @@ mod tests {
         let mut score = Score::new();
         score.calculate_total();
         // Score is 100.0 with all components at their default max values
-        // (20 + 15 + 15 + 15 + 5 + 10 + 10 + 10 + 0 = 100)
+        // (20 + 15 + 15 + 15 + 5 + 10 + 10 + 10 = 100)
         assert_eq!(score.total, 100.0);
         assert_eq!(score.grade, Grade::APlus);
     }
@@ -1159,9 +1137,7 @@ fn main() {
     println!("Hello, world!");
 }
 "#;
-        let result = analyzer
-            .analyze_source(source, Language::Rust, "test.rs")
-            .unwrap();
+        let result = analyzer.analyze_source(source, "test.rs").unwrap();
         assert!(result.total > 0.0);
         assert!(result.total <= 100.0);
     }
@@ -1184,27 +1160,154 @@ fn complex() {
     }
 }
 "#;
-        let result = analyzer
-            .analyze_source(source, Language::Rust, "test.rs")
-            .unwrap();
+        let result = analyzer.analyze_source(source, "test.rs").unwrap();
         // Deep nesting should reduce semantic complexity
         assert!(result.semantic_complexity < 15.0);
     }
 
+    /// The file name and three sources of each language: a function with 40
+    /// `if` statements, 40 functions with one `if` statement, and a function
+    /// that has the words of 40 statements only in a comment and in a string.
+    fn structural_cases() -> Vec<(&'static str, String, String, String)> {
+        let case =
+            |file, before: &str, function: &str, branch: &str, comment: &str, after: &str| {
+                let one =
+                    |name: &str, body: &str| function.replace("NAME", name).replace("BODY", body);
+                let words = "if (a) for (b) while (c) select x && y || z case 1";
+                let quiet = format!(
+                    "{}{}",
+                    format!("{comment} {words}\n").repeat(40),
+                    branch
+                        .replace("COND", "x")
+                        .replace("TEXT", &words.repeat(40))
+                );
+                let ifs = branch.replace("TEXT", "t");
+                (
+                    file,
+                    format!("{before}{}{after}", one("f", &ifs.repeat(40))),
+                    format!(
+                        "{before}{}{after}",
+                        (0..40)
+                            .map(|n| one(&format!("f{n}"), &ifs))
+                            .collect::<String>()
+                    ),
+                    format!("{before}{}{after}", one("f", &quiet)),
+                )
+            };
+        let braces = "if(x==1){g(\"TEXT\");}\n";
+        vec![
+            case(
+                "a.go",
+                "package p\n",
+                "func NAME(x int) {\nBODY}\n",
+                "if x==1 {g(\"TEXT\")}\n",
+                "//",
+                "",
+            ),
+            case(
+                "a.rs",
+                "",
+                "fn NAME(x: u8) {\nBODY}\n",
+                "if x==1 {g(\"TEXT\");}\n",
+                "//",
+                "",
+            ),
+            case(
+                "a.py",
+                "",
+                "def NAME(x):\nBODY\n",
+                "  if(x==1): g(\"TEXT\")\n",
+                "  #",
+                "",
+            ),
+            case(
+                "a.ts",
+                "",
+                "function NAME(x: number) {\nBODY}\n",
+                braces,
+                "//",
+                "",
+            ),
+            case(
+                "a.tsx",
+                "",
+                "function NAME(x: number) {\nBODY}\n",
+                braces,
+                "//",
+                "",
+            ),
+            case("a.js", "", "function NAME(x) {\nBODY}\n", braces, "//", ""),
+            case("a.jsx", "", "function NAME(x) {\nBODY}\n", braces, "//", ""),
+            case(
+                "A.java",
+                "class A {\n",
+                "void NAME(int x) {\nBODY}\n",
+                braces,
+                "//",
+                "}\n",
+            ),
+            case("a.c", "", "void NAME(int x) {\nBODY}\n", braces, "//", ""),
+            case("a.cpp", "", "void NAME(int x) {\nBODY}\n", braces, "//", ""),
+            case(
+                "A.cs",
+                "class A {\n",
+                "void NAME(int x) {\nBODY}\n",
+                braces,
+                "//",
+                "}\n",
+            ),
+            case(
+                "a.rb",
+                "",
+                "def NAME(x)\nBODYend\n",
+                "if(x==1) then g(\"TEXT\") end\n",
+                "#",
+                "",
+            ),
+            case(
+                "a.php",
+                "<?php\n",
+                "function NAME($x) {\nBODY}\n",
+                "if($x==1){g(\"TEXT\");}\n",
+                "//",
+                "",
+            ),
+            case(
+                "a.sh",
+                "",
+                "NAME() {\nBODY}\n",
+                "if g; then g \"TEXT\"; fi\n",
+                "#",
+                "",
+            ),
+        ]
+    }
+
     #[test]
-    fn test_cyclomatic_estimation() {
-        let analyzer = Analyzer::new();
-        let lines: Vec<&str> = vec![
-            "if condition {",
-            "} else if other {",
-            "    for item in list {",
-            "        if item && other {",
-            "        }",
-            "    }",
-            "}",
-        ];
-        let complexity = analyzer.estimate_cyclomatic_complexity(&lines);
-        assert!(complexity > 1);
+    fn test_structural_complexity_is_the_largest_cyclomatic_of_a_function() {
+        for (file, one, many, quiet) in structural_cases() {
+            let score = |source: &str| Analyzer::new().analyze_source(source, file).unwrap();
+            // Cyclomatic complexity 41 is 11 above the threshold.
+            let one = score(&one);
+            assert_eq!(one.structural_complexity, 14.5, "{file}");
+            assert_eq!(
+                one.penalties_applied[0].issue, "High cyclomatic complexity: 41",
+                "{file}"
+            );
+            assert_eq!(score(&many).structural_complexity, 20.0, "{file}");
+            assert_eq!(
+                score(&quiet).structural_complexity,
+                20.0,
+                "{file}: the text of a comment and of a string is not a branch"
+            );
+        }
+    }
+
+    #[test]
+    fn test_a_script_without_a_function_has_a_structural_complexity() {
+        let source = "if x == 1:\n    g()\n".repeat(40);
+        let score = Analyzer::new().analyze_source(&source, "a.py").unwrap();
+        assert_eq!(score.structural_complexity, 14.5);
     }
 
     #[test]
@@ -1212,90 +1315,78 @@ fn complex() {
         // Each source has a loop that holds an `if`, inside the classes,
         // modules, and functions of the language. Only the loop and the
         // `if` are nesting.
-        let cases: &[(Language, &str, &str)] = &[
+        let cases: &[(&str, &str)] = &[
             (
-                Language::Rust,
                 "a.rs",
                 "mod m { impl S { fn f(&self) { for x in y { if x { g(); } } } } }",
             ),
             (
-                Language::Go,
                 "a.go",
                 "package p\nfunc f() { for { if x { g() } } }\n",
             ),
             (
-                Language::Python,
                 "a.py",
                 "class C:\n    def f(self):\n        for x in y:\n            if x:\n                g()\n",
             ),
             (
-                Language::Python,
                 "script.py",
                 "for x in y:\n    if x:\n        g()\n",
             ),
             (
-                Language::JavaScript,
                 "a.js",
                 "class C { f() { for (const x of y) { if (x) { g(); } } } }",
             ),
             (
-                Language::TypeScript,
                 "a.ts",
                 "class C { f(y: number[]): void { for (const x of y) { if (x) { g(); } } } }",
             ),
             (
-                Language::TypeScript,
                 "a.tsx",
                 "function F() { for (const x of y) { if (x) { g(); } } return <div>{x}</div>; }",
             ),
             (
-                Language::Java,
                 "A.java",
                 "class C { void f() { for (;;) { if (x) { g(); } } } }",
             ),
             (
-                Language::C,
                 "a.c",
                 "void f(void) { for (;;) { if (x) { g(); } } }",
             ),
             (
-                Language::Cpp,
                 "a.cpp",
                 "namespace n { class C { void f() { for (;;) { if (x) { g(); } } } }; }",
             ),
             (
-                Language::CSharp,
                 "A.cs",
                 "namespace N { class C { void F() { foreach (var x in y) { if (x) { G(); } } } } }",
             ),
             (
-                Language::Ruby,
                 "a.rb",
                 "module M\n  class C\n    def f\n      while x\n        if y\n          g\n        end\n      end\n    end\n  end\nend\n",
             ),
             (
-                Language::PHP,
                 "a.php",
                 "<?php class C { function f() { foreach ($y as $x) { if ($x) { g(); } } } }",
             ),
             (
-                Language::Unknown,
                 "a.sh",
                 "f() {\n  for x in a; do\n    if [ -n \"$x\" ]; then\n      g\n    fi\n  done\n}\n",
             ),
         ];
-        for (language, path, source) in cases {
-            let parsed = parse_source(source, *language, path);
-            assert_eq!(nesting_depth(parsed.as_ref()), 2, "{path}");
+        for (path, source) in cases {
+            let parsed = parse_source(source, path).unwrap();
+            assert_eq!(
+                complexity::structure_of_file(&parsed).max_nesting,
+                2,
+                "{path}"
+            );
         }
     }
 
     #[test]
     fn test_nesting_in_a_method_ignores_the_class_braces() {
         let source = "class C {\n  void f() {\n    for (;;) {\n      if (a) {\n        if (b) {\n          if (c) {\n            g();\n          }\n        }\n      }\n    }\n  }\n}\n";
-        let score = Analyzer::new()
-            .analyze_source(source, Language::Java, "C.java")
-            .unwrap();
+        let score = Analyzer::new().analyze_source(source, "C.java").unwrap();
         assert!(
             score
                 .penalties_applied
@@ -1322,23 +1413,131 @@ calculate_something_long();
     }
 
     #[test]
-    fn test_coupling_analysis() {
-        let analyzer = Analyzer::new();
-        let source = r#"
-use std::io;
-use std::fs;
-import React from 'react';
-"#;
-        let score = analyzer.analyze_coupling(source);
-        assert!(score > 0.0);
+    fn test_coupling_counts_the_different_modules_of_each_language() {
+        // The file, the text before and after the imports, one import, and a
+        // comment and a string that have the text of an import.
+        let cases = [
+            (
+                "a.go",
+                "package p\nimport (\n",
+                "\"a/mN\"\n",
+                ")\n// import \"a/mN\"\n",
+            ),
+            ("a.rs", "", "use a::mN;\n", "// use a::mN;\n"),
+            ("a.py", "", "import mN\n", "\"\"\"\nimport mN\n\"\"\"\n"),
+            ("b.py", "", "from mN import a, b\n", "# from mN import a\n"),
+            (
+                "a.ts",
+                "",
+                "import { a, b } from \"./mN\";\n",
+                "/*\nimport a from \"mN\";\n*/\n",
+            ),
+            (
+                "a.tsx",
+                "",
+                "import { a, b } from \"./mN\";\n",
+                "/*\nimport a from \"mN\";\n*/\n",
+            ),
+            (
+                "a.js",
+                "",
+                "import { a, b } from \"./mN\";\n",
+                "const t = `\nimport a from \"mN\";\n`;\n",
+            ),
+            (
+                "a.jsx",
+                "",
+                "import a from \"./mN\";\n",
+                "// import a from \"mN\";\n",
+            ),
+            (
+                "b.js",
+                "",
+                "const aN = require(\"./mN\");\n",
+                "// require(\"mN\");\n",
+            ),
+            ("A.java", "", "import a.b.CN;\n", "// import a.b.DN;\n"),
+            (
+                "a.c",
+                "",
+                "#include \"mN.h\"\n",
+                "/*\n#include \"oN.h\"\n*/\n",
+            ),
+            ("a.cpp", "", "#include <mN>\n", "// #include <oN>\n"),
+            ("A.cs", "", "using A.MN;\n", "// using B.MN;\n"),
+            ("a.rb", "", "require \"mN\"\n", "# require \"oN\"\n"),
+            ("a.php", "<?php\n", "use A\\MN;\n", "// use B\\MN;\n"),
+            (
+                "b.php",
+                "<?php\n",
+                "require \"mN.php\";\n",
+                "// require \"oN.php\";\n",
+            ),
+            ("a.sh", "", "source ./mN.sh\n", "# source ./oN.sh\n"),
+        ];
+        for (file, before, import, after) in cases {
+            let source = |import: &str, count: usize, repeat: usize| {
+                let lines = |text: &str, count: usize| {
+                    (0..count)
+                        .map(|n| text.replace('N', &n.to_string()))
+                        .collect::<String>()
+                };
+                let imports = lines(import, count).repeat(repeat);
+                // `after` closes the import block of Go.
+                let comments = match after.strip_prefix(")\n") {
+                    Some(comment) => format!(")\n{}", lines(comment, 30)),
+                    None => lines(after, 30),
+                };
+                format!("{before}{imports}{comments}")
+            };
+            let score = |source: String| {
+                Analyzer::new()
+                    .analyze_source(&source, file)
+                    .unwrap()
+                    .coupling_score
+            };
+            // Each module above 20 costs 0.2 points.
+            assert_eq!(score(source(import, 30, 1)), 13.0, "{file}");
+            assert_eq!(score(source(import, 15, 3)), 15.0, "{file}: repeated");
+        }
     }
 
     #[test]
-    fn test_doc_comment_detection() {
-        let analyzer = Analyzer::new();
-        assert!(analyzer.is_doc_comment("/// This is a doc comment", Language::Rust));
-        assert!(analyzer.is_doc_comment("//! Module docs", Language::Rust));
-        assert!(!analyzer.is_doc_comment("// Regular comment", Language::Rust));
+    fn test_the_declaration_of_a_rust_module_file_is_not_an_import() {
+        let source: String = (0..30).map(|n| format!("mod m{n};\n")).collect();
+        let score = Analyzer::new().analyze_source(&source, "lib.rs").unwrap();
+        assert_eq!(score.coupling_score, 15.0);
+    }
+
+    #[test]
+    fn test_documentation_is_the_part_of_the_lines_with_a_comment() {
+        // Each source has 10 lines, and 4 of them have a comment.
+        let block = "/* one\n * two\n */\n";
+        let slash = |code: &str| format!("{block}{code}x // four\n\n\n\n\n\n");
+        let cases: Vec<(&str, String)> = vec![
+            ("a.go", format!("{block}package p\nvar x = \"// no\" // four\n\n\n\n\n\n")),
+            ("a.rs", "//! one\n/// two\n// three\nconst X: &str = \"// no\"; /* four */\n\n\n\n\n\n\n".into()),
+            ("a.py", "\"\"\"One.\n\ntwo\n\"\"\"\nx = \"\"\"\n# no\n\"\"\"\n\n\n\n".into()),
+            ("b.py", "#!/usr/bin/env python\ndef f():\n    # one\n    \"\"\"two\n    three\"\"\"\n    return \"# no\"\n# four\n\n\n\n".into()),
+            ("a.ts", slash("const t = '// no';\n").replace("x //", "g(); //")),
+            ("a.tsx", slash("const t = '// no';\n").replace("x //", "g(); //")),
+            ("a.js", slash("const t = '// no';\n").replace("x //", "g(); //")),
+            ("a.jsx", slash("const t = '// no';\n").replace("x //", "g(); //")),
+            ("A.java", slash("").replace("x //", "class A {} //") + "\n"),
+            ("a.c", slash("char *t = \"// no\";\n").replace("x //", "int y; //")),
+            ("a.cpp", slash("auto t = \"// no\";\n").replace("x //", "int y; //")),
+            ("A.cs", slash("").replace("x //", "class A {} //") + "\n"),
+            ("a.rb", "#!/usr/bin/env ruby\n# one\n# two\nx = \"# no\" # three\n# four\n\n\n\n\n\n".into()),
+            ("a.php", format!("<?php\n{block}# four\n$x = \"# no\";\n\n\n\n\n")),
+            ("a.sh", "#!/bin/bash\n# one\n# two\nx=\"# no\" # three\n# four\n\n\n\n\n\n".into()),
+        ];
+        for (file, source) in cases {
+            assert_eq!(source.lines().count(), 10, "{file}: {source}");
+            let parsed = parse_source(&source, file).unwrap();
+            assert_eq!(comment_line_count(&parsed), 4, "{file}");
+            let score = Analyzer::new().analyze_source(&source, file).unwrap();
+            assert_eq!(score.doc_coverage, 2.0, "{file}");
+        }
     }
 
     #[test]
@@ -1382,13 +1581,13 @@ import React from 'react';
             Score {
                 total: 90.0,
                 grade: Grade::AMinus,
-                language: Language::Rust,
+                language: FileLanguage::Rust,
                 ..Score::new()
             },
             Score {
                 total: 80.0,
                 grade: Grade::BMinus,
-                language: Language::Rust,
+                language: FileLanguage::Rust,
                 ..Score::new()
             },
         ];
@@ -1399,10 +1598,9 @@ import React from 'react';
 
     #[test]
     fn test_critical_defects_detection() {
-        let analyzer = Analyzer::new();
         // Rust code with .unwrap() should be flagged
         let (count, has_critical) =
-            analyzer.detect_critical_defects("let x = foo.unwrap();", Language::Rust);
+            detect_critical_defects("let x = foo.unwrap();", Language::Rust);
         assert_eq!(count, 1);
         assert!(
             has_critical,
@@ -1411,7 +1609,7 @@ import React from 'react';
 
         // Clean code should not be flagged
         let (count, has_critical) =
-            analyzer.detect_critical_defects("let x = foo.unwrap_or_default();", Language::Rust);
+            detect_critical_defects("let x = foo.unwrap_or_default();", Language::Rust);
         assert_eq!(count, 0);
         assert!(
             !has_critical,
@@ -1421,7 +1619,6 @@ import React from 'react';
 
     #[test]
     fn test_critical_defects_skips_test_modules() {
-        let analyzer = Analyzer::new();
         let source = r#"
 fn production() {
     let x = safe_call();
@@ -1438,14 +1635,13 @@ mod tests {
     }
 }
 "#;
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::Rust);
+        let (count, has_critical) = detect_critical_defects(source, Language::Rust);
         assert_eq!(count, 0, "unwrap() in #[cfg(test)] should not count");
         assert!(!has_critical);
     }
 
     #[test]
     fn test_critical_defects_counts_production_unwrap_with_test_module() {
-        let analyzer = Analyzer::new();
         let source = r#"
 fn production() {
     let x = some_option.unwrap();
@@ -1461,14 +1657,13 @@ mod tests {
     }
 }
 "#;
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::Rust);
+        let (count, has_critical) = detect_critical_defects(source, Language::Rust);
         assert_eq!(count, 1, "only production unwrap() should count");
         assert!(has_critical);
     }
 
     #[test]
     fn test_critical_defects_skips_test_with_unbalanced_braces_in_strings() {
-        let analyzer = Analyzer::new();
         // Extra closing braces in string literals fool brace-counting into
         // thinking the test module ended early, causing a false positive
         // on the unwrap() that is still inside test code.
@@ -1489,7 +1684,7 @@ mod tests {
     }
 }
 "#;
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::Rust);
+        let (count, has_critical) = detect_critical_defects(source, Language::Rust);
         assert_eq!(
             count, 0,
             "unwrap() inside #[cfg(test)] should not count even with unbalanced braces in strings"
@@ -1499,7 +1694,6 @@ mod tests {
 
     #[test]
     fn test_critical_defects_handles_crlf_line_endings() {
-        let analyzer = Analyzer::new();
         // Many CRLF lines before the test module to accumulate byte drift.
         // Each \r\n adds 1 byte of drift when tracked as +1 instead of +2.
         // After enough lines, production code right after the module close
@@ -1510,7 +1704,7 @@ mod tests {
             source.push_str(&format!("fn f{}() {{}}\r\n", i));
         }
         source.push_str("#[cfg(test)]\r\nmod tests {\r\n    fn t() { let x = v.unwrap(); }\r\n}\r\nfn after() { let b = w.unwrap(); }\r\n");
-        let (count, has_critical) = analyzer.detect_critical_defects(&source, Language::Rust);
+        let (count, has_critical) = detect_critical_defects(&source, Language::Rust);
         assert_eq!(
             count, 1,
             "only the production unwrap() after the test module should count with CRLF"
@@ -1520,7 +1714,6 @@ mod tests {
 
     #[test]
     fn test_critical_defects_ignores_cfg_not_test() {
-        let analyzer = Analyzer::new();
         let source = r#"
 #[cfg(not(test))]
 mod production_only {
@@ -1529,7 +1722,7 @@ mod production_only {
     }
 }
 "#;
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::Rust);
+        let (count, has_critical) = detect_critical_defects(source, Language::Rust);
         assert_eq!(
             count, 1,
             "#[cfg(not(test))] is production code, unwrap() should count"
@@ -1539,7 +1732,6 @@ mod production_only {
 
     #[test]
     fn test_critical_defects_skips_nested_cfg_test() {
-        let analyzer = Analyzer::new();
         let source = r#"
 mod inner {
     fn production() {
@@ -1557,7 +1749,7 @@ mod inner {
     }
 }
 "#;
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::Rust);
+        let (count, has_critical) = detect_critical_defects(source, Language::Rust);
         assert_eq!(
             count, 0,
             "unwrap() inside nested #[cfg(test)] should not count"
@@ -1574,9 +1766,7 @@ fn risky() {
     let x = some_option.unwrap();
 }
 "#;
-        let result = analyzer
-            .analyze_source(source, Language::Rust, "test.rs")
-            .unwrap();
+        let result = analyzer.analyze_source(source, "test.rs").unwrap();
         assert!(result.critical_defects_count > 0);
         assert!(result.has_critical_defects);
         assert_eq!(result.total, 0.0);
@@ -1697,7 +1887,6 @@ fn risky() {
 
     #[test]
     fn test_unwrap_in_string_literal_not_flagged() {
-        let analyzer = Analyzer::new();
         let source = r#"
 fn mutate() -> Vec<&'static str> {
     vec![
@@ -1707,7 +1896,7 @@ fn mutate() -> Vec<&'static str> {
     ]
 }
 "#;
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::Rust);
+        let (count, has_critical) = detect_critical_defects(source, Language::Rust);
         assert_eq!(
             count, 0,
             ".unwrap() inside string literals should not count as critical defects"
@@ -1717,9 +1906,8 @@ fn mutate() -> Vec<&'static str> {
 
     #[test]
     fn test_unwrap_in_raw_string_not_flagged() {
-        let analyzer = Analyzer::new();
         let source = "fn doc() -> &'static str {\n    r#\"call .unwrap() to get the value\"#\n}\n";
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::Rust);
+        let (count, has_critical) = detect_critical_defects(source, Language::Rust);
         assert_eq!(
             count, 0,
             ".unwrap() inside raw string literals should not count"
@@ -1729,60 +1917,55 @@ fn mutate() -> Vec<&'static str> {
 
     #[test]
     fn test_panic_in_string_literal_not_flagged() {
-        let analyzer = Analyzer::new();
         let source = r#"
 fn describe() -> &'static str {
     "this will panic! if misused"
 }
 "#;
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::Rust);
+        let (count, has_critical) = detect_critical_defects(source, Language::Rust);
         assert_eq!(count, 0, "panic! inside string literals should not count");
         assert!(!has_critical);
     }
 
     #[test]
     fn test_real_unwrap_still_detected() {
-        let analyzer = Analyzer::new();
         let source = r#"
 fn risky() {
     let x = some_option.unwrap();
     let y = other.unwrap();
 }
 "#;
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::Rust);
+        let (count, has_critical) = detect_critical_defects(source, Language::Rust);
         assert_eq!(count, 2, "both real .unwrap() calls should be detected");
         assert!(has_critical);
     }
 
     #[test]
     fn test_real_panic_still_detected() {
-        let analyzer = Analyzer::new();
         let source = r#"
 fn risky() {
     panic!("something went wrong");
 }
 "#;
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::Rust);
+        let (count, has_critical) = detect_critical_defects(source, Language::Rust);
         assert_eq!(count, 1);
         assert!(has_critical);
     }
 
     #[test]
     fn test_unwrap_in_comment_not_flagged() {
-        let analyzer = Analyzer::new();
         let source = r#"
 // Don't use .unwrap() in production
 /// Example: foo.unwrap()
 fn safe() -> i32 { 42 }
 "#;
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::Rust);
+        let (count, has_critical) = detect_critical_defects(source, Language::Rust);
         assert_eq!(count, 0, ".unwrap() in comments should not count");
         assert!(!has_critical);
     }
 
     #[test]
     fn test_go_panic_in_string_not_flagged() {
-        let analyzer = Analyzer::new();
         let source = r#"
 package main
 
@@ -1790,14 +1973,13 @@ func describe() string {
     return "will panic( if bad input"
 }
 "#;
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::Go);
+        let (count, has_critical) = detect_critical_defects(source, Language::Go);
         assert_eq!(count, 0, "panic( inside Go string should not count");
         assert!(!has_critical);
     }
 
     #[test]
     fn test_go_real_panic_detected() {
-        let analyzer = Analyzer::new();
         let source = r#"
 package main
 
@@ -1805,7 +1987,7 @@ func risky() {
     panic("fatal error")
 }
 "#;
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::Go);
+        let (count, has_critical) = detect_critical_defects(source, Language::Go);
         assert_eq!(count, 1);
         assert!(has_critical);
     }
@@ -1816,45 +1998,40 @@ func risky() {
 
     #[test]
     fn test_python_eval_detected() {
-        let analyzer = Analyzer::new();
         let source = "result = eval(user_input)\n";
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::Python);
+        let (count, has_critical) = detect_critical_defects(source, Language::Python);
         assert_eq!(count, 1, "eval() should be detected as critical defect");
         assert!(has_critical);
     }
 
     #[test]
     fn test_python_exec_detected() {
-        let analyzer = Analyzer::new();
         let source = "exec(code_string)\n";
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::Python);
+        let (count, has_critical) = detect_critical_defects(source, Language::Python);
         assert_eq!(count, 1, "exec() should be detected as critical defect");
         assert!(has_critical);
     }
 
     #[test]
     fn test_python_eval_in_string_not_flagged() {
-        let analyzer = Analyzer::new();
         let source = "msg = \"do not use eval() in production\"\n";
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::Python);
+        let (count, has_critical) = detect_critical_defects(source, Language::Python);
         assert_eq!(count, 0, "eval() in string should not be flagged");
         assert!(!has_critical);
     }
 
     #[test]
     fn test_python_eval_in_comment_not_flagged() {
-        let analyzer = Analyzer::new();
         let source = "# eval() is dangerous\nx = 42\n";
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::Python);
+        let (count, has_critical) = detect_critical_defects(source, Language::Python);
         assert_eq!(count, 0, "eval() in comment should not be flagged");
         assert!(!has_critical);
     }
 
     #[test]
     fn test_python_multiple_defects() {
-        let analyzer = Analyzer::new();
         let source = "a = eval(x)\nb = exec(y)\nc = eval(z)\n";
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::Python);
+        let (count, has_critical) = detect_critical_defects(source, Language::Python);
         assert_eq!(count, 3);
         assert!(has_critical);
     }
@@ -1865,27 +2042,24 @@ func risky() {
 
     #[test]
     fn test_js_eval_detected() {
-        let analyzer = Analyzer::new();
         let source = "const result = eval(userInput);\n";
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::JavaScript);
+        let (count, has_critical) = detect_critical_defects(source, Language::JavaScript);
         assert_eq!(count, 1, "eval() should be detected in JavaScript");
         assert!(has_critical);
     }
 
     #[test]
     fn test_ts_eval_detected() {
-        let analyzer = Analyzer::new();
         let source = "const result: any = eval(userInput);\n";
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::TypeScript);
+        let (count, has_critical) = detect_critical_defects(source, Language::TypeScript);
         assert_eq!(count, 1, "eval() should be detected in TypeScript");
         assert!(has_critical);
     }
 
     #[test]
     fn test_js_eval_in_string_not_flagged() {
-        let analyzer = Analyzer::new();
         let source = "const msg = \"never use eval() here\";\n";
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::JavaScript);
+        let (count, has_critical) = detect_critical_defects(source, Language::JavaScript);
         assert_eq!(count, 0, "eval() in string should not be flagged");
         assert!(!has_critical);
     }
@@ -1896,27 +2070,24 @@ func risky() {
 
     #[test]
     fn test_ruby_eval_detected() {
-        let analyzer = Analyzer::new();
         let source = "result = eval(user_input)\n";
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::Ruby);
+        let (count, has_critical) = detect_critical_defects(source, Language::Ruby);
         assert_eq!(count, 1, "eval() should be detected in Ruby");
         assert!(has_critical);
     }
 
     #[test]
     fn test_ruby_system_detected() {
-        let analyzer = Analyzer::new();
         let source = "system(user_command)\n";
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::Ruby);
+        let (count, has_critical) = detect_critical_defects(source, Language::Ruby);
         assert_eq!(count, 1, "system() should be detected in Ruby");
         assert!(has_critical);
     }
 
     #[test]
     fn test_ruby_eval_in_string_not_flagged() {
-        let analyzer = Analyzer::new();
         let source = "msg = \"eval() is dangerous\"\n";
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::Ruby);
+        let (count, has_critical) = detect_critical_defects(source, Language::Ruby);
         assert_eq!(count, 0, "eval() in string should not be flagged");
         assert!(!has_critical);
     }
@@ -1927,19 +2098,17 @@ func risky() {
 
     #[test]
     fn test_java_system_exit_detected() {
-        let analyzer = Analyzer::new();
         let source =
             "public class Main {\n    void shutdown() {\n        System.exit(1);\n    }\n}\n";
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::Java);
+        let (count, has_critical) = detect_critical_defects(source, Language::Java);
         assert_eq!(count, 1, "System.exit() should be detected in Java");
         assert!(has_critical);
     }
 
     #[test]
     fn test_java_system_exit_in_string_not_flagged() {
-        let analyzer = Analyzer::new();
         let source = "public class Main {\n    String msg = \"System.exit(1) is bad\";\n}\n";
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::Java);
+        let (count, has_critical) = detect_critical_defects(source, Language::Java);
         assert_eq!(count, 0, "System.exit() in string should not be flagged");
         assert!(!has_critical);
     }
@@ -1950,36 +2119,32 @@ func risky() {
 
     #[test]
     fn test_c_gets_detected() {
-        let analyzer = Analyzer::new();
         let source = "#include <stdio.h>\nint main() {\n    char buf[64];\n    gets(buf);\n    return 0;\n}\n";
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::C);
+        let (count, has_critical) = detect_critical_defects(source, Language::C);
         assert_eq!(count, 1, "gets() should be detected in C");
         assert!(has_critical);
     }
 
     #[test]
     fn test_c_system_detected() {
-        let analyzer = Analyzer::new();
         let source = "#include <stdlib.h>\nint main(int argc, char **argv) {\n    system(argv[1]);\n    return 0;\n}\n";
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::C);
+        let (count, has_critical) = detect_critical_defects(source, Language::C);
         assert_eq!(count, 1, "system() should be detected in C");
         assert!(has_critical);
     }
 
     #[test]
     fn test_cpp_gets_detected() {
-        let analyzer = Analyzer::new();
         let source = "#include <cstdio>\nint main() {\n    char buf[64];\n    gets(buf);\n    return 0;\n}\n";
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::Cpp);
+        let (count, has_critical) = detect_critical_defects(source, Language::Cpp);
         assert_eq!(count, 1, "gets() should be detected in C++");
         assert!(has_critical);
     }
 
     #[test]
     fn test_c_gets_in_string_not_flagged() {
-        let analyzer = Analyzer::new();
         let source = "#include <stdio.h>\nint main() {\n    printf(\"gets(buf) is unsafe\");\n    return 0;\n}\n";
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::C);
+        let (count, has_critical) = detect_critical_defects(source, Language::C);
         assert_eq!(count, 0, "gets() in string should not be flagged");
         assert!(!has_critical);
     }
@@ -1990,18 +2155,16 @@ func risky() {
 
     #[test]
     fn test_csharp_process_start_detected() {
-        let analyzer = Analyzer::new();
         let source = "using System.Diagnostics;\nclass Main {\n    void Run() {\n        Process.Start(cmd);\n    }\n}\n";
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::CSharp);
+        let (count, has_critical) = detect_critical_defects(source, Language::CSharp);
         assert_eq!(count, 1, "Process.Start() should be detected in C#");
         assert!(has_critical);
     }
 
     #[test]
     fn test_csharp_process_start_in_string_not_flagged() {
-        let analyzer = Analyzer::new();
         let source = "class Main {\n    string msg = \"Process.Start() is risky\";\n}\n";
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::CSharp);
+        let (count, has_critical) = detect_critical_defects(source, Language::CSharp);
         assert_eq!(count, 0, "Process.Start() in string should not be flagged");
         assert!(!has_critical);
     }
@@ -2012,27 +2175,24 @@ func risky() {
 
     #[test]
     fn test_php_eval_detected() {
-        let analyzer = Analyzer::new();
         let source = "<?php\neval($user_input);\n";
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::PHP);
+        let (count, has_critical) = detect_critical_defects(source, Language::Php);
         assert_eq!(count, 1, "eval() should be detected in PHP");
         assert!(has_critical);
     }
 
     #[test]
     fn test_php_shell_exec_detected() {
-        let analyzer = Analyzer::new();
         let source = "<?php\nshell_exec($cmd);\n";
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::PHP);
+        let (count, has_critical) = detect_critical_defects(source, Language::Php);
         assert_eq!(count, 1, "shell_exec() should be detected in PHP");
         assert!(has_critical);
     }
 
     #[test]
     fn test_php_system_detected() {
-        let analyzer = Analyzer::new();
         let source = "<?php\nsystem($cmd);\n";
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::PHP);
+        let (count, has_critical) = detect_critical_defects(source, Language::Php);
         assert_eq!(count, 1, "system() should be detected in PHP");
         assert!(has_critical);
     }
@@ -2043,35 +2203,31 @@ func risky() {
 
     #[test]
     fn test_unsafe_deserialization_is_a_critical_defect() {
-        let analyzer = Analyzer::new();
         let source = "import pickle\n\ndef run(blob):\n    return pickle.loads(blob)\n";
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::Python);
+        let (count, has_critical) = detect_critical_defects(source, Language::Python);
         assert_eq!(count, 1);
         assert!(has_critical);
     }
 
     #[test]
     fn test_command_through_an_alias_is_a_critical_defect() {
-        let analyzer = Analyzer::new();
         let source = "import os as shell\n\ndef run(command):\n    shell.system(command)\n";
-        let (count, _) = analyzer.detect_critical_defects(source, Language::Python);
+        let (count, _) = detect_critical_defects(source, Language::Python);
         assert_eq!(count, 1);
     }
 
     #[test]
     fn test_a_command_with_literal_arguments_is_not_a_critical_defect() {
-        let analyzer = Analyzer::new();
         let source = "#include <stdlib.h>\nint main() {\n    system(\"ls\");\n    return 0;\n}\n";
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::C);
+        let (count, has_critical) = detect_critical_defects(source, Language::C);
         assert_eq!(count, 0);
         assert!(!has_critical);
     }
 
     #[test]
     fn test_a_safe_variant_and_a_weak_hash_are_not_critical_defects() {
-        let analyzer = Analyzer::new();
         let source = "import hashlib\nimport subprocess\n\ndef run(data):\n    subprocess.run([\"ls\"])\n    return hashlib.md5(data)\n";
-        let (count, _) = analyzer.detect_critical_defects(source, Language::Python);
+        let (count, _) = detect_critical_defects(source, Language::Python);
         assert_eq!(
             count, 0,
             "a weak hash is a finding of `security`, not a defect"
@@ -2080,17 +2236,15 @@ func risky() {
 
     #[test]
     fn test_a_sink_in_a_rust_test_module_is_not_a_critical_defect() {
-        let analyzer = Analyzer::new();
         let source = "pub fn run(x: Option<u8>) -> u8 {\n    x.unwrap()\n}\n\n#[cfg(test)]\nmod tests {\n    fn t(c: &str) {\n        std::process::Command::new(c);\n    }\n}\n";
-        let (count, _) = analyzer.detect_critical_defects(source, Language::Rust);
+        let (count, _) = detect_critical_defects(source, Language::Rust);
         assert_eq!(count, 1, "only the production unwrap counts");
     }
 
     #[test]
     fn test_php_eval_in_string_not_flagged() {
-        let analyzer = Analyzer::new();
         let source = "<?php\n$msg = \"eval() is dangerous\";\n";
-        let (count, has_critical) = analyzer.detect_critical_defects(source, Language::PHP);
+        let (count, has_critical) = detect_critical_defects(source, Language::Php);
         assert_eq!(count, 0, "eval() in string should not be flagged");
         assert!(!has_critical);
     }

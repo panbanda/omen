@@ -3753,3 +3753,163 @@ fn test_mutation_interrupt_at_the_end_of_a_test_command_exits_130() {
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), "");
 }
+
+// ---------------------------------------------------------------------------
+// The language of a `.h` file
+// ---------------------------------------------------------------------------
+
+/// A C++ header that the C grammar cannot read.
+const CPP_HEADER: &str = r#"#include "base.h"
+
+namespace shop {
+
+template <typename T>
+class Cart : public Base {
+ public:
+  explicit Cart(int size) : size_(size) {}
+
+  // TODO: count the free items.
+  int total(const std::vector<T>& items) const {
+    int sum = 0;
+    for (const auto& item : items) {
+      if (item.price > 0 && size_ > 0) {
+        sum += item.price;
+      }
+    }
+    return sum;
+  }
+
+  void clear() { throw std::logic_error("not implemented"); }
+
+  bool beta() const { return getenv("FEATURE_BETA") != nullptr; }
+
+ private:
+  int size_;
+};
+
+}  // namespace shop
+"#;
+
+const C_HEADER: &str = r#"#ifndef AREA_H
+#define AREA_H
+
+struct shape { int side; };
+
+static inline int area(struct shape s) {
+  int class = s.side;
+  if (class > 0) { return class * class; }
+  return 0;
+}
+
+#endif
+"#;
+
+fn json_of(directory: &std::path::Path, arguments: &[&str]) -> String {
+    let output = omen()
+        .arg("-p")
+        .arg(directory)
+        .args(["-f", "json", "--compact"])
+        .args(arguments)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{arguments:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn test_each_analyzer_reads_a_cpp_header_with_the_extension_h_as_cpp() {
+    let project = |header: &str| {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join(header), CPP_HEADER).unwrap();
+        (temp, root)
+    };
+    let (_h, h) = project("cart.h");
+    let (_hpp, hpp) = project("cart.hpp");
+    let commands: &[&[&str]] = &[
+        &["complexity"],
+        &["cohesion"],
+        &["deadcode"],
+        &["stubs"],
+        &["satd"],
+        &["tdg"],
+        &["repomap"],
+        &["graph"],
+        &["smells"],
+        &["flags"],
+        &["clones"],
+        &["outline"],
+        &["symbol", "total"],
+        &["context"],
+        &["security", "sinks"],
+    ];
+    for command in commands {
+        let expected = json_of(&hpp, command).replace("cart.hpp", "cart.h");
+        let mut expected: serde_json::Value = serde_json::from_str(&expected).unwrap();
+        let mut actual: serde_json::Value = serde_json::from_str(&json_of(&h, command)).unwrap();
+        for report in [&mut expected, &mut actual] {
+            remove_measured_values(report);
+        }
+        assert_eq!(actual, expected, "{command:?}");
+    }
+    let complexity = json_of(&h, &["complexity"]);
+    assert!(complexity.contains("\"language\":\"C++\""), "{complexity}");
+}
+
+/// Removes the values that differ in each run.
+fn remove_measured_values(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            for field in ["generated_at", "analysis_time_ms", "duration_ms"] {
+                fields.remove(field);
+            }
+            fields.values_mut().for_each(remove_measured_values);
+        }
+        serde_json::Value::Array(rows) => rows.iter_mut().for_each(remove_measured_values),
+        _ => {}
+    }
+}
+
+#[test]
+fn test_the_configuration_gives_the_language_of_a_dot_h_file() {
+    let temp = TempDir::new().unwrap();
+    std::fs::write(temp.path().join("cart.h"), CPP_HEADER).unwrap();
+    std::fs::write(temp.path().join("area.h"), C_HEADER).unwrap();
+    let languages = || {
+        let report: serde_json::Value =
+            serde_json::from_str(&json_of(temp.path(), &["complexity"])).unwrap();
+        let mut rows: Vec<String> = report["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| format!("{} {}", file["file"], file["language"]).replace('"', ""))
+            .collect();
+        rows.sort();
+        rows
+    };
+    assert_eq!(languages(), ["area.h C", "cart.h C++"]);
+
+    let configure = |language: &str| {
+        std::fs::write(
+            temp.path().join("omen.toml"),
+            format!("[languages]\nh = \"{language}\"\n"),
+        )
+        .unwrap();
+    };
+    configure("auto");
+    assert_eq!(languages(), ["area.h C", "cart.h C++"]);
+    configure("cpp");
+    assert_eq!(languages(), ["area.h C++", "cart.h C++"]);
+    configure("c");
+    assert!(languages().iter().all(|row| row.ends_with(" C")));
+
+    configure("rust");
+    omen()
+        .arg("-p")
+        .arg(temp.path())
+        .arg("complexity")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("languages.h"));
+}
