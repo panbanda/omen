@@ -1083,7 +1083,7 @@ fn logical_operator<'a>(
 fn is_one_expression_in_parentheses(node: &tree_sitter::Node<'_>) -> bool {
     matches!(
         node.kind(),
-        "parenthesized_expression" | "parenthesized_statements"
+        "parenthesized_expression" | "parenthesized_pattern" | "parenthesized_statements"
     ) && node
         .children(&mut node.walk())
         .filter(|child| child.is_named() && !child.is_extra())
@@ -1844,6 +1844,48 @@ end
         assert_eq!(result.functions.len(), 1);
         assert_eq!(result.functions[0].name, "simple");
         assert_eq!(result.functions[0].metrics.cyclomatic, 1);
+    }
+
+    /// The Java grammar has no rule for `case null, default`.
+    #[test]
+    fn test_java_case_null_default_is_the_default_case() {
+        for cases in [
+            "default: return 2; case String s: return 1;",
+            "case null, default: return 2; case String s: return 1;",
+            "case String s -> { return 1; } case null, default -> { return 2; }",
+        ] {
+            let code = format!("class A {{ int f(Object o) {{ switch (o) {{ {cases} }} }} }}");
+            let result = parse_and_analyze(code.as_bytes(), Language::Java, "A.java");
+            assert_eq!(result.functions[0].metrics.cyclomatic, 2, "{cases}");
+        }
+        let code = b"class A { int f(Object o) { switch (o) { case null: return 2; case A.B, C: return 1; default: return 0; } } }";
+        let result = parse_and_analyze(code, Language::Java, "A.java");
+        assert_eq!(result.functions[0].metrics.cyclomatic, 3);
+    }
+
+    #[test]
+    fn test_csharp_pattern_operators_are_logical_operators() {
+        for (test, cyclomatic, cognitive) in [
+            ("a > 2 && a < 4 || a == 7", 3, 2),
+            ("a is > 2 and < 4 or 7", 3, 2),
+            ("a is > 2 and < 4 and not 3", 3, 1),
+            ("a is 1 or (2 or 3)", 3, 1),
+            ("a is not 1", 1, 0),
+            ("a is > 2 and < 4 && b", 3, 2),
+        ] {
+            let code = format!("class A {{ bool F(int a, bool b) {{ return {test}; }} }}");
+            let result = parse_and_analyze(code.as_bytes(), Language::CSharp, "A.cs");
+            let metrics = &result.functions[0].metrics;
+            assert_eq!(
+                (metrics.cyclomatic, metrics.cognitive),
+                (cyclomatic, cognitive),
+                "{test}"
+            );
+        }
+        // The operator is in the pattern of a case.
+        let code = b"class A { int F(int a) { switch (a) { case 1 or 2: return 1; default: return 0; } } }";
+        let result = parse_and_analyze(code, Language::CSharp, "A.cs");
+        assert_eq!(result.functions[0].metrics.cyclomatic, 3);
     }
 
     #[test]

@@ -137,9 +137,17 @@ pub fn is_default_branch(node: &tree_sitter::Node<'_>, source: &[u8], lang: Lang
     let first_token = || node.child(0).map(|child| child.kind());
     let text = |child: tree_sitter::Node<'_>| child.utf8_text(source).unwrap_or("");
     match (lang, node.kind()) {
-        (Language::C | Language::Cpp, "case_statement")
-        | (Language::Java, "switch_label")
-        | (Language::CSharp, "switch_section") => first_token() == Some("default"),
+        (Language::C | Language::Cpp, "case_statement") | (Language::CSharp, "switch_section") => {
+            first_token() == Some("default")
+        }
+        // The grammar has no rule for `case null, default`, and it reads the
+        // keyword as an identifier. No Java name can be `default`.
+        (Language::Java, "switch_label") => {
+            first_token() == Some("default")
+                || named_children_of_kind(node, "identifier")
+                    .into_iter()
+                    .any(|name| text(name) == "default")
+        }
         // `_` or `var name` with no `when` matches each remaining value.
         (Language::CSharp, "switch_expression_arm") => {
             let guarded = !named_children_of_kind(node, "when_clause").is_empty();
@@ -478,11 +486,13 @@ pub fn get_boolean_expression_types(lang: Language) -> &'static [&'static str] {
 /// `let_chain` has one node for `a && b && c`.
 ///
 /// A Bash `list` is `a && b` or `a || b` for two commands: the second command
-/// runs only for one result of the first.
+/// runs only for one result of the first. The C# pattern `> 2 and < 4` has a kind
+/// for each operator.
 pub fn get_logical_expression_types(lang: Language) -> &'static [&'static str] {
     match lang {
         Language::Rust => &["binary_expression", "let_chain"],
         Language::Bash => &["binary_expression", "list"],
+        Language::CSharp => &["binary_expression", "and_pattern", "or_pattern"],
         _ => get_boolean_expression_types(lang),
     }
 }
