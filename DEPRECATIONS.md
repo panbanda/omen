@@ -115,8 +115,12 @@ file, so their counts change, and the health score changes with them.
 
 | Area | 5.1.0 | Now | Change in a client |
 |---|---|---|---|
-| `search query --include-project` with a path that is not a directory, or a project without an index | The search ignored the project, or made an empty index in it. | An error that names the path. | Run `omen -p <project> search index` first. |
-| An index that 5.1.0 made | Omen used it again. | The complexity and the symbols of an unchanged file are different now, so the next `search index` builds the full index again. Before that, `search query` finds nothing in the project and gives the `no search index` warning. For a project of `--include-project` it is an error. The MCP tool `search` updates the index itself. | Run `omen search index` one time in each project. |
+| `search query` | It read the index that the last `search index` made. A new or changed file was not in the results, and a project without an index gave a warning and no result. | It first updates the index, as the MCP tool does, and reads only the files that changed. With files to read or to remove, it writes one line on stderr. | None. `search index` is not necessary before a query. |
+| `search query` in a directory that omen cannot write | An error, or no result. | Omen makes the index in memory, gives the same results, and writes a warning on stderr. | None. |
+| `search query --include-project` with a path that is not a directory | The search ignored the project, or made an empty index in it. | An error that names the path. | Correct the path. |
+| `search query --include-project` with a project without an index | The search ignored the project. | The query makes the index of the project, with the configuration of that project. | None. |
+| An index that 5.1.0 made | Omen used it again. | The complexity and the symbols of an unchanged file are different now, so the next query or `search index` builds the full index again. | None. |
+| Rows of `search` | No `is_test`. | Each row has `is_test`. `--exclude-tests` and `exclude_tests` remove the test rows and add `tests_excluded`. `--max-complexity` is the CLI form of `max_complexity`. | None. |
 | Scores of `search` in a project with more than 10,000 different terms | The search kept only the 10,000 most frequent terms, so a rare name gave no result. | The search keeps each term. A rare name gives a result, the scores are lower, and some ranks change. | Use `--min-score 0`, which is the default, or select a new limit. The same applies to `min_score` of the MCP tool. |
 | `search query --files` with `--include-project` | No effect. | The filter applies to each project. A `[label] ` before the path selects one project. | None. |
 | MCP `search` with `include_projects` | A project without an index gave no results. | The tool updates the index of each project before the search. | None. |

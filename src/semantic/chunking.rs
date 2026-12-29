@@ -28,6 +28,8 @@ pub struct Chunk {
     pub end_line: u32,
     pub chunk_index: u32,
     pub total_chunks: u32,
+    /// The path or the syntax of the file makes the definition test code.
+    pub is_test: bool,
 }
 
 /// The definitions of a file that the search indexes: the functions, the
@@ -84,6 +86,7 @@ pub fn extract_chunks(source: &[u8], facts: &FileSymbols, rel_path: &str) -> Vec
                 end_line,
                 chunk_index: 0,
                 total_chunks: 1,
+                is_test: func.is_test(),
             });
         } else {
             let sub_chunks = split_at_statement_boundaries(&body, start_line);
@@ -102,6 +105,7 @@ pub fn extract_chunks(source: &[u8], facts: &FileSymbols, rel_path: &str) -> Vec
                     end_line: chunk_end,
                     chunk_index: i as u32,
                     total_chunks: total,
+                    is_test: func.is_test(),
                 });
             }
         }
@@ -317,6 +321,7 @@ mod tests {
             end_line: 1,
             chunk_index: 0,
             total_chunks: 1,
+            is_test: false,
         };
 
         let text = format_chunk_text(&chunk);
@@ -338,6 +343,7 @@ mod tests {
             end_line: 10,
             chunk_index: 1,
             total_chunks: 3,
+            is_test: false,
         };
 
         let text = format_chunk_text(&chunk);

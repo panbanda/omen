@@ -19,7 +19,7 @@
 //! - C and C++: the function that a test macro such as `TEST` defines.
 //! - Bash: the path of the file only. A Bats file is not a Bash file.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use tree_sitter::Node;
@@ -1255,6 +1255,62 @@ pub fn rust_module_file<T>(
     candidates.iter().find_map(|path| find(path))
 }
 
+/// A `mod name;` of a Rust file.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ModuleDeclaration {
+    pub name: String,
+    /// The declaration is in test code, or it has `#[cfg(test)]`.
+    pub is_test: bool,
+}
+
+/// The module declarations of one Rust file, by the path of the file.
+pub struct ModuleFile<'a> {
+    pub file: &'a str,
+    pub declarations: Vec<ModuleDeclaration>,
+}
+
+/// The `mod name;` declarations of a Rust file. The list is empty for a file
+/// of a different language.
+pub fn module_declarations(file: &FileSymbols) -> Vec<ModuleDeclaration> {
+    if file.language != Language::Rust {
+        return Vec::new();
+    }
+    file.imports
+        .iter()
+        .filter(|binding| binding.kind == ImportKind::ModuleDeclaration)
+        .map(|binding| ModuleDeclaration {
+            name: binding.module_path.clone(),
+            is_test: file.is_test_at(binding.range.start_byte),
+        })
+        .collect()
+}
+
+/// The module files that a declaration in test code names, and each module
+/// file below them. The result does not depend on the order of `files`.
+pub fn test_module_files<'a>(files: &'a [ModuleFile<'a>]) -> HashSet<&'a str> {
+    let by_path: HashMap<&str, &ModuleFile<'a>> =
+        files.iter().map(|file| (file.file, file)).collect();
+    let module_of = |declaring: &str, declaration: &ModuleDeclaration| {
+        rust_module_file(declaring, &declaration.name, |path| {
+            by_path.get(path).copied()
+        })
+    };
+    let mut queue: Vec<&ModuleFile<'a>> = files
+        .iter()
+        .flat_map(|file| file.declarations.iter().map(move |entry| (file, entry)))
+        .filter(|(_, declaration)| declaration.is_test)
+        .filter_map(|(file, declaration)| module_of(file.file, declaration))
+        .collect();
+    let mut found = HashSet::new();
+    while let Some(file) = queue.pop() {
+        if found.insert(file.file) {
+            let declarations = file.declarations.iter();
+            queue.extend(declarations.filter_map(|entry| module_of(file.file, entry)));
+        }
+    }
+    found
+}
+
 /// Completes the facts that need a different file.
 ///
 /// A Rust module file has no mark of its own when `#[cfg(test)] mod name;`
@@ -1262,40 +1318,23 @@ pub fn rust_module_file<T>(
 /// module file that it declares, test code. The result does not depend on
 /// the order of `files`.
 pub fn link_files(files: &mut [FileSymbols]) {
-    let positions: HashMap<String, usize> = files
+    let modules: Vec<ModuleFile<'_>> = files
         .iter()
-        .enumerate()
-        .filter(|(_, file)| file.language == Language::Rust)
-        .map(|(position, file)| (file.file.clone(), position))
+        .filter(|file| file.language == Language::Rust)
+        .map(|file| ModuleFile {
+            file: &file.file,
+            declarations: module_declarations(file),
+        })
         .collect();
-    let declared_modules = |file: &FileSymbols, only_in_test_code: bool| -> Vec<usize> {
-        file.imports
-            .iter()
-            .filter(|binding| binding.kind == ImportKind::ModuleDeclaration)
-            .filter(|binding| !only_in_test_code || file.is_test_at(binding.range.start_byte))
-            .filter_map(|binding| {
-                rust_module_file(&file.file, &binding.module_path, |path| {
-                    positions.get(path).copied()
-                })
-            })
-            .collect()
-    };
-    let mut queue: Vec<usize> = positions
-        .values()
-        .flat_map(|position| declared_modules(&files[*position], true))
+    let declared: HashSet<String> = test_module_files(&modules)
+        .into_iter()
+        .map(str::to_string)
         .collect();
-    queue.sort_unstable();
-    let mut found = Vec::new();
-    while let Some(position) = queue.pop() {
-        if files[position].test_file {
+    for file in files {
+        if file.language != Language::Rust || file.test_file || !declared.contains(&file.file) {
             continue;
         }
-        files[position].test_file = true;
-        found.push(position);
-        queue.extend(declared_modules(&files[position], false));
-    }
-    for position in found {
-        let file = &mut files[position];
+        file.test_file = true;
         for (symbol, facts) in file.symbols.iter_mut().zip(&file.link_facts) {
             if facts.test_entry_in_test_code {
                 symbol.test_role = TestRole::Entry;

@@ -6,14 +6,13 @@ use serde_json::Value;
 
 use super::{
     Arguments, HandlerResult, Pagination, Param, ParamDefault, ToolData, ToolOutput, ToolSpec,
-    MAX_COUNT,
+    EXCLUDE_TESTS, MAX_COUNT,
 };
-use crate::config::Config;
 use crate::mcp::envelope::Truncation;
 use crate::mcp::error::{ErrorCode, ToolError};
 use crate::mcp::McpServer;
-use crate::semantic::multi_repo::{file_in_project, file_label, Projects, UnknownLabel};
-use crate::semantic::search::ranked_definitions;
+use crate::semantic::multi_repo::{file_in_project, file_label, Notice, Projects, UnknownLabel};
+use crate::semantic::search::{find, Found};
 use crate::semantic::{SearchFilters, SearchOutput};
 
 const TOP_K: Param = Param::integer(
@@ -63,6 +62,7 @@ pub(super) static SEARCH: ToolSpec = ToolSpec {
         MIN_SCORE,
         FILES,
         MAX_COMPLEXITY,
+        EXCLUDE_TESTS,
         INCLUDE_PROJECTS,
     ],
     paginated: Pagination::Field("results"),
@@ -75,6 +75,7 @@ fn search(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
     let filters = SearchFilters {
         min_score: arguments.number("min_score").unwrap_or(0.0) as f32,
         max_complexity: arguments.count_u32("max_complexity"),
+        exclude_tests: arguments.excludes_tests(),
     };
     let include_projects: Vec<PathBuf> = arguments
         .strings("include_projects")
@@ -91,27 +92,24 @@ fn search(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
 
     // One search at a time updates an index.
     let mut engines = server.search_engines.lock();
-    let projects = Projects::open(&server.root_path, &include_projects)?;
+    let mut projects = Projects::open(&server.root_path, &include_projects)?;
     let files = projects
         .file_filter(arguments.strings("files").as_deref())
         .map_err(|unknown| unknown_project_label(&unknown, projects.labels()))?;
-    for (position, project) in projects.iter().enumerate() {
-        if position == 0 {
-            project.index(&server.config)?;
-        } else {
-            // The index of a project agrees with its own configuration, as
-            // the index that `omen search index` makes there.
-            project.index(&Config::load_default(project.root_path())?)?;
+    projects.update(&server.config, &mut |notice| {
+        if matches!(notice, Notice::InMemory { .. }) {
+            eprintln!("{notice}");
         }
-    }
+    })?;
     let engine = engines.load(&projects)?;
     drop(engines);
 
     // The filters apply before `top_k`, or a result that a filter removes
     // takes the place of a result that the filters accept.
-    let mut results = ranked_definitions(&engine, text, usize::MAX, |meta, score| {
-        filters.accept(meta, score) && files.accepts(&meta.file_path)
-    });
+    let Found {
+        mut results,
+        tests_excluded,
+    } = find(&engine, text, &filters, |file| files.accepts(file));
     let accepted = results.len();
     results.truncate(top_k);
 
@@ -124,7 +122,10 @@ fn search(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
     } else {
         Vec::new()
     };
-    let output = SearchOutput::new(text.to_string(), &server.root_path, engine.len(), results);
+    let output = SearchOutput {
+        tests_excluded,
+        ..SearchOutput::new(text.to_string(), &server.root_path, engine.len(), results)
+    };
     let mut result = serde_json::to_value(&output)?;
     if !include_projects.is_empty() {
         add_project_fields(

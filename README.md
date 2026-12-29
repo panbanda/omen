@@ -698,25 +698,22 @@ Natural language code discovery
 Search your codebase by meaning, not just keywords. Omen uses a TF-IDF engine with sublinear TF, smooth IDF, and bigram tokenization to find semantically similar code from natural language queries. No external models, no API keys, no GPU required.
 
 ```bash
-# Build the search index
-omen search index
-
-# Discard cached entries and rebuild the complete index
-omen search index --force
-
-# Search for code
+# Search for code. The command makes the index, or updates it, before the search
 omen search query "database connection pooling"
 omen search query "error handling middleware" --top 20
 omen search query "error handling middleware" --top 20 --offset 20
 omen search query "validation" --min-score 0.1
 omen search query "authentication" --files src/auth/session.rs,src/middleware/auth.rs
 
-# Cross-repo search. Each project needs its own index:
-# run `omen -p /path/to/other-repo search index` first
+# Cross-repo search. The command also updates the index of the other project
 omen search query "retry logic" --include-project /path/to/other-repo
 
-# Filter by complexity
-# (via MCP: search with max_complexity parameter)
+# Remove complex functions and test code
+omen search query "parse config" --max-complexity 10 --exclude-tests
+
+# Update the index without a search, or build all of it again
+omen search index
+omen search index --force
 ```
 
 **How it works:**
@@ -724,15 +721,15 @@ omen search query "retry logic" --include-project /path/to/other-repo
 1. **Symbol extraction** - Extracts functions from your codebase using tree-sitter
 2. **AST-aware chunking** - Splits long functions at statement boundaries so each chunk is focused and self-contained. Parent type context (class, struct, impl) is preserved.
 3. **TF-IDF indexing** - Builds a sparse vector index with L2-normalized cosine similarity. Indexes in ~1-2 seconds for typical codebases.
-4. **Incremental updates** - Only re-indexes files that changed since last run
+4. **Incremental updates** - Each query first compares the hash of each file with the index and reads only the files that changed. Thus the results always agree with the present files.
 5. **Deduplication** - Each symbol appears once in results (best-scoring chunk wins)
 
-Queries return at most 10 results by default and discard each symbol that has no term of the query. Use `--min-score` to set a higher limit. The index is stored in `.omen/search.db`; subsequent indexing runs update only files whose content hashes changed.
+Queries return at most 10 results by default and discard each symbol that has no term of the query. Use `--min-score` to set a higher limit. The index is stored in `.omen/search.db`. A query writes a line on stderr only when it has files to update. When omen cannot write the file, as in a read-only directory, it makes the index of that search in memory, gives the same results, and writes a warning on stderr. Each result has `is_test`, and `--exclude-tests` removes test code and adds `tests_excluded`.
 
 **Features:**
 
 - **Snippet queries** - Use a code snippet as the query. The tokenizer splits each identifier in the snippet into its words.
-- **Complexity filtering** - Exclude high-complexity functions from results (`max_complexity` parameter on MCP tools)
+- **Complexity filtering** - Exclude high-complexity functions from results (`--max-complexity`, `max_complexity` in MCP)
 - **Multi-repo search** - Query across multiple project indexes with unified IDF scoring (`--include-project`)
 - **Per-function metrics** - Results include cyclomatic and cognitive complexity when available
 
@@ -748,7 +745,7 @@ Queries return at most 10 results by default and discard each symbol that has no
 **Why it matters:** Traditional grep/ripgrep finds exact matches. Semantic search finds code that *means* the same thing even with different naming. Ask "how do we validate user input" and find functions named `sanitize_params`, `check_request`, or `validate_form`.
 
 > [!TIP]
-> Run `omen search index` after major refactors or when onboarding to a new codebase. The index updates incrementally on subsequent runs.
+> The first query in a large codebase builds the full index. Run `omen search index` ahead of time, for example in CI, to make that query fast.
 
 <details>
 <summary><strong>Mutation Testing</strong> - Test suite effectiveness through code mutation</summary>

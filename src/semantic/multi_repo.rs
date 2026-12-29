@@ -7,37 +7,90 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::core::Result;
+use crate::config::Config;
+use crate::core::{Error, Result};
 
 use super::search::documents;
 use super::tfidf::TfidfEngine;
-use super::{SearchConfig, SemanticSearch};
+use super::{PendingWork, SearchConfig, SemanticSearch};
 
 /// The indexes that one search reads.
 pub struct Projects {
     searches: Vec<SemanticSearch>,
+    /// The error of each index that omen could not open.
+    problems: Vec<Option<Error>>,
     /// The label of each project. It is empty when the root is the only project.
     labels: Vec<String>,
 }
 
 impl Projects {
     /// Opens the index of `root` and of each project in `more`. A project
-    /// without an index gets an empty index.
+    /// without an index gets an empty index. When omen cannot open the file
+    /// of an index, the empty index is in memory.
     pub fn open(root: &Path, more: &[PathBuf]) -> Result<Self> {
         let paths: Vec<&Path> = std::iter::once(root)
             .chain(more.iter().map(PathBuf::as_path))
             .collect();
+        let config = SearchConfig::default();
+        let mut searches = Vec::with_capacity(paths.len());
+        let mut problems = Vec::with_capacity(paths.len());
+        for path in &paths {
+            let (search, problem) = match SemanticSearch::new(&config, path) {
+                Ok(search) => (search, None),
+                Err(problem) => (SemanticSearch::in_memory(&config, path)?, Some(problem)),
+            };
+            searches.push(search);
+            problems.push(problem);
+        }
         Ok(Self {
             labels: if more.is_empty() {
                 Vec::new()
             } else {
                 project_labels(&paths)
             },
-            searches: paths
-                .into_iter()
-                .map(|path| SemanticSearch::new(&SearchConfig::default(), path))
-                .collect::<Result<_>>()?,
+            searches,
+            problems,
         })
+    }
+
+    /// Updates each index, so that it agrees with the files of its project.
+    /// The index of the root obeys `config`, and the index of a different
+    /// project obeys the configuration of that project.
+    ///
+    /// When omen cannot write the index of a project, as in a read-only
+    /// directory, it makes the index in memory. The search then gives the same
+    /// results, and `notify` gets the reason.
+    pub fn update(&mut self, config: &Config, notify: &mut dyn FnMut(Notice<'_>)) -> Result<()> {
+        let projects = self.searches.iter_mut().zip(&mut self.problems);
+        for (position, (search, problem)) in projects.enumerate() {
+            let project = search.root_path.clone();
+            let own;
+            let config = if position == 0 {
+                config
+            } else {
+                own = Config::load_default(&project)?;
+                &own
+            };
+            let updated = match problem.take() {
+                Some(problem) => Err(problem),
+                None => search.index_with_notice(config, &mut |work| {
+                    notify(Notice::Update {
+                        project: &project,
+                        work,
+                    });
+                }),
+            };
+            if let Err(reason) = updated {
+                let in_memory = SemanticSearch::in_memory(&SearchConfig::default(), &project)?;
+                in_memory.index(config)?;
+                *search = in_memory;
+                notify(Notice::InMemory {
+                    project: &project,
+                    reason: &reason,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// The projects, with the root first.
@@ -56,7 +109,7 @@ impl Projects {
         let mut docs = Vec::new();
         for (position, search) in self.searches.iter().enumerate() {
             let label = self.labels.get(position).map(String::as_str);
-            docs.extend(documents(search.cache.get_all_symbols()?, label));
+            docs.extend(documents(&search.cache, label)?);
         }
         Ok(TfidfEngine::fit(&docs))
     }
@@ -83,6 +136,42 @@ impl Projects {
             files: files.map(|files| files.iter().map(|file| file.to_string()).collect()),
             labelled,
         })
+    }
+}
+
+/// A fact about the update of an index that the user must know.
+#[derive(Debug)]
+pub enum Notice<'a> {
+    /// The update starts. An index that is up to date gives no notice.
+    Update {
+        project: &'a Path,
+        work: PendingWork,
+    },
+    /// Omen cannot use the file of the index.
+    InMemory {
+        project: &'a Path,
+        reason: &'a Error,
+    },
+}
+
+impl std::fmt::Display for Notice<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Update { project, work } => write!(
+                formatter,
+                "Updating the search index of `{}`: {} files to read, {} files to remove.",
+                project.display(),
+                work.changed,
+                work.removed
+            ),
+            Self::InMemory { project, reason } => write!(
+                formatter,
+                "Warning: omen cannot use the file `{}`: {reason}. The results are complete, \
+                 but omen made the index of this search in memory and read each file of the \
+                 project. Omen does this again in each search until it can write the file.",
+                project.join(".omen").join("search.db").display()
+            ),
+        }
     }
 }
 
@@ -215,7 +304,6 @@ fn directory_name(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
     use crate::semantic::search::ranked_definitions;
     use crate::semantic::SearchResult;
 
@@ -294,6 +382,70 @@ mod tests {
 
         let alone = Projects::open(&first, &[]).unwrap();
         assert_eq!(files(&search(&alone.fit().unwrap(), "read")), ["lib.rs"]);
+    }
+
+    /// Updates the projects and gives the notices.
+    fn update(projects: &mut Projects) -> Vec<String> {
+        let mut notices = Vec::new();
+        projects
+            .update(&Config::default(), &mut |notice| {
+                notices.push(notice.to_string());
+            })
+            .unwrap();
+        notices
+    }
+
+    #[test]
+    fn an_update_gives_a_notice_only_when_it_has_work() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("root");
+        write_project(&root, "pub fn first() { read(); }\n");
+        let mut projects = Projects::open(&root, &[]).unwrap();
+        assert_eq!(update(&mut projects), [""; 0]);
+
+        std::fs::remove_file(root.join("lib.rs")).unwrap();
+        std::fs::write(root.join("a.rs"), "pub fn second() { read(); }\n").unwrap();
+        std::fs::write(root.join("b.rs"), "pub fn third() { read(); }\n").unwrap();
+        let notices = update(&mut projects);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].ends_with("2 files to read, 1 files to remove."),
+            "{notices:?}"
+        );
+        assert_eq!(update(&mut projects), [""; 0]);
+        let results = search(&projects.fit().unwrap(), "read");
+        assert_eq!(files(&results), ["a.rs", "b.rs"]);
+    }
+
+    /// `.omen` is a file here, so omen cannot make the file of the index. The
+    /// test must not use the permissions of a directory: root ignores them.
+    #[test]
+    fn a_project_without_a_writable_index_is_searched_in_memory() {
+        let directory = tempfile::tempdir().unwrap();
+        let (root, other) = (
+            directory.path().join("root"),
+            directory.path().join("other"),
+        );
+        write_project(&root, "pub fn first() { read(); }\n");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("lib.rs"), "pub fn second() { read(); }\n").unwrap();
+        std::fs::write(other.join(".omen"), "not a directory").unwrap();
+
+        let mut projects = Projects::open(&root, std::slice::from_ref(&other)).unwrap();
+        let notices = update(&mut projects);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("other/.omen/search.db"), "{notices:?}");
+        assert!(notices[0].contains("in memory"), "{notices:?}");
+        let results = search(&projects.fit().unwrap(), "read");
+        assert_eq!(files(&results), ["[other] lib.rs", "[root] lib.rs"]);
+
+        // The file of the index is not a database.
+        std::fs::remove_file(other.join(".omen")).unwrap();
+        std::fs::create_dir(other.join(".omen")).unwrap();
+        std::fs::write(other.join(".omen/search.db"), "text ".repeat(500)).unwrap();
+        let mut projects = Projects::open(&other, &[]).unwrap();
+        assert_eq!(update(&mut projects).len(), 1);
+        assert_eq!(search(&projects.fit().unwrap(), "read").len(), 1);
     }
 
     #[test]

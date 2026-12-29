@@ -259,11 +259,15 @@ Before this change, `limit` and `offset` of `diff` applied to
 `recommendations`, and `total_items` was the number of recommendations.
 `recommendations` now always has all its items.
 
-The search tools apply `min_score`, `files`, and `max_complexity` first, and
-then `top_k`. An empty `include_projects` is the same as no `include_projects`.
+The search tools apply `min_score`, `files`, `max_complexity`, and
+`exclude_tests` first, and then `top_k`. `tests_excluded` is the number of test
+definitions that `exclude_tests` removed and that the other filters accept.
+Each search first updates the index in `.omen/search.db`, so that it agrees
+with the present files. When the server cannot write that file, it makes the
+index in memory for each search and writes a warning on stderr. An empty `include_projects` is the same as no `include_projects`.
 With `include_projects`, the `file` of each result has a `[label] ` before the
-path. The tool updates the index of each included project, with the
-configuration of that project, before it searches. Thus a project does not need
+path. The index of each included project obeys the configuration of that
+project. Thus a project does not need
 an index before the first search. `root` in `result` is the absolute path of
 the MCP root, thus an empty result shows where the tool searched.
 `files` then accepts two forms. A path applies to each project. A path

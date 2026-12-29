@@ -27,6 +27,8 @@ pub struct DocMeta {
     pub end_line: u32,
     pub cyclomatic_complexity: Option<u32>,
     pub cognitive_complexity: Option<u32>,
+    /// The definition is test code. See `crate::index::test_code`.
+    pub is_test: bool,
 }
 
 /// Sparse vector: parallel arrays of column indices and values.
@@ -357,6 +359,7 @@ mod tests {
             end_line: 5,
             cyclomatic_complexity: None,
             cognitive_complexity: None,
+            is_test: false,
         }
     }
 

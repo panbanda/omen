@@ -729,7 +729,7 @@ pub enum SearchSubcommand {
     /// Build or update the search index
     Index(SearchIndexArgs),
 
-    /// Search for code symbols
+    /// Search for code symbols. The command updates the index first
     Query(SearchQueryArgs),
 }
 
@@ -756,6 +756,15 @@ pub struct SearchQueryArgs {
     /// Limit search to specific files (comma-separated)
     #[arg(long)]
     pub files: Option<String>,
+
+    /// Remove functions with a cyclomatic complexity above this value
+    #[arg(long)]
+    pub max_complexity: Option<u32>,
+
+    /// Do not list the results that are test code. The report then has
+    /// `tests_excluded`.
+    #[arg(long)]
+    pub exclude_tests: bool,
 
     /// Include additional project paths for cross-repo search (comma-separated)
     #[arg(long)]

@@ -8,8 +8,8 @@ use crate::config::Config;
 use crate::core::{Error, Result};
 use crate::output::Format;
 use crate::semantic::multi_repo::Projects;
-use crate::semantic::search::ranked_definitions;
-use crate::semantic::{SearchConfig, SearchOutput, SemanticSearch};
+use crate::semantic::search::find;
+use crate::semantic::{SearchConfig, SearchFilters, SearchOutput, SemanticSearch};
 
 /// The number of results that `search query` gives if `--top` is absent.
 const DEFAULT_SEARCH_RESULTS: usize = 10;
@@ -59,7 +59,7 @@ pub fn run(
                 };
                 (args.pagination.offset.unwrap_or(0), limit)
             };
-            let mut output = query(path, &args, limit.saturating_add(offset))?;
+            let mut output = query(path, config, &args, limit.saturating_add(offset))?;
             output.results.drain(..offset.min(output.results.len()));
 
             match format {
@@ -69,15 +69,19 @@ pub fn run(
                 Format::Markdown | Format::Text => {
                     say!(out, "Query: {}", output.query);
                     say!(out, "Total symbols indexed: {}", output.total_symbols);
+                    if let Some(excluded) = output.tests_excluded {
+                        say!(out, "Test definitions excluded: {excluded}");
+                    }
                     say!(out, "Results: {}\n", output.results.len());
 
                     for (i, result) in output.results.iter().enumerate() {
                         say!(
                             out,
-                            "{}. {} ({}) - score: {:.3}",
+                            "{}. {} ({}{}) - score: {:.3}",
                             i + 1,
                             result.symbol_name,
                             result.symbol_type,
+                            if result.is_test { ", test" } else { "" },
                             result.score
                         );
                         say!(
@@ -104,36 +108,32 @@ fn index_path(project: &Path) -> PathBuf {
 }
 
 /// The first `count` results of a query in the root and in the projects of
-/// `--include-project`.
-fn query(root: &Path, args: &SearchQueryArgs, count: usize) -> Result<SearchOutput> {
+/// `--include-project`. Each index is up to date before the search, as in the
+/// MCP tool.
+fn query(
+    root: &Path,
+    config: &Config,
+    args: &SearchQueryArgs,
+    count: usize,
+) -> Result<SearchOutput> {
     let more: Vec<PathBuf> = comma_separated(args.include_project.as_deref())
         .into_iter()
         .map(PathBuf::from)
         .collect();
-    for project in &more {
-        if !project.is_dir() {
-            return Err(Error::InvalidArgument(format!(
-                "--include-project: `{}` is not a directory.",
-                project.display()
-            )));
-        }
-        // To open an index makes its file, thus look for the file first.
-        if !index_path(project).is_file() {
-            return Err(no_index(project));
-        }
+    let not_a_directory = |argument: &str, path: &Path| {
+        Error::InvalidArgument(format!(
+            "{argument}: `{}` is not a directory. A search reads the directory of a project.",
+            path.display()
+        ))
+    };
+    if !root.is_dir() {
+        return Err(not_a_directory("--path", root));
+    }
+    if let Some(project) = more.iter().find(|project| !project.is_dir()) {
+        return Err(not_a_directory("--include-project", project));
     }
 
-    let projects = Projects::open(root, &more)?;
-    for (position, search) in projects.iter().enumerate() {
-        if search.has_index()? {
-            continue;
-        }
-        let problem = no_index(search.root_path());
-        if position > 0 {
-            return Err(problem);
-        }
-        eprintln!("Warning: {problem}");
-    }
+    let mut projects = Projects::open(root, &more)?;
     let files = args
         .files
         .as_deref()
@@ -146,24 +146,19 @@ fn query(root: &Path, args: &SearchQueryArgs, count: usize) -> Result<SearchOutp
             projects.labels().join(", ")
         ))
     })?;
+    projects.update(config, &mut |notice| eprintln!("{notice}"))?;
+    let filters = SearchFilters {
+        min_score: args.min_score,
+        max_complexity: args.max_complexity,
+        exclude_tests: args.exclude_tests,
+    };
     let engine = projects.fit()?;
-    let results = ranked_definitions(&engine, &args.query, count, |meta, score| {
-        score >= args.min_score && filter.accepts(&meta.file_path)
-    });
-    Ok(SearchOutput::new(
-        args.query.clone(),
-        root,
-        engine.len(),
-        results,
-    ))
-}
-
-fn no_index(project: &Path) -> Error {
-    Error::InvalidArgument(format!(
-        "`{0}` has no search index of this version of omen, so the search finds nothing in it. \
-         Run `omen -p {0} search index` first.",
-        project.display()
-    ))
+    let mut found = find(&engine, &args.query, &filters, |file| filter.accepts(file));
+    found.results.truncate(count);
+    Ok(SearchOutput {
+        tests_excluded: found.tests_excluded,
+        ..SearchOutput::new(args.query.clone(), root, engine.len(), found.results)
+    })
 }
 
 /// The values of a flag that takes a list with commas.
