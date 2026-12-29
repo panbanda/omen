@@ -37,6 +37,8 @@ pub fn is_manifest(path: &Path) -> bool {
     name.is_some_and(|name| {
         ["go.mod", "Cargo.toml", "package.json"].contains(&name)
             || name.ends_with(".gemspec")
+            || super::imports::msbuild::is_csharp_project(name)
+            || super::imports::msbuild::is_build_properties(name)
             || super::imports::typescript::is_project_file(name)
     })
 }

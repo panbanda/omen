@@ -6,6 +6,7 @@
 //! package give [`ImportTarget::Package`], which is a certain target.
 
 pub mod cargo;
+pub mod msbuild;
 mod symbols;
 pub mod typescript;
 
@@ -279,6 +280,8 @@ pub struct Manifests {
     /// The test runners that each `package.json` file depends on, by the
     /// directory of the file.
     pub test_runners: BTreeMap<String, TestRunners>,
+    /// The `Using` items of the C# projects.
+    pub csharp_usings: msbuild::ProjectUsings,
 }
 
 /// A set of the test runners of ECMAScript that the index knows.
@@ -447,12 +450,14 @@ impl Default for Manifests {
             node_packages: Vec::new(),
             projects: typescript::ProjectConfigs::default(),
             test_runners: BTreeMap::new(),
+            csharp_usings: msbuild::ProjectUsings::default(),
         }
     }
 }
 
 impl Manifests {
-    /// Reads a `go.mod`, `.gemspec`, `Cargo.toml`, `package.json`, or TypeScript project file.
+    /// Reads a `go.mod`, `.gemspec`, `Cargo.toml`, `package.json`, `.csproj`,
+    /// `Directory.Build.props`, or TypeScript project file.
     /// `path` is relative to the root of the repository. A different file has
     /// no effect.
     /// Adds a TypeScript config whatever its name, as for a config that
@@ -494,6 +499,10 @@ impl Manifests {
         } else if file_name(path) == "go.mod" {
             self.go_modules
                 .extend(go_module_path(text).map(|module| (here.to_string(), module)));
+        } else if msbuild::is_csharp_project(file_name(path)) {
+            self.csharp_usings.add_project(here, text);
+        } else if msbuild::is_build_properties(file_name(path)) {
+            self.csharp_usings.add_properties(here, text);
         } else if path.ends_with(".gemspec") {
             for root in ruby_require_paths(text) {
                 self.ruby_load_roots.extend(join(here, &root));
