@@ -4771,7 +4771,7 @@ impl<'a> Resolver<'a> {
                     }
                     declared
                 }
-                Argument::Other => return None,
+                Argument::Named | Argument::Other => return None,
             };
             matching.retain(|id| {
                 overloads
@@ -4779,10 +4779,148 @@ impl<'a> Resolver<'a> {
                     .any(|(overload, types)| overload == id && types[at].as_ref() == Some(&known))
             });
         }
-        match matching.as_slice() {
-            [only] => Some(*only),
-            _ => None,
+        let only = match matching.as_slice() {
+            [only] => only,
+            others => return self.exact_overload(file, position, others),
+        };
+        // Java tries a method with a rest parameter last. A type that agrees
+        // with it does not select it when a method without one can take the call.
+        let is_fixed = |id: &Id| self.is_exact(*id, arguments.len());
+        if self.family(file) == Family::Java && !is_fixed(only) {
+            let takes_no_argument = |types: &[Option<String>]| {
+                (arguments.iter().zip(types)).any(|(argument, parameter)| {
+                    let types = (self.known_type(file, facts, argument), parameter);
+                    matches!(types, (Some(known), Some(parameter)) if cannot_convert(&known, parameter))
+                })
+            };
+            let mut fixed = overloads.iter().filter(|(id, _)| is_fixed(id));
+            if !fixed.all(|(_, types)| takes_no_argument(types)) {
+                return None;
+            }
         }
+        Some(*only)
+    }
+
+    /// Tells if the definition takes exactly `count` arguments, without a
+    /// default value and without a parameter for the rest.
+    fn is_exact(&self, id: Id, count: usize) -> bool {
+        self.facts(id).arity == Some((count, Some(count)))
+    }
+
+    /// Selects the one overload with exactly as many parameters as the call has
+    /// arguments, when each other overload takes the call only with a default
+    /// value or with a parameter for the rest of the arguments. The other
+    /// overloads must have the same types at the positions of the arguments,
+    /// so that the types cannot select one of them. Java, C#, and C++ then
+    /// select the exact overload. In Java a parameter of the type `Object`
+    /// takes each argument, and the method without a rest parameter comes
+    /// first, thus the types of the other overloads have no effect there.
+    fn exact_overload(&self, file: usize, position: usize, candidates: &[Id]) -> Option<Id> {
+        let family = self.family(file);
+        if candidates.len() < 2 || !matches!(family, Family::Java | Family::CSharp | Family::C) {
+            return None;
+        }
+        let site = &self.files[file].reference_facts[position];
+        let count = site.arguments.len();
+        if site.arguments.contains(&Argument::Named) {
+            return None;
+        }
+        // The call names the type arguments, or it cannot infer them. C++ has
+        // the type parameters of a function template in a different node.
+        if site.typed && family == Family::C {
+            return None;
+        }
+        let is_exact = |id: &Id| self.is_exact(*id, count);
+        let mut exact = candidates.iter().copied().filter(is_exact);
+        let (exact, None) = (exact.next()?, exact.next()) else {
+            return None;
+        };
+        if family == Family::CSharp && !self.can_infer(exact, site.typed) {
+            return None;
+        }
+        let types = self.facts(exact).parameter_types.as_ref()?;
+        let takes_all = |at: usize| family == Family::Java && types[at] == "Object";
+        let agrees = |other: &Id| {
+            let facts = self.facts(*other);
+            let Some((parameters, (_, maximum))) = facts.parameter_types.as_ref().zip(facts.arity)
+            else {
+                return false;
+            };
+            if self.symbol(*other).name != self.symbol(exact).name || !self.accepts(*other, count) {
+                return false;
+            }
+            let rest = parameters.last().and_then(|last| last.strip_suffix("..."));
+            match (family, maximum, rest) {
+                // C++ has no rule that prefers a function without a default
+                // value or without a C ellipsis. Only a parameter pack is last.
+                (Family::C, Some(_), _) | (_, None, None) => return false,
+                _ => {}
+            }
+            let fixed = parameters.len() - usize::from(rest.is_some());
+            // C# declares the array: `params int[] rest`.
+            let element = rest.and_then(|rest| match family {
+                Family::CSharp => rest.strip_suffix("[]"),
+                _ => Some(rest),
+            });
+            // One argument at the place of the rest can be the array itself.
+            if rest.is_some() && count == fixed + 1 && family != Family::C {
+                let known = self.known_type(file, site, &site.arguments[fixed]);
+                let is_element = known.is_some_and(|known| match takes_all(fixed) {
+                    true => !known.ends_with(']'),
+                    false => Some(known.as_str()) == element,
+                });
+                if !is_element {
+                    return false;
+                }
+            }
+            (0..count).all(|at| {
+                let other = match at < fixed {
+                    true => Some(parameters[at].as_str()),
+                    false => element,
+                };
+                let agrees = |other: &str| value_type(other) == value_type(&types[at]);
+                takes_all(at) || other.is_some_and(agrees)
+            })
+        };
+        let mut others = candidates.iter().filter(|id| **id != exact);
+        others.all(agrees).then_some(exact)
+    }
+
+    /// Tells if C# can call the method with or without type arguments. A call
+    /// without them must find each type parameter in the types of the parameters.
+    fn can_infer(&self, id: Id, typed: bool) -> bool {
+        let facts = self.facts(id);
+        if typed || facts.type_parameters.is_empty() {
+            return typed != facts.type_parameters.is_empty();
+        }
+        let types = facts.parameter_types.as_deref().unwrap_or_default();
+        facts.type_parameters.iter().all(|parameter| {
+            types.iter().any(|text| {
+                let mut words = text.split(|character: char| !is_name_character(character));
+                words.any(|word| word == parameter)
+            })
+        })
+    }
+
+    /// The type of an argument that is a literal or a local name with a
+    /// declared type, without white space.
+    fn known_type(
+        &self,
+        file: usize,
+        site: &ReferenceFacts,
+        argument: &Argument,
+    ) -> Option<String> {
+        let known = match argument {
+            Argument::Literal(name) => name.clone(),
+            Argument::Name(name) => {
+                let chain = self.chain(file, site.owner);
+                let local = self.local(&chain, file, name, Some(site.start_byte))?;
+                local.name.type_name.clone()?
+            }
+            Argument::Named | Argument::Other => return None,
+        };
+        let known: String = known.split_whitespace().collect();
+        (known != "var").then_some(known)
     }
 
     fn resolve(&self, file: usize, position: usize, depth: usize) -> Outcome {
@@ -4868,7 +5006,10 @@ impl<'a> Resolver<'a> {
         let selects = outcome.status == Status::Ambiguous
             && !matches!(outcome.basis, Some(Basis::NameOnly | Basis::Implementation));
         if selects {
-            if let Some(only) = self.overload(file, position, &outcome.candidates) {
+            let only = self
+                .exact_overload(file, position, &outcome.candidates)
+                .or_else(|| self.overload(file, position, &outcome.candidates));
+            if let Some(only) = only {
                 outcome.status = Status::UniqueCandidate;
                 outcome.candidates = vec![only];
             }
@@ -5322,6 +5463,26 @@ impl<'a> Resolver<'a> {
             },
         }
     }
+}
+
+/// Tells if Java cannot convert a value of the type `known` to a parameter of
+/// the type `parameter`. The answer is `false` when the names do not tell it.
+fn cannot_convert(known: &str, parameter: &str) -> bool {
+    const PRIMITIVES: &[&str] = &[
+        "boolean", "byte", "char", "double", "float", "int", "long", "short",
+    ];
+    let is_primitive = |name: &str| PRIMITIVES.contains(&name);
+    match (known, parameter) {
+        ("String", other) => is_primitive(other),
+        (other, "String") => is_primitive(other),
+        ("boolean", other) | (other, "boolean") => is_primitive(other) && known != parameter,
+        _ => false,
+    }
+}
+
+/// A character that can be in a name.
+fn is_name_character(character: char) -> bool {
+    character.is_alphanumeric() || character == '_'
 }
 
 /// The name and the type arguments of a generic type, as `Entry` and `Handle`

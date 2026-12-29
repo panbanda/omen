@@ -321,6 +321,210 @@ def other():
     );
 }
 
+/// The Java compiler tries a method with a rest parameter last.
+#[test]
+fn test_java_selects_the_exact_overload_before_a_rest_parameter() {
+    let source = r#"
+class Log {
+    Log() {}
+    Log(String... names) {}
+    static String fmt() { return ""; }
+    static String[] all() { return null; }
+    static void info(String text) {}
+    static void info(String text, Object... values) {}
+    static int max(int a, int b) { return a; }
+    static int max(int a, int b, int... rest) { return a; }
+    static void one(String text) {}
+    static void one(String... texts) {}
+    static void size(long size) {}
+    static void size(int size, int... rest) {}
+    static void check(Object value) {}
+    static void check(Object value, Object message) {}
+    static void check(Object value, String message, Object... values) {}
+    static void put(int size) {}
+    static void put(String text, int... sizes) {}
+    static void see(CharSequence text) {}
+    static void see(String text, int... sizes) {}
+    static void all(Object value) {}
+    static void all(Object... values) {}
+    static void next(int count, char... values) {}
+    static void next(int count, int start, int end) {}
+    static void next(int count, int start, int end, char... values) {}
+    void run(String s, String[] list, int q) {
+        info(fmt());
+        info("a" + s);
+        info(s);
+        info(s, q);
+        max(1, 2);
+        max(q + 1, q);
+        max(1, 2, 3);
+        new Log();
+        one(s);
+        one("a");
+        one(all());
+        one(list);
+        size(q + 1);
+        check(s, "text");
+        check(s, "text" + q);
+        check(s, s, q);
+        put("text");
+        see("text");
+        all(1);
+        all(list);
+        next(q + 1, 32, 127);
+    }
+}
+"#;
+    let edges = edges(&[("Log.java", source)], "Log.java");
+    let called: Vec<&str> = edges
+        .iter()
+        .filter(|edge| !edge.contains(" fmt ") && !edge.starts_with("38 all "))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        called,
+        [
+            "28 info -> Log.java#Log.info",
+            "29 info -> Log.java#Log.info",
+            "30 info -> Log.java#Log.info",
+            "31 info -> Log.java#Log.info~2",
+            "32 max -> Log.java#Log.max",
+            "33 max -> Log.java#Log.max",
+            "34 max -> Log.java#Log.max~2",
+            "35 Log -> Log.java#Log.Log",
+            "36 one -> Log.java#Log.one",
+            "37 one -> Log.java#Log.one",
+            // The argument can be an array, which the rest parameter takes.
+            "38 one Ambiguous",
+            "39 one Ambiguous",
+            // The types at the position are different.
+            "40 size Ambiguous",
+            // `Object` takes each value, and the rest parameter comes last.
+            "41 check -> Log.java#Log.check~2",
+            "42 check -> Log.java#Log.check~2",
+            "43 check -> Log.java#Log.check~3",
+            // An `int` cannot take the text.
+            "44 put -> Log.java#Log.put~2",
+            // The types do not tell that a `CharSequence` takes the text.
+            "45 see Ambiguous",
+            "46 all -> Log.java#Log.all~2",
+            "47 all Ambiguous",
+            // The literals leave two overloads, with and without the rest.
+            "48 next -> Log.java#Log.next~2",
+        ]
+    );
+}
+
+/// C# selects the method without a default value and the normal form of a
+/// `params` method first.
+#[test]
+fn test_csharp_selects_the_exact_overload() {
+    let source = r#"
+class Log {
+    Log() {}
+    Log(int size = 0) {}
+    static string Fmt() { return ""; }
+    static void Warn(string text) {}
+    static void Warn(string text, bool force = false) {}
+    static void Info(string text) {}
+    static void Info(string text, params object[] values) {}
+    static void One(object value) {}
+    static void One(params object[] values) {}
+    static object Get(string key) { return key; }
+    static T Get<T>(string key, T other = default) { return other; }
+    static T Make<T>(string key) { return default; }
+    static object Make(string key, bool force = false) { return key; }
+    void Run(string s) {
+        Warn(s);
+        Warn(Fmt());
+        Warn(s, true);
+        Warn(force: true, text: s);
+        Warn(text: s);
+        Info("a");
+        Info(Fmt());
+        new Log();
+        One(Fmt());
+        Get("a");
+        Get<int>("a");
+        Make<int>("a");
+        Make("a");
+    }
+}
+"#;
+    let edges = edges(&[("Log.cs", source)], "Log.cs");
+    let called: Vec<&str> = edges
+        .iter()
+        .filter(|edge| !edge.contains(" Fmt "))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        called,
+        [
+            "17 Warn -> Log.cs#Log.Warn",
+            "18 Warn -> Log.cs#Log.Warn",
+            "19 Warn -> Log.cs#Log.Warn~2",
+            "20 Warn -> Log.cs#Log.Warn~2",
+            // The names of the parameters are not known.
+            "21 Warn Ambiguous",
+            "22 Info -> Log.cs#Log.Info",
+            "23 Info -> Log.cs#Log.Info",
+            "24 Log -> Log.cs#Log.Log",
+            // The argument can be an array.
+            "25 One Ambiguous",
+            "26 Get -> Log.cs#Log.Get",
+            // The type arguments select the generic method.
+            "27 Get Ambiguous",
+            "28 Make -> Log.cs#Log.Make",
+            "29 Make Ambiguous",
+        ]
+    );
+}
+
+/// C++ prefers a function without a parameter pack. It has no such rule for a
+/// default value and for a C ellipsis: such a call does not compile.
+#[test]
+fn test_cpp_selects_the_overload_without_a_parameter_pack() {
+    let source = r#"
+int size();
+template <class T> void show(T first) {}
+template <class T, class... Rest> void show(T first, Rest... rest) {}
+void text(const char *line) {}
+template <class... Rest> void text(const char *line, Rest &&...rest) {}
+void none() {}
+template <class... Rest> void none(Rest... rest) {}
+void old(int a) {}
+void old(int a, ...) {}
+void run() {
+  show(size());
+  show(1, 2);
+  text(__FILE__);
+  text("a", size());
+  none();
+  none(1);
+  text<>("a");
+}
+"#;
+    let edges = edges(&[("a.cpp", source)], "a.cpp");
+    let called: Vec<&str> = edges
+        .iter()
+        .filter(|edge| !edge.contains(" size "))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        called,
+        [
+            "12 show -> a.cpp#show",
+            "13 show -> a.cpp#show~2",
+            "14 text -> a.cpp#text",
+            "15 text -> a.cpp#text~2",
+            "16 none -> a.cpp#none",
+            "17 none -> a.cpp#none~2",
+            // The call names the template.
+            "18 text Ambiguous",
+        ]
+    );
+}
+
 /// A type `T` of the repository, in a file that the other files can see.
 const RUST_T: (&str, &str) = (
     "src/other.rs",

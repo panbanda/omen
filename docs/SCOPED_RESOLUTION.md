@@ -334,6 +334,16 @@ interface of the repository that has the name of the method.
   for the rest of the arguments accept a range of argument counts. When two or
   more overloads accept a call, the types of the arguments select one of them, or
   the call is ambiguous.
+- When the types do not select one overload, Java, C#, and C++ select the overload
+  that has exactly the parameters of the call. The other overloads must have the
+  same types at the positions of the arguments, and take the call only with a
+  parameter for the rest of the arguments or, in C#, with a default value.
+  Thus `info(text())` calls `info(String)` and not `info(String, Object...)`. In
+  Java a parameter of the type `Object` takes each argument, thus `check(a, "b")`
+  calls `check(Object, Object)` and not `check(Object, String, Object...)`. The
+  call stays ambiguous when one argument at the place of the rest can be the
+  array itself, when a C# argument has the name of its parameter, and, in C++,
+  when the other overload has a default value or a C ellipsis.
 - The type of a C and C++ parameter has the pointer, reference, and array marks
   of its declarator. Thus `pick(pointer)` selects `pick<int *>` and not `pick<int>`.
   The names of the parameters of a callback are not a part of its type:

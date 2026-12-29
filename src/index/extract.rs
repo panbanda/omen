@@ -292,6 +292,8 @@ pub struct ReferenceFacts {
     /// `->` follows the receiver. In C and C++ this is a member of the
     /// object that a pointer names.
     pub arrow: bool,
+    /// The call gives type arguments after its name, as `get<Item>()` does.
+    pub typed: bool,
     /// A construction whose declared type is optional. The resolver gives it
     /// a candidate only when each type of the repository with the name is a class.
     pub nullable_target: bool,
@@ -1424,6 +1426,7 @@ impl ValueSites {
             receiver_indexed: receiver_text.is_some_and(|text| indexed_path(text).is_some()),
             tried: false,
             arrow: site.arrow,
+            typed: false,
             nullable_target: false,
             variable: site.variable,
             alias: None,
@@ -3069,6 +3072,10 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
                     .get(end..)
                     .is_some_and(|rest| rest.trim_ascii_start().starts_with(b"->"))
             }),
+            typed: {
+                let after = parsed.source.get(call.callee.name_node.end_byte()..);
+                after.is_some_and(|rest| rest.trim_ascii_start().starts_with(b"<"))
+            },
             nullable_target,
             variable: false,
             alias,
