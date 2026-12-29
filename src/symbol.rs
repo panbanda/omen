@@ -322,7 +322,32 @@ pub fn select(
     name: &str,
     start_line: Option<u32>,
 ) -> std::result::Result<Selection, Box<LookupFailure>> {
-    let resolved = index.resolve(name);
+    select_in(index, name, start_line, None)
+}
+
+/// The key of the one definition that `name` and `start_line` select in the
+/// files that the filters of the command select. The filters limit the
+/// definition, and not its callers and its callees.
+pub fn selected_key(
+    index: &CallView,
+    name: &str,
+    start_line: Option<u32>,
+    files: &crate::core::Selection,
+) -> Result<String> {
+    let selected = select_in(index, name, start_line, Some(files))?;
+    Ok(index.symbols[selected.definition].qualified_name.clone())
+}
+
+fn select_in(
+    index: &CallView,
+    name: &str,
+    start_line: Option<u32>,
+    files: Option<&crate::core::Selection>,
+) -> std::result::Result<Selection, Box<LookupFailure>> {
+    let is_selected =
+        |position: usize| files.is_none_or(|files| files.contains(&index.symbols[position].file));
+    let mut resolved = index.resolve(name);
+    resolved.retain(|&position| is_selected(position));
     let matches: Vec<usize> = resolved
         .iter()
         .copied()
@@ -341,7 +366,14 @@ pub fn select(
             _ => LookupFailure::NotFound {
                 name: name.to_string(),
                 start_line,
-                suggestions: suggestions(&index.by_name, name),
+                suggestions: match files {
+                    None => suggestions(&index.by_name, name),
+                    Some(_) => {
+                        let mut by_name = index.by_name.clone();
+                        by_name.retain(|_, symbols| symbols.iter().any(|&at| is_selected(at)));
+                        suggestions(&by_name, name)
+                    }
+                },
             },
         }));
     }

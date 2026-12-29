@@ -4,13 +4,13 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use super::gate::{gate_dispatch, resolve_gate_mode};
-use super::scope::{build_context, scoped_inputs, Scope};
+use super::scope::{inputs, Scope};
 use crate::analyzers::security::{
     basis_of, category_of, mermaid, sarif, Analyzer as SecurityAnalyzer, Report, Section,
 };
 use crate::cli::SecuritySection;
 use crate::config::{Config, GateMode};
-use crate::core::{Analyzer, Error, Result};
+use crate::core::{Error, Result};
 use crate::index::model::ResolutionBasis;
 use crate::index::security::{Sink, SinkCategory};
 use crate::output::{format_with_limits, Format};
@@ -78,12 +78,9 @@ pub fn run(
             "`--entry` and `--sink` apply to `omen security paths` only.".to_string(),
         ));
     }
-    let (file_set, source) = scoped_inputs(path, config, &request.scope)?;
-    let mut ctx = build_context(path, &file_set, config);
-    if let Some(source) = source {
-        ctx = ctx.with_content_source(source);
-    }
-    let report = analyzer.analyze(&ctx)?.restricted(
+    let inputs = inputs(path, config, &request.scope)?;
+    let ctx = inputs.context(path, config);
+    let report = ctx.run(&analyzer)?.restricted(
         request.category.as_deref(),
         request.entry.as_deref(),
         request.sink.as_deref(),

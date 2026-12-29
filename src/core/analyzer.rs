@@ -7,10 +7,14 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use super::{ContentSource, FileSet, Result};
+use super::{ContentSource, FileSet, Result, Selection};
 use crate::config::Config;
 use crate::git::{Commit, GitLogData, GitRepo};
 use crate::index::build::CodeIndex;
+
+/// Keeps the rows of a result that are for the selected files, and calculates
+/// the numbers of the rows again.
+pub type RowFilter<Output> = fn(&mut Output, &Selection);
 
 /// Trait implemented by all analyzers.
 pub trait Analyzer: Send + Sync {
@@ -25,6 +29,16 @@ pub trait Analyzer: Send + Sync {
 
     /// Run analysis and return results.
     fn analyze(&self, ctx: &AnalysisContext<'_>) -> Result<Self::Output>;
+
+    /// How the file filters of a command apply, see [`AnalysisContext::run`].
+    ///
+    /// `None`: the result for a file comes from that file alone, thus the
+    /// analyzer reads only the selected files. An analyzer whose result for a
+    /// file depends on the other files gives a row filter. Then
+    /// `analyze` reads all the files and gives all the rows.
+    fn row_filter(&self) -> Option<RowFilter<Self::Output>> {
+        None
+    }
 
     /// Whether this analyzer requires git history.
     fn requires_git(&self) -> bool {
@@ -51,6 +65,9 @@ pub struct AnalysisContext<'a> {
     pub on_progress: Option<Box<dyn Fn(usize, usize) + Send + Sync + 'a>>,
     /// Optional content source for reading files (e.g., from git tree).
     pub content_source: Option<Arc<dyn ContentSource>>,
+    /// The files that the filters of the command select. `files` has all the
+    /// files. Only `run` reads it, and an analyzer with a limit of its own.
+    selection: Option<Selection>,
     /// True when nobody waits for the result.
     cancelled: Arc<AtomicBool>,
     git_log_data: OnceLock<std::result::Result<Arc<GitLogData>, String>>,
@@ -67,10 +84,51 @@ impl<'a> AnalysisContext<'a> {
             config,
             on_progress: None,
             content_source: None,
+            selection: None,
             cancelled: Arc::default(),
             git_log_data: OnceLock::new(),
             code_index: OnceLock::new(),
         }
+    }
+
+    /// Apply the file filters of a command to each analyzer that `run` starts.
+    pub fn with_selection(mut self, selection: Option<Selection>) -> Self {
+        self.selection = selection;
+        self
+    }
+
+    /// The files that the filters of the command select. `None` selects all.
+    pub fn selection(&self) -> Option<&Selection> {
+        self.selection.as_ref()
+    }
+
+    /// Runs an analyzer for the selected files. An analyzer that reads each
+    /// file alone gets only the selected files. Each other analyzer gets all
+    /// the files, and the filters then select the rows of its result.
+    pub fn run<A: Analyzer>(&self, analyzer: &A) -> Result<A::Output> {
+        let Some(selection) = &self.selection else {
+            return analyzer.analyze(self);
+        };
+        if let Some(select) = analyzer.row_filter() {
+            let mut output = analyzer.analyze(self)?;
+            select(&mut output, selection);
+            return Ok(output);
+        }
+        let files = self.files.select(selection);
+        analyzer.analyze(&AnalysisContext {
+            root: self.root,
+            files: &files,
+            git_path: self.git_path,
+            config: self.config,
+            on_progress: Some(Box::new(|current, total| {
+                self.report_progress(current, total);
+            })),
+            content_source: self.content_source.clone(),
+            selection: None,
+            cancelled: Arc::clone(&self.cancelled),
+            git_log_data: self.git_log_data.clone(),
+            code_index: OnceLock::new(),
+        })
     }
 
     /// Return the index of the symbols, the imports, and the calls of the

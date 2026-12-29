@@ -27,7 +27,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::core::{
-    full_days, percentile, AnalysisContext, Analyzer as AnalyzerTrait, Error, Result,
+    full_days, percentile, AnalysisContext, Analyzer as AnalyzerTrait, Error, Result, RowFilter,
 };
 
 /// Churn analyzer using git log.
@@ -64,6 +64,18 @@ impl AnalyzerTrait for Analyzer {
 
     fn description(&self) -> &'static str {
         "Analyze git history for file churn and change frequency"
+    }
+
+    /// The score of a file is relative to the most changed file.
+    fn row_filter(&self) -> Option<RowFilter<Self::Output>> {
+        Some(|analysis, selection| {
+            analysis.files.retain(|row| selection.contains(&row.file));
+            analysis.summary = summarize(&analysis.files);
+            analysis.churn_window = analysis
+                .churn_window
+                .take()
+                .map(|window| window.for_rows(analysis.files.len()));
+        })
     }
 
     fn requires_git(&self) -> bool {
@@ -271,12 +283,6 @@ fn build_analysis(
         }
     }
 
-    // Calculate scores and collect stats
-    let mut total_commits = 0u32;
-    let mut total_added = 0u32;
-    let mut total_deleted = 0u32;
-    let mut author_contributions: HashMap<String, u32> = HashMap::new();
-
     let now = Timestamp::now();
     let mut files: Vec<FileMetrics> = Vec::with_capacity(file_metrics.len());
 
@@ -292,15 +298,6 @@ fn build_analysis(
         // Calculate relative churn metrics
         calculate_relative_churn(fm, repo_root, now);
 
-        // Accumulate stats
-        total_commits += fm.commits;
-        total_added += fm.lines_added;
-        total_deleted += fm.lines_deleted;
-
-        for (author, count) in &fm.author_counts {
-            *author_contributions.entry(author.clone()).or_insert(0) += count;
-        }
-
         files.push(fm.clone());
     }
 
@@ -312,7 +309,31 @@ fn build_analysis(
             .then_with(|| a.file.cmp(&b.file))
     });
 
-    // Build summary
+    Analysis {
+        generated_at: now,
+        period_days: (days != u32::MAX).then_some(days),
+        repository_root: repo_root.to_string(),
+        summary: summarize(&files),
+        files,
+        churn_window: None,
+    }
+}
+
+/// The numbers of the rows. The rows are in rank order.
+fn summarize(files: &[FileMetrics]) -> Summary {
+    let mut total_commits = 0u32;
+    let mut total_added = 0u32;
+    let mut total_deleted = 0u32;
+    let mut author_contributions: HashMap<String, u32> = HashMap::new();
+    for fm in files {
+        total_commits += fm.commits;
+        total_added += fm.lines_added;
+        total_deleted += fm.lines_deleted;
+        for (author, count) in &fm.author_counts {
+            *author_contributions.entry(author.clone()).or_insert(0) += count;
+        }
+    }
+
     let mut summary = Summary {
         total_file_changes: total_commits as usize,
         total_files_changed: files.len(),
@@ -334,17 +355,9 @@ fn build_analysis(
         author_contributions,
     };
 
-    calculate_statistics(&mut summary, &files);
-    identify_hotspot_and_stable(&mut summary, &files);
-
-    Analysis {
-        generated_at: now,
-        period_days: (days != u32::MAX).then_some(days),
-        repository_root: repo_root.to_string(),
-        files,
-        summary,
-        churn_window: None,
-    }
+    calculate_statistics(&mut summary, files);
+    identify_hotspot_and_stable(&mut summary, files);
+    summary
 }
 
 /// Calculate churn score for a file.

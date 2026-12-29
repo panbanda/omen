@@ -266,10 +266,40 @@ fn absolute_files(scope_path: &Path, file_set: &FileSet) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The name for the lookup. When the `path` argument is a file, it is the key of
+/// the definition in that file. The file part of the name can then also be the
+/// name of the file, as `outline` gives it.
+fn name_in_scope(
+    scope: &crate::mcp::Scope,
+    view: &crate::index::view::CallView,
+    name: &str,
+    start_line: Option<u32>,
+) -> crate::core::Result<String> {
+    let Some(selection) = &scope.selection else {
+        return Ok(name.to_string());
+    };
+    let name = match name.split_once([':', '#']) {
+        Some((file, symbol)) => scope
+            .file_set
+            .index_files()
+            .iter()
+            .find(|path| selection.contains(path) && path.ends_with(file))
+            .map_or_else(
+                || name.to_string(),
+                |path| {
+                    let separator = &name[file.len()..name.len() - symbol.len()];
+                    format!("{}{separator}{symbol}", path.to_string_lossy())
+                },
+            ),
+        None => name.to_string(),
+    };
+    crate::symbol::selected_key(view, &name, start_line, selection)
+}
+
 fn get_symbol(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
     use crate::symbol::{report_from_index, SymbolOptions};
 
-    let scope = server.scope(arguments)?;
+    let scope = server.program(arguments)?;
     let name = arguments.string("name").unwrap_or_default();
     let options = SymbolOptions {
         include_source: arguments.boolean("include_source").unwrap_or(true),
@@ -281,7 +311,9 @@ fn get_symbol(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
 
     let index = server.load_view(&scope.path, &files)?;
     let index = index.as_ref();
-    match report_from_index(&scope.path, index, name, &options, start_line) {
+    let report = name_in_scope(&scope, index, name, start_line)
+        .and_then(|name| report_from_index(&scope.path, index, &name, &options, start_line));
+    match report {
         Ok(mut report) => {
             report.security = Some(crate::analyzers::security::symbol_security_of_paths(
                 &scope.path,
@@ -434,7 +466,7 @@ pub(super) static TASK_CONTEXT: ToolSpec = ToolSpec {
 };
 
 fn task_context(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
-    let scope = server.scope(arguments)?;
+    let scope = server.program(arguments)?;
     let name = arguments.string("name").unwrap_or_default();
     let options = crate::task_context::Options {
         start_line: arguments.count_u32("start_line"),
@@ -444,7 +476,9 @@ fn task_context(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult 
     };
     let files = absolute_files(&scope.path, &scope.file_set);
     let snapshot = server.load_index(&scope.path, &files)?;
-    let result = match crate::task_context::build(&snapshot, &scope.path, name, &options) {
+    let result = name_in_scope(&scope, &snapshot.index, name, options.start_line)
+        .and_then(|name| crate::task_context::build(&snapshot, &scope.path, &name, &options));
+    let result = match result {
         Err(crate::core::Error::SymbolLookup(failure)) => {
             return Err(lookup_error(&TASK_CONTEXT, "name", &failure));
         }
@@ -539,7 +573,7 @@ pub(super) static IMPACT: ToolSpec = ToolSpec {
 fn impact(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
     use crate::analyzers::impact::{analyze_view, Direction};
 
-    let scope = server.scope(arguments)?;
+    let scope = server.program(arguments)?;
     let symbol = arguments.string("symbol").unwrap_or_default();
     let depth = arguments.count("depth").unwrap_or(2);
     let direction = match arguments.string("direction") {
@@ -550,19 +584,23 @@ fn impact(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
     let files = absolute_files(&scope.path, &scope.file_set);
     let view = server.load_view(&scope.path, &files)?;
     let start_line = arguments.count_u32("start_line");
-    let mut report = match analyze_view(
-        &view,
-        symbol,
-        start_line,
-        depth,
-        direction,
-        min_basis(arguments),
-    ) {
+    let report = name_in_scope(&scope, &view, symbol, start_line).and_then(|name| {
+        analyze_view(
+            &view,
+            &name,
+            start_line,
+            depth,
+            direction,
+            min_basis(arguments),
+        )
+    });
+    let mut report = match report {
         Err(crate::core::Error::SymbolLookup(failure)) => {
             return Err(lookup_error(&IMPACT, "symbol", &failure));
         }
         other => other?,
     };
+    report.symbol = symbol.to_string();
     report.security = Some(crate::analyzers::security::symbol_security_of_paths(
         &scope.path,
         &files,
@@ -573,7 +611,7 @@ fn impact(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
     // the limit cut callers or callees.
     let all = analyze_view(
         &view,
-        symbol,
+        &report.resolved[0],
         start_line,
         usize::MAX,
         direction,

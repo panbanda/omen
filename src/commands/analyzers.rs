@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use indicatif::{ProgressBar, ProgressStyle};
 
-use super::scope::{build_context, build_context_from, scoped_file_set, scoped_inputs, Scope};
+use super::scope::{inputs, Scope};
 use crate::analyzers;
 use crate::cli::ChurnWindow;
 use crate::config::Config;
@@ -153,10 +153,7 @@ pub(super) fn analyze<A: Analyzer>(
     scope: Option<&Scope>,
     analyzer: A,
 ) -> Result<(A::Output, serde_json::Value)> {
-    let (file_set, source) = match scope {
-        Some(scope) => scoped_inputs(path, config, scope)?,
-        None => (crate::core::FileSet::from_path(path, config)?, None),
-    };
+    let inputs = inputs(path, config, scope.unwrap_or(&Scope::default()))?;
 
     let spinner = if is_tty() {
         let spinner = ProgressBar::new_spinner();
@@ -172,24 +169,23 @@ pub(super) fn analyze<A: Analyzer>(
     };
 
     if let Some(ref spinner) = spinner {
-        spinner.set_message(format!("Analyzing {} files...", file_set.len()));
+        spinner.set_message(format!("Analyzing {} files...", inputs.files.len()));
     }
 
-    let mut ctx = build_context_from(path, &file_set, config, source);
+    let mut ctx = inputs.context(path, config);
 
     let progress_counter = Arc::new(AtomicUsize::new(0));
-    let total_files = file_set.len();
     let spinner_clone = spinner.clone();
     let counter_clone = progress_counter.clone();
-    ctx = ctx.with_progress(move |current, _total| {
+    ctx = ctx.with_progress(move |current, total| {
         counter_clone.store(current, Ordering::Relaxed);
         if let Some(ref spinner) = spinner_clone {
-            spinner.set_message(format!("Analyzing... {}/{} files", current, total_files));
+            spinner.set_message(format!("Analyzing... {}/{} files", current, total));
         }
     });
 
     let analyzer_name = analyzer.name();
-    let result = analyzer.analyze(&ctx)?;
+    let result = ctx.run(&analyzer)?;
 
     if let Some(spinner) = spinner {
         spinner.finish_and_clear();
@@ -423,9 +419,10 @@ pub fn run_churn(
         configured_churn_days(config)
     };
     let scope = &request.scope;
-    let file_set = scoped_file_set(path, config, scope)?;
-    let ctx = build_context(path, &file_set, config);
-    let result = churn_analyzer(days).analyze(&ctx)?;
+    // The history of the working tree is also the history for a reference.
+    let inputs = inputs(path, config, &scope.clone().with_ref(None))?;
+    let ctx = inputs.context(path, config);
+    let result = ctx.run(&churn_analyzer(days))?;
     let mut value = serde_json::to_value(&result)?;
     super::test_rows::mark(&mut value, "churn", &ctx, scope.exclude_tests);
     let mut out = out;
@@ -447,9 +444,9 @@ pub fn run_changes(
 ) -> Result<()> {
     let days = changes_window(request.window.since.as_deref(), config)?;
     let scope = &request.scope;
-    let file_set = scoped_file_set(path, config, scope)?;
-    let ctx = build_context(path, &file_set, config);
-    let result = changes_analyzer(days).analyze(&ctx)?;
+    let inputs = inputs(path, config, &scope.clone().with_ref(None))?;
+    let ctx = inputs.context(path, config);
+    let result = ctx.run(&changes_analyzer(days))?;
     let mut out = out;
     format_with_limits(
         serde_json::to_value(&result)?,

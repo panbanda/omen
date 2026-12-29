@@ -17,7 +17,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::analyzers::{complexity, hotspot, temporal};
-use crate::core::{AnalysisContext, Analyzer as AnalyzerTrait, Language, Result};
+use crate::core::{AnalysisContext, Analyzer as AnalyzerTrait, Language, Result, RowFilter};
 use crate::index::build::CodeIndex;
 use crate::index::extract::FileSymbols;
 use crate::index::model::ImportKind;
@@ -402,6 +402,16 @@ impl AnalyzerTrait for Analyzer {
 
     fn description(&self) -> &'static str {
         "Calculate Technical Debt Gradient scores (0-100 per file)"
+    }
+
+    /// The hotspot rank and the temporal coupling of a file come from the
+    /// other files.
+    fn row_filter(&self) -> Option<RowFilter<Self::Output>> {
+        Some(|analysis, selection| {
+            let mut files = std::mem::take(&mut analysis.files);
+            files.retain(|row| selection.contains(&row.file));
+            *analysis = aggregate_project_score(files);
+        })
     }
 
     fn analyze(&self, ctx: &AnalysisContext<'_>) -> Result<Self::Output> {

@@ -26,6 +26,7 @@ use tree_sitter::Node;
 
 use crate::core::{
     is_test_file, percentile, AnalysisContext, Analyzer as AnalyzerTrait, Language, Result,
+    RowFilter,
 };
 use crate::index::test_code::test_ranges_of_tree;
 use crate::parser::{
@@ -467,47 +468,6 @@ impl Analyzer {
 
         groups
     }
-
-    /// Compute duplication hotspots.
-    fn compute_hotspots(&self, groups: &[CloneGroup]) -> Vec<Hotspot> {
-        let mut file_stats: HashMap<String, (usize, HashSet<u64>)> = HashMap::new();
-
-        for group in groups {
-            for inst in &group.instances {
-                let entry = file_stats.entry(inst.file.clone()).or_default();
-                entry.0 += inst.lines;
-                entry.1.insert(group.id);
-            }
-        }
-
-        let mut hotspots: Vec<Hotspot> = file_stats
-            .into_iter()
-            .map(|(file, (lines, groups_set))| {
-                let severity = (lines as f64 + 1.0).ln() * (groups_set.len() as f64).sqrt();
-                Hotspot {
-                    file,
-                    duplicate_lines: lines,
-                    clone_group_count: groups_set.len(),
-                    severity,
-                }
-            })
-            .collect();
-
-        // The file breaks a tie. Without it, the sequence of equal severities
-        // comes from a hash map and is different in each run.
-        hotspots.sort_by(|a, b| {
-            b.severity
-                .partial_cmp(&a.severity)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.file.cmp(&b.file))
-        });
-
-        if hotspots.len() > 10 {
-            hotspots.truncate(10);
-        }
-
-        hotspots
-    }
 }
 
 impl AnalyzerTrait for Analyzer {
@@ -521,12 +481,33 @@ impl AnalyzerTrait for Analyzer {
         "Find duplicated code (Type 1, 2, 3 clones) by the exact Jaccard similarity of shingles"
     }
 
+    /// A clone is a row when one of its two sides is in a selected file. The
+    /// lines, the ratio, and the hotspots are for the selected files only.
+    fn row_filter(&self) -> Option<RowFilter<Self::Output>> {
+        Some(|analysis, selection| {
+            analysis
+                .clones
+                .retain(|row| selection.contains(&row.file_a) || selection.contains(&row.file_b));
+            analysis.groups.retain(|group| {
+                group
+                    .instances
+                    .iter()
+                    .any(|instance| selection.contains(&instance.file))
+            });
+            analysis
+                .lines_of_file
+                .retain(|file, _| selection.contains(file));
+            analysis.total_files_scanned = analysis.lines_of_file.len();
+            analysis.summary =
+                summarize(&analysis.clones, &analysis.groups, &analysis.lines_of_file);
+        })
+    }
+
     fn analyze(&self, ctx: &AnalysisContext<'_>) -> Result<Self::Output> {
         // Extract fragments from all files in parallel
         let max_file_size = self.max_file_size;
         let exclude_tests = self.config.exclude_tests;
-        let files_scanned = std::sync::atomic::AtomicUsize::new(0);
-        let mut all_fragments: Vec<CodeFragment> = ctx
+        let files: Vec<(String, Vec<CodeFragment>)> = ctx
             .files
             .files()
             .par_iter()
@@ -539,52 +520,34 @@ impl AnalyzerTrait for Analyzer {
                 if max_file_size > 0 && content.len() > max_file_size {
                     return None;
                 }
-                files_scanned.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let path_str = path.to_string_lossy();
-                let fragments = self.extract_fragments(&path_str, &content);
-                if fragments.is_empty() {
-                    None
-                } else {
-                    Some(fragments)
-                }
+                let file = path.to_string_lossy().into_owned();
+                let fragments = self.extract_fragments(&file, &content);
+                Some((file, fragments))
             })
-            .flatten()
             .collect();
-        let files_scanned = files_scanned.into_inner();
+        let mut lines_of_file: HashMap<String, usize> = HashMap::new();
+        let mut all_fragments: Vec<CodeFragment> = Vec::new();
+        for (file, fragments) in files {
+            let lines = fragments
+                .iter()
+                .map(|fragment| (fragment.end_line - fragment.start_line + 1) as usize)
+                .sum();
+            lines_of_file.insert(file, lines);
+            all_fragments.extend(fragments);
+        }
 
         // Sort by file path then line number for deterministic output
         all_fragments.sort_by(|a, b| a.file.cmp(&b.file).then(a.start_line.cmp(&b.start_line)));
 
-        // Assign sequential IDs and compute totals
-        let mut total_lines = 0usize;
+        // Assign sequential IDs
         for (i, fragment) in all_fragments.iter_mut().enumerate() {
             fragment.id = i as u64;
-            total_lines += (fragment.end_line - fragment.start_line + 1) as usize;
         }
 
         let clone_pairs = self.find_clone_pairs(&all_fragments);
 
         // Group clones using Union-Find
         let grouped = self.group_clones(&all_fragments, &clone_pairs);
-
-        // Build summary
-        let mut summary = AnalysisSummary {
-            total_groups: grouped.len(),
-            ..Default::default()
-        };
-
-        // Calculate duplicated_lines from unique instances in groups
-        // Each instance represents duplicated code - count each once
-        use std::collections::HashSet;
-        let mut seen_ranges: HashSet<(String, u32, u32)> = HashSet::new();
-        for (group, _) in &grouped {
-            for inst in &group.instances {
-                let key = (inst.file.clone(), inst.start_line, inst.end_line);
-                if seen_ranges.insert(key) {
-                    summary.duplicated_lines += inst.lines;
-                }
-            }
-        }
 
         // The clones are the pairs that the search verified. A group can join
         // two fragments through a third one, and such a pair is not a clone.
@@ -619,7 +582,6 @@ impl AnalyzerTrait for Analyzer {
                         group_id: group.id,
                     };
 
-                    summary.add_clone_stats(&clone);
                     clones.push(clone);
                 }
             }
@@ -627,35 +589,106 @@ impl AnalyzerTrait for Analyzer {
 
         rank_clones(&mut clones);
 
-        // Calculate statistics
-        if !clones.is_empty() {
-            let mut similarities: Vec<f64> = clones.iter().map(|c| c.similarity).collect();
-            summary.avg_similarity = similarities.iter().sum::<f64>() / similarities.len() as f64;
-
-            similarities.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            summary.p50_similarity = percentile(&similarities, 50.0);
-            summary.p95_similarity = percentile(&similarities, 95.0);
-        }
-
-        // Calculate duplication ratio
-        summary.total_lines = total_lines;
-        if total_lines > 0 {
-            let ratio = summary.duplicated_lines as f64 / total_lines as f64;
-            summary.duplication_ratio = ratio.min(1.0);
-        }
-
         let groups: Vec<CloneGroup> = grouped.into_iter().map(|(group, _)| group).collect();
-        summary.hotspots = self.compute_hotspots(&groups);
-
         Ok(Analysis {
+            summary: summarize(&clones, &groups, &lines_of_file),
             clones,
             groups,
-            summary,
-            total_files_scanned: files_scanned,
+            total_files_scanned: lines_of_file.len(),
             min_lines: self.config.min_tokens / 8,
             threshold: self.config.similarity_threshold,
+            lines_of_file,
         })
     }
+}
+
+/// The numbers of the clones, and of the lines of the files in `lines_of_file`.
+/// The clones are in rank order.
+fn summarize(
+    clones: &[Clone],
+    groups: &[CloneGroup],
+    lines_of_file: &HashMap<String, usize>,
+) -> AnalysisSummary {
+    let mut summary = AnalysisSummary {
+        total_groups: groups.len(),
+        ..Default::default()
+    };
+
+    // Each instance is duplicated code. Count its lines one time.
+    let mut seen_ranges: HashSet<(&str, u32, u32)> = HashSet::new();
+    for instance in groups.iter().flat_map(|group| &group.instances) {
+        let range = (
+            instance.file.as_str(),
+            instance.start_line,
+            instance.end_line,
+        );
+        if lines_of_file.contains_key(&instance.file) && seen_ranges.insert(range) {
+            summary.duplicated_lines += instance.lines;
+        }
+    }
+
+    for clone in clones {
+        summary.add_clone_stats(clone);
+    }
+    if !clones.is_empty() {
+        let mut similarities: Vec<f64> = clones.iter().map(|c| c.similarity).collect();
+        summary.avg_similarity = similarities.iter().sum::<f64>() / similarities.len() as f64;
+
+        similarities.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        summary.p50_similarity = percentile(&similarities, 50.0);
+        summary.p95_similarity = percentile(&similarities, 95.0);
+    }
+
+    summary.total_lines = lines_of_file.values().sum();
+    if summary.total_lines > 0 {
+        let ratio = summary.duplicated_lines as f64 / summary.total_lines as f64;
+        summary.duplication_ratio = ratio.min(1.0);
+    }
+    summary.hotspots = compute_hotspots(groups, lines_of_file);
+    summary
+}
+
+/// The files with the most duplicated lines. `lines_of_file` has the files that
+/// count.
+fn compute_hotspots(groups: &[CloneGroup], lines_of_file: &HashMap<String, usize>) -> Vec<Hotspot> {
+    let mut file_stats: HashMap<String, (usize, HashSet<u64>)> = HashMap::new();
+
+    for group in groups {
+        let counted = group.instances.iter();
+        for inst in counted.filter(|inst| lines_of_file.contains_key(&inst.file)) {
+            let entry = file_stats.entry(inst.file.clone()).or_default();
+            entry.0 += inst.lines;
+            entry.1.insert(group.id);
+        }
+    }
+
+    let mut hotspots: Vec<Hotspot> = file_stats
+        .into_iter()
+        .map(|(file, (lines, groups_set))| {
+            let severity = (lines as f64 + 1.0).ln() * (groups_set.len() as f64).sqrt();
+            Hotspot {
+                file,
+                duplicate_lines: lines,
+                clone_group_count: groups_set.len(),
+                severity,
+            }
+        })
+        .collect();
+
+    // The file breaks a tie. Without it, the sequence of equal severities
+    // comes from a hash map and is different in each run.
+    hotspots.sort_by(|a, b| {
+        b.severity
+            .partial_cmp(&a.severity)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.file.cmp(&b.file))
+    });
+
+    if hotspots.len() > 10 {
+        hotspots.truncate(10);
+    }
+
+    hotspots
 }
 
 /// Internal code fragment representation.
@@ -704,6 +737,10 @@ pub struct Analysis {
     pub total_files_scanned: usize,
     pub min_lines: usize,
     pub threshold: f64,
+    /// Each file that the analyzer read, with the number of lines of its
+    /// functions. Only the row filter needs it.
+    #[serde(skip)]
+    pub lines_of_file: HashMap<String, usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

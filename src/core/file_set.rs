@@ -275,6 +275,31 @@ impl FileSet {
         Self::new(self.root.clone(), files, self.exclude_patterns.clone())
     }
 
+    /// The files that the filters of a command select.
+    pub fn select(&self, selection: &super::Selection) -> Self {
+        let files = self
+            .all()
+            .filter(|file| selection.contains(file))
+            .cloned()
+            .collect();
+        Self::new(self.root.clone(), files, self.exclude_patterns.clone())
+    }
+
+    /// The filters select a file of the set.
+    pub fn has_selected(&self, selection: &super::Selection) -> bool {
+        self.all().any(|file| selection.contains(file))
+    }
+
+    /// The set with `file`, a path from the root. A caller that names one file
+    /// reads it also when the walk ignores it.
+    pub fn with_file(mut self, file: PathBuf) -> Self {
+        if !self.all().any(|known| *known == file) {
+            let files = self.all().cloned().chain([file]).collect();
+            self = Self::new(self.root.clone(), files, self.exclude_patterns.clone());
+        }
+        self
+    }
+
     /// Exclude files matching the pattern of `--exclude`, returning a new
     /// FileSet. A pattern that is not a glob is an error.
     pub fn exclude_by_glob(&self, pattern: &str) -> Result<Self> {
@@ -400,7 +425,7 @@ fn is_default_ignored_path(path: &Path) -> bool {
 }
 
 /// The matcher of the value of a flag.
-fn flag_glob(flag: &str, pattern: &str) -> Result<GlobMatcher> {
+pub(super) fn flag_glob(flag: &str, pattern: &str) -> Result<GlobMatcher> {
     Glob::new(pattern)
         .map(|glob| glob.compile_matcher())
         .map_err(|error| {

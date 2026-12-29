@@ -11,6 +11,20 @@ use crate::core::Result;
 use crate::output::Format;
 use crate::symbol::{LookupFailure, SymbolChoice};
 
+/// The name for the lookup. With a filter in the scope, it is the key of the
+/// definition in the files that the filter selects.
+pub(super) fn selected_name(
+    view: &crate::index::view::CallView,
+    name: &str,
+    start_line: Option<u32>,
+    inputs: &super::scope::Inputs,
+) -> Result<String> {
+    match &inputs.selection {
+        Some(files) => crate::symbol::selected_key(view, name, start_line, files),
+        None => Ok(name.to_string()),
+    }
+}
+
 /// The command line of a process that looks up a symbol. Each choice gets
 /// this command line with the key of the choice in place of the name.
 #[derive(Debug, Clone)]

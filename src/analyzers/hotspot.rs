@@ -33,7 +33,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::analyzers::complexity;
-use crate::core::{AnalysisContext, Analyzer as AnalyzerTrait, Error, Result};
+use crate::core::{AnalysisContext, Analyzer as AnalyzerTrait, Error, Result, RowFilter};
 use crate::git::GitRepo;
 
 /// Hotspot analyzer configuration.
@@ -306,22 +306,9 @@ impl Analyzer {
                 .then_with(|| a.file.cmp(&b.file))
         });
 
-        // Calculate summary
-        let summary = AnalysisSummary {
-            total_hotspots: hotspots.len(),
-            critical_count: hotspots
-                .iter()
-                .filter(|h| matches!(h.severity, Severity::Critical))
-                .count(),
-            high_count: hotspots
-                .iter()
-                .filter(|h| matches!(h.severity, Severity::High))
-                .count(),
-        };
-
         Ok(Analysis {
+            summary: summarize(&hotspots),
             hotspots,
-            summary,
             churn_window: None,
         })
     }
@@ -336,6 +323,21 @@ impl Analyzer {
         } else {
             Severity::Low
         }
+    }
+}
+
+/// The numbers of the rows.
+fn summarize(hotspots: &[Hotspot]) -> AnalysisSummary {
+    let count = |wanted: fn(&Severity) -> bool| {
+        hotspots
+            .iter()
+            .filter(|hotspot| wanted(&hotspot.severity))
+            .count()
+    };
+    AnalysisSummary {
+        total_hotspots: hotspots.len(),
+        critical_count: count(|severity| matches!(severity, Severity::Critical)),
+        high_count: count(|severity| matches!(severity, Severity::High)),
     }
 }
 
@@ -380,6 +382,20 @@ impl AnalyzerTrait for Analyzer {
 
     fn description(&self) -> &'static str {
         "Find files with high churn AND high complexity"
+    }
+
+    /// The score of a file is its rank in all the files.
+    fn row_filter(&self) -> Option<RowFilter<Self::Output>> {
+        Some(|analysis, selection| {
+            analysis
+                .hotspots
+                .retain(|row| selection.contains(&row.file));
+            analysis.summary = summarize(&analysis.hotspots);
+            analysis.churn_window = analysis
+                .churn_window
+                .take()
+                .map(|window| window.for_rows(analysis.hotspots.len()));
+        })
     }
 
     fn requires_git(&self) -> bool {
