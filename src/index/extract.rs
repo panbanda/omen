@@ -2770,7 +2770,9 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
             .filter(|_| call.kind == ReferenceKind::Call)
             .and_then(|aliases| aliases.target(&name, start_byte));
         let path = call.callee.qualifier.as_deref();
-        let path = path.and_then(|path| path_from_file(path, owner));
+        let path = path
+            .and_then(|path| path_from_file(path, owner))
+            .or_else(|| lang::php::global_namespace(&parsed.source, parsed.language, &call.callee));
         references.push(Reference {
             file: shared_file.clone(),
             name_range: Span::of(&call.callee.name_node),

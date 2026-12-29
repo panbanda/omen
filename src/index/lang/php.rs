@@ -4,6 +4,7 @@ use std::collections::HashSet;
 
 use tree_sitter::Node;
 
+use crate::core::Language;
 use crate::index::extract::{
     field_of_type, AliasOf, Context, DefinitionRule, Draft, GeneratedFor, LanguageSpec, NameRule,
     Scope, ScopeRole,
@@ -240,6 +241,23 @@ fn aliased_method(clause: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
     (alias.kind() == NAME && original.kind() == NAME).then_some((original, *alias))
 }
 
+/// The path `\` of a name that the source looks up in the global namespace, as
+/// `\PDO` or `\strlen`.
+pub fn global_namespace(source: &[u8], language: Language, callee: &Callee<'_>) -> Option<String> {
+    if language != Language::Php || callee.qualifier.is_some() || callee.receiver.is_some() {
+        return None;
+    }
+    let start = callee.name_node.start_byte();
+    // The node of a function is its last name, and the node of a class is the path.
+    let marks = [Some(start), start.checked_sub(1)];
+    let is_absolute = |at: usize| source.get(at) == Some(&b'\\');
+    marks
+        .into_iter()
+        .flatten()
+        .any(is_absolute)
+        .then(|| "\\".to_string())
+}
+
 impl LanguageSpec for Php {
     fn lambda_kinds(&self) -> &'static [&'static str] {
         &["anonymous_function", "arrow_function"]
@@ -292,7 +310,11 @@ impl LanguageSpec for Php {
         if node.kind() == OBJECT_CREATION_EXPRESSION {
             let mut cursor = node.walk();
             let children: Vec<Node<'tree>> = node.named_children(&mut cursor).collect();
-            let type_node = children.iter().find(|child| child.kind() != ARGUMENTS)?;
+            // `new class { ... }` has no name.
+            let type_node = children
+                .iter()
+                .find(|child| child.kind() != ARGUMENTS)
+                .filter(|child| child.kind() != "anonymous_class")?;
             let arguments = children.iter().find(|child| child.kind() == ARGUMENTS);
             let qualifier = (type_node.kind() == QUALIFIED_NAME)
                 .then(|| context.text(*type_node))

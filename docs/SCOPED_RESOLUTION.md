@@ -279,6 +279,11 @@ interface of the repository that has the name of the method.
 - PHP does not compare the case of the names of functions, methods, and types.
   A name with the same case comes first. Two definitions whose names differ
   only in case give candidates and no edge.
+- A PHP type has one full name. A `use` line gives the first name of the path, a
+  leading `\` starts at the global namespace, and each other name starts at the
+  namespace of the file. A type of the repository is the target only when its full
+  name is equal, without the case. Thus `\PDO` is not `App\Db\PDO`.
+- PHP `new class { ... }` names no type and gives no reference.
 
 ### The type of a value
 

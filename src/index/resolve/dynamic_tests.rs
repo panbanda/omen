@@ -1,7 +1,104 @@
 //! Names in Python, Ruby, PHP, and ECMAScript that a program binds again, and
 //! names that the rules of these languages look up in a special way.
 
-use super::binding_tests::edges;
+use super::binding_tests::{calls, edges};
+
+fn php_rows(files: &[(&str, &str)]) -> Vec<String> {
+    edges(files, "src/app.php")
+}
+
+#[test]
+fn test_php_import_selects_the_class_for_each_case_of_the_name() {
+    let class = "<?php\nnamespace App\\Db;\nclass Url {\n    function build() {}\n    static function make() {}\n}\n";
+    // PHP does not compare the case of a class name.
+    let own = "<?php\nnamespace App;\nuse App\\Db\\URL;\nfunction f(URL $y) {\n    $u = new URL();\n    $u->build();\n    $y->build();\n    url::make();\n}\n";
+    let key = |name: &str| format!("src/Url.php#App\\Db::Url.{name}");
+    let files = [("src/Url.php", class), ("src/app.php", own)];
+    let rows = php_rows(&files);
+    let edge = |callee: &str, name: &str| {
+        let row = rows.iter().find(|row| row.starts_with(callee));
+        row.is_some_and(|row| row.contains("src/Url.php#") && row.ends_with(name))
+    };
+    assert!(edge("$u.build", "build"), "{rows:?} {}", key("build"));
+    assert!(edge("$y.build", "build"), "{rows:?}");
+    assert!(edge("url", "make"), "{rows:?}");
+    // The import names a class of a package.
+    let other = own.replace("App\\Db\\URL", "GuzzleHttp\\URL");
+    let files = [("src/Url.php", class), ("src/app.php", other.as_str())];
+    let rows = calls(&files, "src/app.php");
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.contains("src/Url.php") && row.contains("UniqueCandidate")),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn test_php_name_starts_at_its_namespace() {
+    for class in ["Pdo", "PDO"] {
+        let own = format!(
+            "<?php\nnamespace App\\Db;\nclass {class} {{\n    function __construct() {{}}\n    function query() {{}}\n}}\nfunction local() {{\n    $p = new PDO();\n    $p->query();\n}}\n"
+        );
+        let app = "<?php\nnamespace App;\nfunction f(\\PDO $q, Db\\PDO $r) {\n    $p = new \\PDO('x');\n    $p->query();\n    $q->query();\n    $r->query();\n    $n = new PDO();\n    $n->query();\n}\n";
+        let files = [("src/Pdo.php", own.as_str()), ("src/app.php", app)];
+        let edges_of = |file: &str| -> Vec<String> {
+            edges(&files, file)
+                .into_iter()
+                .filter(|row| row.contains(" -> "))
+                .map(|row| row.split(' ').next().unwrap_or_default().to_string())
+                .collect()
+        };
+        assert_eq!(edges_of("src/app.php"), ["$r.query"], "{class}");
+        assert_eq!(edges_of("src/Pdo.php"), ["PDO", "$p.query"], "{class}");
+    }
+}
+
+#[test]
+fn test_php_absolute_function_name_is_in_the_global_namespace() {
+    let app = "<?php\nnamespace Safe;\nfunction json_encode($value) {\n    return \\json_encode($value);\n}\nfunction f() {\n    json_encode(1);\n    \\helper();\n    \\Safe\\f();\n    namespace\\f();\n}\n";
+    let files = [
+        ("src/app.php", app),
+        ("src/helper.php", "<?php\nfunction helper() {}\n"),
+    ];
+    let rows = php_rows(&files);
+    let targets: Vec<Option<&str>> = rows
+        .iter()
+        .map(|row| row.split_once('#').map(|(_, key)| key))
+        .collect();
+    assert_eq!(targets[0], None, "{rows:?}");
+    assert!(
+        targets[1..]
+            .iter()
+            .zip(["json_encode", "helper", "f", "f"])
+            .all(|(target, name)| target.is_some_and(|target| target.ends_with(name))),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn test_php_parent_class_is_the_class_with_the_full_name() {
+    let own = "<?php\nnamespace App;\nclass Base {\n    function run() {}\n}\nclass Item extends \\Lib\\Base {\n    function go() {\n        $this->run();\n    }\n}\nclass Own extends \\App\\Base {\n    function go() {\n        $this->run();\n    }\n}\n";
+    let rows = edges(&[("app.php", own)], "app.php");
+    let certain = rows.iter().filter(|row| row.contains(" -> ")).count();
+    assert_eq!((rows.len(), certain), (2, 1), "{rows:?}");
+}
+
+#[test]
+fn test_php_anonymous_class_is_not_a_construct_of_its_method() {
+    for (method, class) in [("Job", "Job"), ("job", "Job")] {
+        for head in ["new class", "new class(1)", "new class(1) extends Base"] {
+            let source = format!(
+                "<?php\nclass Base {{\n}}\nclass {class} {{\n    function __construct() {{}}\n}}\nfunction f() {{\n    return {head} {{\n        function {method}() {{}}\n    }};\n}}\n"
+            );
+            assert_eq!(
+                calls(&[("app.php", source.as_str())], "app.php"),
+                Vec::<String>::new(),
+                "{source}"
+            );
+        }
+    }
+}
 
 fn aliases(files: &[(&str, &str)]) -> Vec<String> {
     let last = files[files.len() - 1].0;

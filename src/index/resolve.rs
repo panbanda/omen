@@ -14,6 +14,7 @@ mod function_references;
 #[cfg(test)]
 mod go_calls;
 mod local_blocks;
+mod php_names;
 mod python_bases;
 mod supertypes;
 mod type_graph;
@@ -403,6 +404,10 @@ struct Resolver<'a> {
     partial_parents: RwLock<HashMap<Id, Vec<Arc<Vec<Id>>>>>,
     /// The results of `has_external_base`.
     external_bases: RwLock<HashMap<Id, bool>>,
+    /// The PHP types by their full name in lower case.
+    php_types: OnceLock<php_names::PhpTypes>,
+    /// The PHP files of each namespace, by its name in lower case.
+    php_namespaces: OnceLock<HashMap<String, Vec<usize>>>,
     /// The results of `alias_target` for the definitions that are an alias.
     alias_targets: RwLock<HashMap<Id, Option<Id>>>,
     /// The result of `php_spellings`.
@@ -885,6 +890,8 @@ impl<'a> Resolver<'a> {
             packages: OnceLock::new(),
             partial_parents: RwLock::default(),
             external_bases: RwLock::default(),
+            php_types: OnceLock::new(),
+            php_namespaces: OnceLock::new(),
             alias_targets: RwLock::new(HashMap::new()),
             php_spellings: OnceLock::new(),
             rust_traits: OnceLock::new(),
@@ -1347,18 +1354,14 @@ impl<'a> Resolver<'a> {
         if let Some(found) = self.types_cache.read().get(&query) {
             return Arc::clone(found);
         }
-        let mut found = self.types_of_query(name, qualifier, file);
-        if found.is_empty() && self.family(file) == Family::Php {
-            let spellings = self.php_spellings().get(&name.to_ascii_lowercase());
-            let spellings = spellings
-                .into_iter()
-                .flatten()
-                .filter(|other| **other != name);
-            let types: BTreeSet<Id> = spellings
-                .flat_map(|name| self.types_of_query(name, qualifier, file).to_vec())
-                .collect();
-            found = Arc::new(types.into_iter().collect());
-        }
+        let found = match (self.family(file), qualifier) {
+            (Family::Php, None) => self.php_types_named(name, file),
+            (Family::Php, Some(qualifier)) => {
+                let path = format!("{}\\{name}", qualifier.trim_end_matches('\\'));
+                self.php_types_named(&path, file)
+            }
+            _ => self.types_of_query(name, qualifier, file),
+        };
         kept(&self.types_cache, query, found)
     }
 
@@ -1470,10 +1473,8 @@ impl<'a> Resolver<'a> {
         // type. A qualifier that is not an import and that does not end the
         // namespace of a type names a different type, also when the
         // repository has only one type with the name.
-        let complete_namespaces = matches!(
-            self.family(file),
-            Family::Java | Family::CSharp | Family::C | Family::Php
-        );
+        let complete_namespaces =
+            matches!(self.family(file), Family::Java | Family::CSharp | Family::C);
         if complete_namespaces && !self.is_import_qualifier(qualifier, file) {
             found.retain(|id| {
                 let declared = self.files[id.0].modules.iter().any(|module| {
@@ -1837,6 +1838,9 @@ impl<'a> Resolver<'a> {
         let of_part = |part: Id| {
             let supertypes = self.symbol(part).supertypes.iter();
             supertypes.map(move |parent| {
+                if self.family(part.0) == Family::Php {
+                    return self.types(parent, None, part.0);
+                }
                 let (qualifier, name) = split_type(parent);
                 self.types(&name, qualifier.as_deref(), part.0)
             })
@@ -2208,7 +2212,13 @@ impl<'a> Resolver<'a> {
             };
             for part in parts {
                 for base in &self.facts(*part).bases {
-                    let found = self.types(base, None, part.0);
+                    // PHP gives the namespace of the class.
+                    let supertypes = &self.symbol(*part).supertypes;
+                    let path = supertypes
+                        .iter()
+                        .find(|path| path.rsplit('\\').next() == Some(base.as_str()))
+                        .filter(|_| self.family(part.0) == Family::Php);
+                    let found = self.types(path.unwrap_or(base), None, part.0);
                     external |= found.is_empty();
                     for parent in found.iter().map(|parent| first(*parent)) {
                         from.entry(parent).or_insert_with(|| {
@@ -2490,6 +2500,9 @@ impl<'a> Resolver<'a> {
         if name.is_empty() {
             return Vec::new();
         }
+        if self.family(file) == Family::Php {
+            return self.types(text.trim(), None, file).to_vec();
+        }
         self.types(&name, qualifier.as_deref(), file).to_vec()
     }
 
@@ -2622,7 +2635,11 @@ impl<'a> Resolver<'a> {
             if !whole {
                 return None;
             }
-            let types = self.types(&reference.name, reference.qualifier.as_deref(), file);
+            let path = facts.reference_facts[position].path.as_ref();
+            let path = path
+                .filter(|_| self.family(file) == Family::Php)
+                .or(reference.qualifier.as_ref());
+            let types = self.types(&reference.name, path.map(String::as_str), file);
             return Some(types.to_vec());
         }
         if depth > 4 {
@@ -3558,7 +3575,9 @@ impl<'a> Resolver<'a> {
         let binding = [
             named(qualifier),
             self.imports_by_path[file].get(&path),
-            (path.len() == 1).then(|| named(path[0])).flatten(),
+            (path.len() == 1 && !php_names::is_absolute(qualifier))
+                .then(|| named(path[0]))
+                .flatten(),
         ]
         .into_iter()
         .flatten()
@@ -3637,9 +3656,11 @@ impl<'a> Resolver<'a> {
             {
                 return outcome;
             }
-            let types = self
-                .ruby_constant_at(file, chain, qualifier)
-                .unwrap_or_else(|| self.types(last, before.as_deref(), file));
+            let types = match self.ruby_constant_at(file, chain, qualifier) {
+                Some(types) => types,
+                None if self.family(file) == Family::Php => self.types(qualifier, None, file),
+                None => self.types(last, before.as_deref(), file),
+            };
             if !types.is_empty() {
                 return self.on_types(&types, name, reference.arity, Basis::QualifiedPath, file);
             }
@@ -3648,11 +3669,15 @@ impl<'a> Resolver<'a> {
         if self.family(file) == Family::Rust {
             return Outcome::none(Status::Unresolved);
         }
-        let modules = self
-            .files_by_module()
-            .get(&(self.family(file), path))
-            .map_or(&[][..], Vec::as_slice);
-        let found = self.preferred(self.top_level(name, modules), reference.arity);
+        let modules = match self.family(file) {
+            Family::Php => self.php_namespace_files(qualifier, file),
+            family => self
+                .files_by_module()
+                .get(&(family, path))
+                .cloned()
+                .unwrap_or_default(),
+        };
+        let found = self.preferred(self.top_level(name, &modules), reference.arity);
         Outcome::of(Basis::QualifiedPath, found)
             .unwrap_or_else(|| Outcome::none(Status::Unresolved))
     }
