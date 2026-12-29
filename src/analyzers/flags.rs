@@ -16,7 +16,8 @@ use tree_sitter::{Node, Query, QueryCursor};
 
 use crate::config::CustomProvider;
 use crate::core::{
-    full_days, rfc3339, AnalysisContext, Analyzer as AnalyzerTrait, Error, Language, Result,
+    full_days, is_dot_h, rfc3339, AnalysisContext, Analyzer as AnalyzerTrait, Error, Language,
+    Result,
 };
 use crate::parser::{get_tree_sitter_language, Parser};
 
@@ -567,9 +568,9 @@ impl Analyzer {
                     Some(lang) => lang,
                     None => return file_refs,
                 };
-                let Some(queries) = queries.get(&language) else {
+                if !has_queries(&queries, language, is_dot_h(path)) {
                     return file_refs;
-                };
+                }
 
                 // Read file via context (supports both filesystem and git tree)
                 let content = match ctx.read_file(path) {
@@ -592,10 +593,9 @@ impl Analyzer {
                     Ok(result) => result,
                     Err(_) => return file_refs,
                 };
-                let language = parse_result.language;
 
                 let root = parse_result.root_node();
-                for query in queries {
+                for query in queries.get(&parse_result.language).into_iter().flatten() {
                     let flags = query.flags(root, &parse_result.source);
                     file_refs.extend(flags.into_iter().map(|(line, key)| FlagReference {
                         file: rel_path.clone(),
@@ -752,6 +752,16 @@ impl Analyzer {
     }
 }
 
+/// Whether a file can have a flag. A `.h` file is C or C++, and only its
+/// content tells which one.
+fn has_queries(queries: &ProviderQueries, language: Language, is_dot_h: bool) -> bool {
+    queries.contains_key(&language)
+        || is_dot_h
+            && [Language::C, Language::Cpp]
+                .iter()
+                .any(|l| queries.contains_key(l))
+}
+
 /// Calculate summary statistics.
 fn calculate_summary(flags: &[FeatureFlag]) -> AnalysisSummary {
     let mut by_provider: HashMap<String, usize> = HashMap::new();
@@ -781,9 +791,18 @@ struct FileChange {
     /// The path before and after the commit, as git writes it.
     old_path: String,
     new_path: String,
-    /// The blob and the language of the file before and after the commit.
-    before: Option<(gix::ObjectId, Language)>,
-    after: Option<(gix::ObjectId, Language)>,
+    /// The file before and after the commit.
+    before: Option<Blob>,
+    after: Option<Blob>,
+}
+
+/// The content of one file and the language of its path.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Blob {
+    id: gix::ObjectId,
+    language: Language,
+    /// The path has the extension `.h`, thus the content gives the language.
+    is_dot_h: bool,
 }
 
 /// The time of the first commit and of the last commit of `HEAD` that changed
@@ -824,37 +843,38 @@ fn flag_timestamps(
     .build()
     .ok();
 
-    let blobs: HashSet<(gix::ObjectId, Language)> = changes
+    let blobs: HashSet<Blob> = changes
         .iter()
         .flat_map(|change| [change.before, change.after])
         .flatten()
         .collect();
-    let counts: HashMap<(gix::ObjectId, Language), BTreeMap<String, usize>> = blobs
+    let counts: HashMap<Blob, BTreeMap<String, usize>> = blobs
         .into_par_iter()
-        .filter_map(|(id, language)| {
+        .filter_map(|blob| {
             let repository = repository.to_thread_local();
-            let source = repository.find_object(id).ok()?.detach().data;
+            let source = repository.find_object(blob.id).ok()?.detach().data;
             if text_of_a_key
                 .as_ref()
                 .is_some_and(|text| !text.is_match(&source))
             {
-                return Some(((id, language), BTreeMap::new()));
+                return Some((blob, BTreeMap::new()));
             }
-            let parsed = Parser::new().parse(&source, language, Path::new("")).ok()?;
+            let path = Path::new(if blob.is_dot_h { "a.h" } else { "" });
+            let parsed = Parser::new().parse(&source, blob.language, path).ok()?;
             let mut count: BTreeMap<String, usize> = BTreeMap::new();
-            for query in queries.get(&language)? {
+            for query in queries.get(&parsed.language).into_iter().flatten() {
                 for (_, key) in query.flags(parsed.root_node(), &source) {
                     *count.entry(key).or_default() += 1;
                 }
             }
-            Some(((id, language), count))
+            Some((blob, count))
         })
         .collect();
 
     let mut found: HashMap<String, (Option<i64>, Option<i64>)> = HashMap::new();
     let none = BTreeMap::new();
     for change in &changes {
-        let count_of = |side: Option<(gix::ObjectId, Language)>| match side {
+        let count_of = |side: Option<Blob>| match side {
             None => Some(&none),
             Some(blob) => counts.get(&blob),
         };
@@ -936,8 +956,10 @@ fn file_changes(root: &Path, pattern: Option<&str>, queries: &ProviderQueries) -
         .arg("--");
     let languages: BTreeSet<&str> = queries
         .keys()
-        .flat_map(|language| language.glob_patterns())
-        .copied()
+        .flat_map(|language| {
+            let header = (*language == Language::Cpp).then_some("**/*.h");
+            language.glob_patterns().iter().copied().chain(header)
+        })
         .collect();
     command.args(
         languages
@@ -971,8 +993,13 @@ fn file_changes(root: &Path, pattern: Option<&str>, queries: &ProviderQueries) -
         let blob = |id: &str, path: &str| {
             let id = gix::ObjectId::from_hex(id.as_bytes()).ok()?;
             // Git puts a path with special characters in quotation marks.
-            let language = Language::detect(Path::new(path.trim_matches('"')))?;
-            (!id.is_null()).then_some((id, language))
+            let path = Path::new(path.trim_matches('"'));
+            let language = Language::detect(path)?;
+            (!id.is_null()).then_some(Blob {
+                id,
+                language,
+                is_dot_h: is_dot_h(path),
+            })
         };
         changes.push(FileChange {
             time,
@@ -1819,6 +1846,35 @@ end
             ("2021-06-01", &[("other.rb", Some("puts 1\n"))][..]),
         ];
         assert_eq!(dates_after(&moved), (day("2021-05-01"), day("2021-05-01")));
+    }
+
+    /// The content of a `.h` file gives its language, now and in the history.
+    #[test]
+    fn test_a_cpp_header_with_the_extension_h_has_the_flags_of_cpp() {
+        let query = "(call_expression function: (qualified_identifier) \
+                     arguments: (argument_list (string_literal (string_content) @key)))";
+        let cpp = "namespace a {\nclass B {\n  bool on() { return Flags::on(\"beta\"); }\n};\n}\n";
+        let c = "int on(const char *name);\nstatic int a(void) { return on(\"beta\"); }\n";
+        let directory = tempfile::TempDir::new().unwrap();
+        let path = directory.path();
+        git(path, &["init", "-q", "-b", "main"], "2020-01-01T00:00:00Z");
+        for (date, text) in [("2020-01-01T00:00:00Z", c), ("2021-01-01T00:00:00Z", cpp)] {
+            std::fs::write(path.join("a.h"), text).unwrap();
+            git(path, &["add", "-A"], date);
+            git(path, &["commit", "-q", "-m", "change"], date);
+        }
+        let (file_set, config) = create_test_context(path);
+        let ctx = AnalysisContext::new(&file_set, &config, Some(path));
+        for languages in [&["cpp"][..], &["c", "cpp"]] {
+            let analysis = Analyzer::new()
+                .analyze_with_config(&ctx, 14, &[], &[custom(languages, query)])
+                .unwrap();
+            let [flag] = analysis.flags.as_slice() else {
+                panic!("{languages:?}: {:?}", analysis.flags);
+            };
+            assert_eq!(flag.key, "beta");
+            assert_eq!(&flag.first_seen.as_deref().unwrap()[..10], "2021-01-01");
+        }
     }
 
     #[test]

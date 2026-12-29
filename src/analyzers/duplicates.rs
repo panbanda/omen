@@ -799,24 +799,6 @@ pub struct Hotspot {
 
 // Helper functions
 
-/// The kinds of a function with a body whose text is a fragment.
-fn fragment_kinds(language: Language) -> Vec<&'static str> {
-    let mut kinds = get_function_node_types(language);
-    // An `impl` block contains functions and is not one.
-    kinds.retain(|kind| *kind != "impl_item");
-    match language {
-        Language::Java => kinds.push("compact_constructor_declaration"),
-        Language::CSharp => kinds.extend([
-            "local_function_statement",
-            "operator_declaration",
-            "conversion_operator_declaration",
-            "destructor_declaration",
-        ]),
-        _ => {}
-    }
-    kinds
-}
-
 /// The functions of a tree that no other function contains, in the order of
 /// the source. Two fragments of a file thus have no lines of code in common.
 ///
@@ -824,7 +806,7 @@ fn fragment_kinds(language: Language) -> Vec<&'static str> {
 /// module scope. The functions in it are the fragments, or the scope itself
 /// when it has no function.
 fn outermost_functions(root: Node<'_>, language: Language) -> Vec<Node<'_>> {
-    let kinds = fragment_kinds(language);
+    let kinds = get_function_node_types(language);
     let mut functions: Vec<Node<'_>> = Vec::new();
     let mut scopes: Vec<Node<'_>> = Vec::new();
     // The node ids of the functions that a call has as its callee.

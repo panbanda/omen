@@ -12,6 +12,7 @@ use tree_sitter::Node;
 
 use super::extract::{Local, Scope, ScopeRole};
 use super::model::{SharedStr, SymbolKind};
+use super::name_path::NamePath;
 use crate::core::Language;
 use crate::parser::queries::{
     get_constant_node_types, get_decision_node_types, get_logical_expression_types,
@@ -411,7 +412,7 @@ pub struct MemberFacts {
 #[derive(Debug, Clone)]
 pub struct PendingBlock {
     pub node: usize,
-    pub path: Vec<String>,
+    pub path: NamePath,
     pub end_line: u32,
 }
 
@@ -610,7 +611,7 @@ pub struct SymbolRow<'a> {
     pub node: usize,
     pub kind: SymbolKind,
     pub name: &'a str,
-    pub container_path: &'a [String],
+    pub container_path: &'a NamePath,
     pub start_byte: usize,
     pub end_byte: usize,
     /// The bytes of the body, when the definition has a body field.
@@ -672,14 +673,18 @@ impl Recorder {
 
         let mut block_owner: HashMap<usize, u32> = HashMap::new();
         let mut blocks = Vec::new();
+        // The first class with each path.
+        let mut classes: HashMap<NamePath, usize> = HashMap::new();
+        if !self.blocks.is_empty() {
+            for (position, symbol) in symbols.iter().enumerate() {
+                if self.syntax.classes.contains(&symbol.kind) {
+                    let path = symbol.container_path.child(symbol.name);
+                    classes.entry(path).or_insert(position);
+                }
+            }
+        }
         for block in &self.blocks {
-            let class = symbols.iter().position(|symbol| {
-                self.syntax.classes.contains(&symbol.kind)
-                    && symbol.container_path.len() + 1 == block.path.len()
-                    && symbol.container_path == &block.path[..block.path.len() - 1]
-                    && symbol.name == block.path[block.path.len() - 1]
-            });
-            if let Some(class) = class {
+            if let Some(class) = classes.get(&block.path).copied() {
                 block_owner.insert(block.node, class as u32);
                 blocks.push(TypeBlock {
                     class: class as u32,

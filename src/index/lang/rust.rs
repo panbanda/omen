@@ -78,6 +78,9 @@ const IMPLEMENTATION_MEMO: u8 = 2;
 /// The number of the children of a token tree in the memo of the extraction.
 const TOKENS_MEMO: u8 = 3;
 
+/// The memo of the condition of each scope, by the ID of the node of the scope.
+const SCOPE_CONDITION_MEMO: u8 = 4;
+
 /// The types that hold the object of a method and give its methods.
 const SELF_WRAPPERS: [&str; 2] = ["Arc", "Rc"];
 
@@ -212,26 +215,56 @@ fn implementation_id(block: Node<'_>, context: &Context<'_, '_>) -> usize {
 
 /// The `cfg` attributes of a function and of the items that contain it.
 fn condition<'tree>(node: Node<'tree>, context: &Context<'_, 'tree>) -> Option<Condition> {
-    let mut attributes = Vec::new();
-    let mut implementation = None;
-    let scopes = context.scopes.iter().map(|scope| scope.node);
-    for item in scopes.chain([node]) {
-        if let Some(parent) = context.parent(item) {
-            if let Some(id) = child_conditions(parent, context).get(&item.id()) {
-                attributes.push(*id);
-            }
-        }
-        if item.kind() == IMPL_ITEM {
-            implementation = Some(item);
-        }
-    }
-    if attributes.is_empty() {
+    let around = scope_condition(context);
+    let own = own_condition(node, context);
+    if around.attributes.is_empty() && own.is_none() {
         return None;
     }
     Some(Condition {
-        attributes,
-        implementation: implementation.map(|block| implementation_id(block, context)),
+        attributes: around.attributes.iter().copied().chain(own).collect(),
+        implementation: around
+            .implementation
+            .map(|position| implementation_id(context.scopes[position].node, context)),
     })
+}
+
+/// The text ID of the `cfg` attributes of an item itself.
+fn own_condition<'tree>(item: Node<'tree>, context: &Context<'_, 'tree>) -> Option<usize> {
+    let parent = context.parent(item)?;
+    child_conditions(parent, context).get(&item.id()).copied()
+}
+
+/// The `cfg` attributes of the scopes around an item, and the position of the
+/// nearest scope that is an `impl` block.
+#[derive(Clone, Default)]
+struct ScopeCondition {
+    attributes: Rc<[usize]>,
+    implementation: Option<usize>,
+}
+
+/// The condition of the innermost scope. Each scope adds its part to the
+/// condition of the scope around it one time, because a read of all the
+/// scopes for each item costs the depth of the item.
+fn scope_condition(context: &Context<'_, '_>) -> ScopeCondition {
+    let key = |position: usize| (context.scopes[position].node.id(), SCOPE_CONDITION_MEMO);
+    let known = (0..context.scopes.len()).rev().find_map(|position| {
+        let found = context.memo.borrow().get(&key(position)).cloned()?;
+        let found = found.downcast::<ScopeCondition>().ok()?;
+        Some((position + 1, ScopeCondition::clone(&found)))
+    });
+    let (first, mut condition) = known.unwrap_or_default();
+    for position in first..context.scopes.len() {
+        let scope = context.scopes[position].node;
+        if let Some(own) = own_condition(scope, context) {
+            condition.attributes = condition.attributes.iter().copied().chain([own]).collect();
+        }
+        if scope.kind() == IMPL_ITEM {
+            condition.implementation = Some(position);
+        }
+        let mut memo = context.memo.borrow_mut();
+        memo.insert(key(position), Rc::new(condition.clone()));
+    }
+    condition
 }
 
 /// The name of the wrapper type when the value that starts at the byte
@@ -648,7 +681,7 @@ impl LanguageSpec for Rust {
         let name = type_name(node.child_by_field_name("type")?, context)?;
         let mut path = context.path();
         path.extend(type_modules(node.child_by_field_name("type")?, context));
-        path.push(name.clone());
+        path = path.child(&name);
         Some(Scope {
             node,
             name,
@@ -1435,27 +1468,12 @@ mod tests {
         deep_modules_at(40, false);
     }
 
-    /// The keys of the items have the names of each module around them, so the time of this
-    /// input grows with the square of the depth for each kind of item. The search for the
-    /// `cfg` attributes of a function must not add a factor of the depth to that, which at this
-    /// depth is a factor of about a thousand. A function has more facts than a struct, and on a
-    /// loaded runner functions took 2.3 times the time of structs, thus the limit is 4 times.
-    /// The runs of the two kinds alternate, so a change in the speed of the machine changes both.
+    /// The search for the `cfg` attributes of a function must not read each module around it.
     #[test]
     #[ignore = "timing: run in release"]
-    fn timing_functions_in_deep_modules_take_the_time_of_structs() {
-        use crate::index::timing::on_one_thread;
-        let depth = 1_000;
-        let mut structs = std::time::Duration::MAX;
-        let mut functions = std::time::Duration::MAX;
-        for _ in 0..3 {
-            structs = structs.min(on_one_thread(|| deep_modules_at(depth, false)));
-            functions = functions.min(on_one_thread(|| deep_modules_at(depth, true)));
-        }
-        let allowed = structs.max(std::time::Duration::from_millis(100)) * 4;
-        assert!(
-            functions < allowed,
-            "structs {structs:?}, functions {functions:?} at {depth}"
-        );
+    fn timing_items_in_deep_modules_are_extracted_in_linear_time() {
+        use crate::index::timing::assert_scales_linearly;
+        assert_scales_linearly("structs", 2_000, |depth| deep_modules_at(depth, false));
+        assert_scales_linearly("functions", 2_000, |depth| deep_modules_at(depth, true));
     }
 }

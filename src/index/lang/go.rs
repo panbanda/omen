@@ -11,6 +11,7 @@ use crate::index::extract::{
 use crate::index::model::{Exported, Span, SymbolKind};
 
 use crate::index::model::{ImportBinding, ImportKind};
+use crate::index::name_path::NamePath;
 
 const IMPORT_SPEC: &str = "import_spec";
 const PACKAGE_CLAUSE: &str = "package_clause";
@@ -272,7 +273,7 @@ impl LanguageSpec for Go {
                     .map(|name| context.text(name));
                 if let Some(receiver) = receiver {
                     draft.container = Some(receiver.clone());
-                    draft.container_path = vec![receiver.clone()];
+                    draft.container_path = NamePath::default().child(&receiver);
                     draft.receiver_type = Some(receiver);
                 }
             }

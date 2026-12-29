@@ -1,4 +1,6 @@
-use super::super::tests::{assert_scales_linearly, entries, entries_lean};
+use super::super::tests::{
+    assert_scales_linearly, assert_scales_linearly_at, entries, entries_lean,
+};
 use crate::core::Language;
 use crate::index::security::entry::EntryPoint;
 
@@ -894,9 +896,7 @@ fn the_linear_cases_give_each_route() {
 #[ignore = "timing: run in release"]
 fn timing_sibling_loops_resolve_in_linear_time() {
     // The large size stays under the limit of the work of the loops of one file.
-    assert_scales_linearly("sibling loops", 4_000, |size| {
-        (0..2).map(|_| sibling_loops_at(size)).sum()
-    });
+    assert_scales_linearly_at("sibling loops", 4_000, sibling_loops_at);
 }
 
 #[test]
@@ -1578,13 +1578,16 @@ fn deep_modules_at(depth: usize, classes: usize, relative: bool) -> std::time::D
 fn a_class_in_deep_modules_finds_the_superclass_of_the_top_level() {
     deep_modules_at(30, 30, true);
     deep_modules_at(30, 30, false);
+    // The key of a class with this many modules has a digest in place of their names.
+    deep_modules_at(400, 2, true);
 }
 
 /// The identities of the classes have the text of each module around them, so the time of this
 /// input grows with the depth times the number of classes for an absolute name too. The search
-/// of each module around a class must not add a factor of the depth to that: a relative name
-/// must take about the time of an absolute name. The runs of the two names alternate, so a
-/// change in the speed of the machine changes both.
+/// of each module around a class must not add a factor of the depth to that, which at this depth
+/// is a factor of about a thousand. On a loaded machine the relative names took 2.3 times the
+/// time of the absolute names, thus the limit is 4 times. The runs of the two names alternate,
+/// so a change in the speed of the machine changes both.
 #[test]
 #[ignore = "timing: run in release"]
 fn timing_a_relative_superclass_in_deep_modules_takes_the_time_of_an_absolute_one() {
@@ -1596,7 +1599,7 @@ fn timing_a_relative_superclass_in_deep_modules_takes_the_time_of_an_absolute_on
         absolute = absolute.min(on_one_thread(|| deep_modules_at(size, size, false)));
         relative = relative.min(on_one_thread(|| deep_modules_at(size, size, true)));
     }
-    let allowed = absolute.max(std::time::Duration::from_millis(100)) * 2;
+    let allowed = absolute.max(std::time::Duration::from_millis(100)) * 4;
     assert!(
         relative < allowed,
         "absolute {absolute:?}, relative {relative:?} at {size}"

@@ -978,6 +978,29 @@ mod tests {
         });
     }
 
+    /// The two links of a router point to different routers when the router around it has no
+    /// guards.
+    #[test]
+    fn a_deep_chain_with_guards_on_some_routers_drops_on_a_small_stack() {
+        use crate::parser::deep::{on_small_stack, DEPTH};
+        use std::rc::Rc;
+        on_small_stack(|| {
+            let mut link: Option<Rc<super::Outer>> = None;
+            for position in 0..DEPTH {
+                let guards = match position % 3 {
+                    0 => vec!["guard".to_string()],
+                    _ => Vec::new(),
+                };
+                link = Some(Rc::new(super::Outer::new(position, 0, guards, link)));
+            }
+            let first = link
+                .as_ref()
+                .and_then(|link| link.above_with_guards.clone());
+            drop(link);
+            assert_eq!(first.unwrap().guards().len(), DEPTH.div_ceil(3));
+        });
+    }
+
     fn routes(source: &str) -> Vec<EntryPoint> {
         entries(Language::Python, &[("main.py", source)])
             .into_iter()

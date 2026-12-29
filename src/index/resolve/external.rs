@@ -1516,6 +1516,21 @@ impl<'a> Resolver<'a> {
     /// external type, a member of a trait or an interface, or a C# extension method.
     fn can_extend_external_type(&self, call: &str, file: usize) -> bool {
         let csharp = self.files[file].language == Language::CSharp;
+        let Some((call, _)) = self.by_name.get_key_value(call) else {
+            return false;
+        };
+        let key = (*call, csharp);
+        if let Some(found) = self.extends_external_cache.read().get(&key) {
+            return *found;
+        }
+        let found = self.has_external_member(call, csharp);
+        self.extends_external_cache.write().insert(key, found);
+        found
+    }
+
+    /// The result of `can_extend_external_type` for the files of C#, or for
+    /// the files of a different language.
+    fn has_external_member(&self, call: &str, csharp: bool) -> bool {
         self.by_name.get(call).is_some_and(|ids| {
             ids.iter().any(|id| {
                 let symbol = self.symbol(*id);
@@ -1566,7 +1581,7 @@ impl<'a> Resolver<'a> {
             return false;
         };
         if !self.types(&name, qualifier.as_deref(), file).is_empty()
-            || !self.methods_by_name(call, file).is_empty()
+            || self.has_method(call, file)
             || self.can_extend_external_type(call, file)
         {
             return false;

@@ -116,7 +116,7 @@ The commands `symbol`, `impact`, `repomap`, and `context`, and the MCP tools wit
 | `src/git/log.rs:is_since_all` | `src/git/log.rs#is_since_all` |
 | `src/cli/mod.rs:from_str` | `src/cli/mod.rs#ChurnWindow.from_str` |
 
-The format is `path#Container.name`. A second definition of the same name in the same container has the suffix `~2`, then `~3`, and so on.
+The format is `path#Container.name`. A second definition of the same name in the same container has the suffix `~2`, then `~3`, and so on. A definition below containers whose names have more than 1,024 bytes together has 32 hexadecimal digits in parentheses in place of the names: `path#(<digits>).name`.
 
 - Do not parse the identifier. Give it back as it is.
 - The commands `symbol` and `impact`, and the MCP tools `get_symbol` and `task_context`, also accept the old `file:name` form as input. `task_context` is an MCP tool only. It has no CLI command.

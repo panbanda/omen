@@ -14,8 +14,14 @@ const LIMIT: u32 = 8;
 /// The number of runs at each size.
 const RUNS: usize = 3;
 
+/// The number of runs at each size before the check fails.
+const CONFIRMING_RUNS: usize = 6;
+
 /// The number of times that the check can double a size that is too small.
 const DOUBLINGS: usize = 6;
+
+/// The most runs of a case that has a fixed size, for one time at that size.
+const MAXIMUM_ROUNDS: usize = 1 << 12;
 
 /// Measures the processor time of the current thread. A timing case uses it
 /// in place of `std::time::Instant`. A loaded machine gives a thread less
@@ -78,36 +84,78 @@ pub(crate) fn assert_scales_linearly(
     mut size: usize,
     run: impl Fn(usize) -> Duration + Sync,
 ) {
-    // A case measures the processor time of its thread with `Stopwatch`. Thus
-    // each run has a new pool of one thread, which also does the parallel
-    // work of the run. The runs of the two sizes alternate, so that a slow
-    // period of the machine affects the two sizes.
-    let run_on_new_thread = |size: usize| on_one_thread(|| run(size));
     for doubling in 0..=DOUBLINGS {
-        let mut small = Duration::MAX;
-        let mut large = Duration::MAX;
-        for _ in 0..RUNS {
-            small = small.min(run_on_new_thread(size));
-            large = large.min(run_on_new_thread(size * SCALE));
-            // More runs can only make the best time shorter.
-            if small < FLOOR {
-                break;
-            }
-        }
-        if small < FLOOR {
-            assert!(
-                doubling < DOUBLINGS,
-                "{label}: {small:?} at {size} is below the floor of {FLOOR:?}; give a larger size"
-            );
-            size *= 2;
-            continue;
+        let small = on_one_thread(|| run(size));
+        if small >= FLOOR {
+            return compare_sizes(label, size, small, &run);
         }
         assert!(
-            large < small * LIMIT,
-            "{label}: {small:?} at {size}, {large:?} at {}",
-            size * SCALE
+            doubling < DOUBLINGS,
+            "{label}: {small:?} at {size} is below the floor of {FLOOR:?}; give a larger size"
         );
-        assert!(large.as_secs() < 60, "{label}: {large:?}");
-        return;
+        size *= 2;
     }
+}
+
+/// Checks a timing case as `assert_scales_linearly` does, but only at `size`
+/// and at `SCALE` times that size. A small size that takes less than `FLOOR`
+/// runs many times in place of a larger size. This is the check for a case
+/// that has a limit on its size, and for a case whose memory gets larger than
+/// the caches of the processor.
+pub(crate) fn assert_scales_linearly_at(
+    label: &str,
+    size: usize,
+    run: impl Fn(usize) -> Duration + Sync,
+) {
+    let mut rounds = 1;
+    let small = loop {
+        let small = on_one_thread(|| rounds_of(rounds, size, &run));
+        if small >= FLOOR {
+            break small;
+        }
+        assert!(
+            rounds < MAXIMUM_ROUNDS,
+            "{label}: {small:?} for {rounds} runs at {size} is below the floor of {FLOOR:?}; give a larger size"
+        );
+        rounds *= 2;
+    };
+    compare_sizes(label, size, small, |size| rounds_of(rounds, size, &run));
+}
+
+/// The time of `rounds` runs of the case at `size`.
+fn rounds_of(rounds: usize, size: usize, run: impl Fn(usize) -> Duration) -> Duration {
+    (0..rounds).map(|_| run(size)).sum()
+}
+
+/// Compares the best time at `size` with the best time at `SCALE` times that
+/// size. `small` is a time at `size`.
+///
+/// Each run has a new pool of one thread, which also does the parallel work of
+/// the run, because `Stopwatch` measures the processor time of its thread. The
+/// runs of the two sizes alternate, so that a slow period of the machine
+/// affects the two sizes. A longer slow period can affect the runs of only one
+/// size. Thus the check fails only when the ratio stays above the limit in
+/// `CONFIRMING_RUNS` runs. More runs can only make each best time shorter, so
+/// they bring the ratio nearer to the ratio of the work.
+fn compare_sizes(
+    label: &str,
+    size: usize,
+    mut small: Duration,
+    run: impl Fn(usize) -> Duration + Sync,
+) {
+    let mut large = Duration::MAX;
+    for count in 1..=CONFIRMING_RUNS {
+        if count > 1 {
+            small = small.min(on_one_thread(|| run(size)));
+        }
+        large = large.min(on_one_thread(|| run(size * SCALE)));
+        if count >= RUNS && large < small * LIMIT {
+            assert!(large.as_secs() < 60, "{label}: {large:?}");
+            return;
+        }
+    }
+    panic!(
+        "{label}: {small:?} at {size}, {large:?} at {}",
+        size * SCALE
+    );
 }

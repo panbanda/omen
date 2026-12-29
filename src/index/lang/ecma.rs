@@ -307,19 +307,11 @@ fn is_private_member(member: Node<'_>, name: Node<'_>, context: &Context<'_, '_>
 /// module. Without the memo, each declaration of a large module reads all the
 /// statements of the module.
 fn module_exported_names(program: Node<'_>, context: &Context<'_, '_>) -> Rc<HashSet<String>> {
-    let key = (program.id(), 0);
-    if let Some(found) = context.memo.borrow().get(&key) {
-        if let Ok(found) = Rc::clone(found).downcast::<HashSet<String>>() {
-            return found;
-        }
-    }
-    let names: Rc<HashSet<String>> = Rc::new(
+    context.memoized_names((program.id(), 0), || {
         names_exported_by_statement(program, context)
             .into_iter()
-            .collect(),
-    );
-    context.memo.borrow_mut().insert(key, names.clone());
-    names
+            .collect()
+    })
 }
 
 /// The local names that the module exports with a statement that is not on the
@@ -996,7 +988,7 @@ impl LanguageSpec for Ecma {
             .and_then(|holder| holder.child_by_field_name("name"))
             .filter(|name| name.kind() == IDENTIFIER);
         if let Some(variable) = variable {
-            draft.container_path.push(context.text(variable));
+            draft.container_path = draft.container_path.child(&context.text(variable));
         }
         if FUNCTION_VALUE_KINDS.contains(&kind) || kind == CLASS_EXPRESSION {
             if let Some(binding) = binding(node, context) {

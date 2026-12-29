@@ -1036,7 +1036,7 @@ mod tests {
 #[cfg(test)]
 mod timing_tests {
     use super::*;
-    use crate::index::timing::{assert_scales_linearly, on_one_thread, Stopwatch};
+    use crate::index::timing::{assert_scales_linearly_at, on_one_thread, Stopwatch};
 
     struct Graph(Vec<Member<'static, usize>>);
 
@@ -1180,15 +1180,10 @@ mod timing_tests {
         assert_eq!(overlapping(3).not_resolved, 0);
     }
 
-    /// The time of `rounds` builds of the case at `size`. A large build takes much memory, and the
-    /// faults of new pages count in the time of the thread. Builds at a small size reuse the
-    /// memory of the build before.
-    fn rounds_of(
-        rounds: usize,
-        case: impl Fn(usize) -> Run + Sync,
-    ) -> impl Fn(usize) -> std::time::Duration + Sync {
-        move |size| (0..rounds).map(|_| case(size).elapsed).sum()
-    }
+    /// The size of the time checks. A larger build takes more memory than the
+    /// caches of the processor have, and its time then grows faster than its
+    /// work. `assert_counts_scale` checks the work of the large builds.
+    const TIMED_SIZE: usize = 1 << 11;
 
     /// The writes and the work at `2 * size` are at most `2.5` times those at `size`.
     fn assert_counts_scale(label: &str, size: usize, case: impl Fn(usize) -> Run + Sync) {
@@ -1209,7 +1204,7 @@ mod timing_tests {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_tables_of_a_chain_build_in_linear_time() {
-        assert_scales_linearly("chain", 50_000, rounds_of(4, chain));
+        assert_scales_linearly_at("chain", TIMED_SIZE, |size| chain(size).elapsed);
         assert_counts_scale("chain", 200_000, chain);
         assert_eq!(on_one_thread(|| chain(200_000)).work, 0);
     }
@@ -1217,7 +1212,7 @@ mod timing_tests {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_tables_of_a_wide_barrel_build_in_linear_time() {
-        assert_scales_linearly("wide barrel", 50_000, rounds_of(6, wide));
+        assert_scales_linearly_at("wide barrel", TIMED_SIZE, |size| wide(size).elapsed);
         assert_counts_scale("wide barrel", 200_000, wide);
     }
 
@@ -1225,11 +1220,9 @@ mod timing_tests {
     #[ignore = "timing: run in release"]
     fn timing_tables_of_a_tree_build_in_n_log_n_time() {
         // Each name is in the table of each barrel above it, thus the tables
-        // hold `size * log2(size)` entries. From `2^17` to `2^18` the work
-        // grows 2.1 times and the memory grows to 800 MB; the time grew 3
-        // times on CI. The time check thus uses a small size, and repeats.
+        // hold `size * log2(size)` entries.
         let size = 1 << 15;
-        assert_scales_linearly("tree", 1 << 13, rounds_of(16, tree));
+        assert_scales_linearly_at("tree", TIMED_SIZE, |size| tree(size).elapsed);
         assert_counts_scale("tree", size, tree);
         assert_eq!(on_one_thread(|| tree(2 * size)).not_resolved, 0);
     }
@@ -1239,7 +1232,7 @@ mod timing_tests {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_tables_of_overlapping_barrels_stay_under_the_cap() {
-        assert_scales_linearly("overlapping barrels", 4_000, |layers| {
+        assert_scales_linearly_at("overlapping barrels", 500, |layers| {
             overlapping(layers).elapsed
         });
         assert_counts_scale("overlapping barrels", 4_000, overlapping);
