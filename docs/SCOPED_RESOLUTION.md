@@ -9,8 +9,8 @@ does not implement a compiler type checker or a complete alias/re-export graph.
   function, including same-line source. The nearest visible nested definition
   shadows a file-level candidate.
 - Top-level Rust `use ... as ...` and TS/JS named import aliases preserve both
-  local and original names. Nested Rust aliases are deliberately not promoted
-  to file-wide bindings.
+  local and original names. An import in a function binds its name in that
+  function only.
 - Relative TS/JS imports resolve against the caller directory, not arbitrary
   files with the same basename. Source `.ts` for runtime `.js` imports and
   directory `index` files are recognized.
@@ -202,7 +202,8 @@ These repositories are development data, not a held-out evaluation.
   a crate with a new name are not read.
 - A twin in a different file, as `#[cfg(unix)] mod imp;` with two files gives,
   is not a twin for the index.
-- A trait method call and a function value are not a part of this change.
+- A type has the methods that its traits define with a body. A trait that a
+  blanket `impl<T> Trait for T` implements gives no method to a type.
 
 ## Go packages, embedded fields, and interfaces
 
@@ -253,3 +254,79 @@ interface of the repository that has the name of the method.
   `tests/fixtures/truth/go/generic_methods` and the ledger record this.
 - `new(f())`, as Go 1.26 permits, has the syntax of a type. The call of `f`
   in it is not recorded.
+
+## Local names, types of values, and callees
+
+### Which name a call finds
+
+- A name that a pattern binds is a local name, and it hides a function with the
+  same name. This applies to a tuple, a destructuring declaration, a loop, a
+  `match` or `case` arm, a closure parameter, `with ... as`, `except ... as`, a
+  `catch` parameter, a Java `instanceof` or record pattern, a C# `is`, `out`, or
+  `switch` pattern, a Go type switch, a range and a `select` case, and a C++
+  structured binding. The name is visible only in its block.
+- An import in a function binds the name in that function. The nearest binding
+  of a name gives the target.
+- Python `import a.b` binds the name `a`, the package. `a.run()` calls a function
+  of `a/__init__.py`, and `a.b.run()` calls a function of the module. A module is
+  not a function.
+- In Rust, `super` and `self` in an inline module start at that module.
+- In Java, C#, and C++, a bare call finds the member of the nearest type around
+  it that has the name. When a type between them has a parent class outside the
+  repository, the member is only a candidate, because the parent class can have
+  the name too. Java `Outer.this.name()` is a call on the object of `Outer`. A
+  nested Ruby class does not get the methods of the class around it.
+- PHP does not compare the case of the names of functions, methods, and types.
+  A name with the same case comes first. Two definitions whose names differ
+  only in case give candidates and no edge.
+
+### The type of a value
+
+- The first value of a variable gives its type only when the full value is one
+  call or one construction. `flag ? make() : other()` gives no type.
+- A type in a pattern, a cast, a conversion, or a type assertion gives the type
+  of the receiver: `(value as Type).run()`, `((Type) value).run()`,
+  `value.(*Type).Run()`, and `static_cast<Type *>(value)->run()`.
+- `with Type() as name` gives the type that `__enter__` returns. When the method
+  returns `self`, this is the type itself.
+
+### Members of a type
+
+- The parts of a C# `partial` type are one type. The parts are in one project
+  and have one namespace, one name, the same containing types, and the same
+  number of type parameters. Each declaration must have `partial`.
+- A PHP type has the methods of the traits that it uses. The order is the
+  methods of the type, of its traits, and of the base class. Two traits with one
+  method give candidates and no edge.
+- Ruby `alias` and `alias_method`, and PHP `use Logs { log as write; }`, define a
+  method. A call of the second name has an edge to the method with the first name.
+  Dead code does not report a second name. Ruby `define_method` with a literal
+  name defines a method.
+- Each name of a Go field declaration, as `a, b *Service`, is a field.
+- A trait is not a parent class: the counts of children and of the inheritance
+  depth do not include it.
+
+### Callees and arguments
+
+- The type arguments of a call are not a part of its name: `Make<int>()`,
+  `make::<u8>()`, `Stack::<u8>::new()`, and `Make[int]()`. A C++ cast is not a call.
+- A JSX element calls its component, a function or a class that the file defines
+  or imports. An element with a plain name in lower case is an element of the
+  host and gives no reference.
+- A Java enum constant calls a constructor that the enum declares.
+- A comment is not an argument. A parameter with a default value and a parameter
+  for the rest of the arguments accept a range of argument counts. When two or
+  more overloads accept a call, the types of the arguments select one of them, or
+  the call is ambiguous.
+- The type of a C and C++ parameter has the pointer, reference, and array marks
+  of its declarator. Thus `pick(pointer)` selects `pick<int *>` and not `pick<int>`.
+
+### Limits
+
+- The rules do not compute the type of an expression, and they do not apply an
+  implicit conversion between argument types.
+- `<Type as Trait>::name()` finds each method `name` of the type. When the type and
+  the trait both define the name, the call is ambiguous.
+- A PHP `insteadof` clause selects no method: the call stays ambiguous.
+- The cases `tests/fixtures/truth/*/name_binding` have these rules for each
+  language that has the syntax.
