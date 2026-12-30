@@ -384,6 +384,12 @@ impl CallView {
     /// basis `LexicalScope`, because the maker gives the function value as a value and does not
     /// call it.
     fn add_function_values(&mut self, values: &[FunctionValue<'_>]) {
+        self.symbols.reserve(values.len());
+        self.by_key.reserve(values.len());
+        self.callees.reserve(values.len());
+        self.callers.reserve(values.len());
+        self.function_references.reserve(values.len());
+        self.call_resolution_ranges.reserve(values.len());
         let mut touched: BTreeSet<usize> = BTreeSet::new();
         let mut makers: BTreeSet<usize> = BTreeSet::new();
         for value in values {

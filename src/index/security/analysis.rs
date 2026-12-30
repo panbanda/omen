@@ -1,6 +1,6 @@
 //! The security analysis of a set of files: the sinks, the entry points, and the paths.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
@@ -177,12 +177,13 @@ fn analyze_in_scope(
 fn inline_handlers<'i>(index: &'i CodeIndex, entries: &[EntryPoint]) -> Vec<FunctionValue<'i>> {
     let mut values: Vec<FunctionValue<'i>> = Vec::new();
     let mut value_of_entry: Vec<Option<usize>> = vec![None; entries.len()];
-    let mut by_key: BTreeMap<&str, usize> = BTreeMap::new();
     let mut order: Vec<usize> = (0..entries.len())
         .filter(|position| {
             entries[*position].inline_handler.is_some() && entries[*position].symbol.is_some()
         })
         .collect();
+    let mut by_key = HashMap::with_capacity(order.len());
+    values.reserve(order.len());
     order.sort_by_key(|position| {
         let entry = &entries[*position];
         let range = entry.inline_handler.as_ref().map(|inline| inline.range);
@@ -776,6 +777,15 @@ mod tests {
             chokes,
             [("app.py#helper", 1, 1), ("app.py#run_command", 1, 1)]
         );
+    }
+
+    #[test]
+    fn a_sink_in_an_entry_has_no_choke_point_even_when_another_entry_calls_it() {
+        let source = "import os\nfrom flask import Flask\n\napp = Flask(__name__)\n\n@app.get(\"/a\")\ndef first():\n    return second()\n\n@app.get(\"/b\")\ndef second():\n    os.system(\"x\" + os.environ[\"A\"])\n";
+        let analysis = run(&[("app.py", source)], DEFAULT_MIN_BASIS);
+        assert_eq!(analysis.reachability.paths.len(), 2);
+        assert!(analysis.reachability.choke_points.is_empty());
+        assert!(analysis.reachability.no_known_entry.is_empty());
     }
 
     #[test]

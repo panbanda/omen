@@ -18,7 +18,7 @@
 //! it. The inline handler or the function that contains a handler has a function reference to
 //! it, because it gives the handler as a value.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use petgraph::algo::dominators::simple_fast;
 use petgraph::graph::{DiGraph, NodeIndex};
@@ -569,7 +569,7 @@ pub fn reachability(
     let mut paths = found.paths;
     paths.sort_by(|left, right| (&left.sink, &left.entry).cmp(&(&right.sink, &right.entry)));
 
-    let reached_sinks: BTreeSet<&str> = paths.iter().map(|path| path.sink.as_str()).collect();
+    let reached_sinks: HashSet<&str> = paths.iter().map(|path| path.sink.as_str()).collect();
     let no_known_entry: Vec<String> = sink_symbols
         .iter()
         .filter(|(sink, _)| !reached_sinks.contains(sink.key.as_str()))
@@ -592,24 +592,38 @@ fn choke_points(
     entries: &[u32],
     min_basis: ResolutionBasis,
 ) -> Vec<ChokePoint> {
+    // A sink in an entry has a direct edge from the virtual root. No other
+    // symbol can dominate it, even if another entry also reaches it.
+    if starts.is_empty() {
+        return Vec::new();
+    }
+    let mut is_start = vec![false; entries.len()];
+    for (_, start) in starts {
+        is_start[*start] = true;
+    }
+    let needs_graph = sinks
+        .iter()
+        .filter_map(|(_, symbol)| *symbol)
+        .any(|id| entries[id] > 0 && !is_start[id]);
+    if !needs_graph {
+        return Vec::new();
+    }
     let reached: BTreeSet<usize> = entries
         .iter()
         .enumerate()
         .filter(|(_, count)| **count > 0)
         .map(|(symbol, _)| symbol)
         .collect();
-    if reached.is_empty() {
-        return Vec::new();
-    }
     let mut graph: DiGraph<Option<usize>, ()> = DiGraph::new();
     let root = graph.add_node(None);
     let nodes: BTreeMap<usize, NodeIndex> = reached
         .iter()
         .map(|symbol| (*symbol, graph.add_node(Some(*symbol))))
         .collect();
-    let first_starts: BTreeSet<usize> = starts.iter().map(|(_, start)| *start).collect();
-    for start in &first_starts {
-        graph.add_edge(root, nodes[start], ());
+    for start in &reached {
+        if is_start[*start] {
+            graph.add_edge(root, nodes[start], ());
+        }
     }
     for symbol in &reached {
         let targets = edges_of(view, *symbol, min_basis)
