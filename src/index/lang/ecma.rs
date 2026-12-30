@@ -948,7 +948,8 @@ impl LanguageSpec for Ecma {
                 let first = out.len();
                 self.call_syntax().locals(node, context, out);
                 let constant = context
-                    .parent(node)
+                    .ancestors
+                    .last()
                     .and_then(|parent| parent.child_by_field_name("kind"))
                     .is_some_and(|keyword| keyword.kind() == "const");
                 for local in &mut out[first..] {
