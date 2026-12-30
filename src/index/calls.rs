@@ -660,6 +660,8 @@ pub struct LocalName {
     pub is_write: bool,
     /// The declaration has no value, as `let name;` in ECMAScript has.
     pub is_empty: bool,
+    /// A constant binding in ECMAScript.
+    pub constant: bool,
 }
 
 impl LocalName {
@@ -679,6 +681,7 @@ impl LocalName {
             stays_bound: false,
             is_write: false,
             is_empty: false,
+            constant: false,
         }
     }
 

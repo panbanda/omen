@@ -20,6 +20,7 @@ mod inherited_types;
 mod local_blocks;
 mod php_names;
 mod python_bases;
+mod stores;
 mod supertypes;
 mod type_graph;
 
@@ -537,6 +538,8 @@ struct Resolver<'a> {
     /// The results of `alias_constructs`, by the alias, the position of the
     /// type parameter, and the depth.
     alias_constructs_cache: RwLock<HashMap<(Id, usize, usize), bool>>,
+    /// For each file, its stores by the names under which it exports them.
+    store_names: OnceLock<stores::StoreNames<'a>>,
 }
 
 /// The traits whose methods `Arc` and `Rc` have only when the trait is in
@@ -918,6 +921,7 @@ impl<'a> Resolver<'a> {
             module_scopes_cache: RwLock::new(HashMap::new()),
             constructor_position_cache: RwLock::new(HashMap::new()),
             alias_constructs_cache: RwLock::new(HashMap::new()),
+            store_names: OnceLock::new(),
             export_tables: std::sync::OnceLock::new(),
             packages: OnceLock::new(),
             partial_parents: RwLock::default(),
@@ -3632,6 +3636,9 @@ impl<'a> Resolver<'a> {
             {
                 return outcome;
             }
+            if let Some(store) = self.store_of_local(local, file) {
+                return self.store_member(store, name);
+            }
             let place = bindings::Use {
                 owner: chain.first().map(|id| id.1),
                 at: Some(at),
@@ -5276,6 +5283,9 @@ impl<'a> Resolver<'a> {
             }
             None => &facts.references[position],
         };
+        if site.alias.is_none() && self.store_call(file, position).is_some() {
+            return Outcome::none(Status::External);
+        }
         let mut outcome = self.resolve_site(file, reference, site, depth);
         if self.family(file) == Family::Php
             && outcome.status == Status::Unresolved
@@ -5778,6 +5788,9 @@ impl<'a> Resolver<'a> {
                 let receiver = site.receiver;
                 let call =
                     receiver.and_then(|(start, end)| self.reference_spanning(file, start, end));
+                if let Some(store) = call.and_then(|call| self.store_call(file, call)) {
+                    return self.store_member(store, name);
+                }
                 // A receiver that is a chain of names has the declared type
                 // of its last field.
                 let types = match call {

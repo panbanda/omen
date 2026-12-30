@@ -945,7 +945,15 @@ impl LanguageSpec for Ecma {
                 }
             }
             VARIABLE_DECLARATOR => {
+                let first = out.len();
                 self.call_syntax().locals(node, context, out);
+                let constant = node
+                    .parent()
+                    .and_then(|parent| parent.child_by_field_name("kind"))
+                    .is_some_and(|keyword| keyword.kind() == "const");
+                for local in &mut out[first..] {
+                    local.constant = constant;
+                }
                 let value = field("value");
                 // A `for` statement gives a value to a name without one.
                 if value.is_none() {
