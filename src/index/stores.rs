@@ -58,6 +58,79 @@ enum Member {
     Abstain,
 }
 
+/// The names that a declaration or assignment pattern writes. Property
+/// names and the right sides of defaults do not bind a name.
+fn bound_names(pattern: Node<'_>) -> Vec<Node<'_>> {
+    let mut names = Vec::new();
+    let mut pending = vec![pattern];
+    while let Some(node) = pending.pop() {
+        match node.kind() {
+            "identifier" | "shorthand_property_identifier_pattern" => names.push(node),
+            "pair_pattern" => pending.extend(node.child_by_field_name("value")),
+            "assignment_pattern" | "object_assignment_pattern" => {
+                pending.extend(node.child_by_field_name("left"));
+            }
+            "required_parameter" | "optional_parameter" => {
+                pending.extend(node.child_by_field_name("pattern"));
+            }
+            "formal_parameters" | "array_pattern" | "object_pattern" | "rest_pattern" => {
+                let mut cursor = node.walk();
+                pending.extend(node.named_children(&mut cursor));
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+/// An explicit export can hide a store even when it declares no callable
+/// symbol. Only modules that re-export a wildcard need the extra names.
+pub fn explicit_exports(parsed: &ParseResult, imports: &[ImportBinding]) -> Vec<String> {
+    if !imports
+        .iter()
+        .any(|binding| binding.kind == ImportKind::ReExportWildcard)
+    {
+        return Vec::new();
+    }
+    let root = parsed.root_node();
+    let mut names = Vec::new();
+    let mut cursor = root.walk();
+    for statement in root.named_children(&mut cursor) {
+        if statement.kind() != "export_statement"
+            || statement.child_by_field_name("source").is_some()
+        {
+            continue;
+        }
+        let mut inner = statement.walk();
+        for child in statement.named_children(&mut inner) {
+            match child.kind() {
+                "export_clause" => {
+                    let mut specs = child.walk();
+                    for spec in child.named_children(&mut specs) {
+                        names.extend(
+                            spec.child_by_field_name("alias")
+                                .or_else(|| spec.child_by_field_name("name")),
+                        );
+                    }
+                }
+                "lexical_declaration" | "variable_declaration" => {
+                    let mut bindings = child.walk();
+                    for binding in child.named_children(&mut bindings) {
+                        if let Some(pattern) = binding.child_by_field_name("name") {
+                            names.extend(bound_names(pattern));
+                        }
+                    }
+                }
+                _ => names.extend(child.child_by_field_name("name")),
+            }
+        }
+    }
+    names
+        .into_iter()
+        .map(|name| String::from_utf8_lossy(&parsed.source[name.byte_range()]).into_owned())
+        .collect()
+}
+
 /// The stores of one ECMAScript file, sorted by name. `symbols_by_name`
 /// gives the position of each symbol by the start byte of its name. The
 /// function asks for it only in a file that imports `defineStore`.
@@ -71,6 +144,8 @@ pub fn stores(
         .iter()
         .filter(|binding| {
             binding.kind == ImportKind::Named
+                && binding.owner.is_none()
+                && binding.block.is_none()
                 && !binding.type_only
                 && binding.module_path == PINIA
                 && binding.imported_name.as_deref() == Some(DEFINE_STORE)
@@ -333,9 +408,56 @@ fn declarations<'tree>(
             _ => {}
         }
     }
-    // A function declaration can be rebound before its value escapes.
-    let mut pending = vec![body];
-    while let Some(node) = pending.pop() {
+    // A write inside a nested function can update a captured action. Exclude
+    // names bound by a nested parameter or a declaration in a nearer block.
+    let mut pending = vec![(body, false)];
+    let mut shadowed = HashSet::new();
+    let mut scopes: Vec<Vec<&str>> = Vec::new();
+    while let Some((node, leaving)) = pending.pop() {
+        if leaving {
+            if let Some(names) = scopes.pop() {
+                for name in names {
+                    shadowed.remove(name);
+                }
+            }
+            continue;
+        }
+        if node != body
+            && (FUNCTION_KINDS.contains(&node.kind()) || node.kind() == "statement_block")
+        {
+            let mut names = Vec::new();
+            for field in ["parameters", "parameter"] {
+                if let Some(pattern) = node.child_by_field_name(field) {
+                    names.extend(bound_names(pattern));
+                }
+            }
+            if node.kind() == "statement_block" {
+                let mut cursor = node.walk();
+                for declaration in node.named_children(&mut cursor) {
+                    match declaration.kind() {
+                        "lexical_declaration" | "variable_declaration" => {
+                            let mut inner = declaration.walk();
+                            for binding in declaration.named_children(&mut inner) {
+                                if let Some(pattern) = binding.child_by_field_name("name") {
+                                    names.extend(bound_names(pattern));
+                                }
+                            }
+                        }
+                        "function_declaration" | "class_declaration" => {
+                            names.extend(declaration.child_by_field_name("name"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let added: Vec<&str> = names
+                .into_iter()
+                .map(text)
+                .filter(|name| shadowed.insert(*name))
+                .collect();
+            scopes.push(added);
+            pending.push((node, true));
+        }
         let target = match node.kind() {
             "assignment_expression" | "augmented_assignment_expression" => {
                 node.child_by_field_name("left")
@@ -343,11 +465,15 @@ fn declarations<'tree>(
             "update_expression" => node.child_by_field_name("argument"),
             _ => None,
         };
-        if let Some(name) = target.filter(|node| node.kind() == "identifier") {
-            found.remove(text(name));
+        if let Some(pattern) = target {
+            for name in bound_names(pattern).into_iter().map(text) {
+                if !shadowed.contains(name) {
+                    found.remove(name);
+                }
+            }
         }
         let mut cursor = node.walk();
-        pending.extend(node.named_children(&mut cursor));
+        pending.extend(node.named_children(&mut cursor).map(|child| (child, false)));
     }
     found
 }

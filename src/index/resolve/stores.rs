@@ -42,10 +42,8 @@ impl<'a> Exports<'a, Option<StoreId>> for StoreExports<'_, 'a> {
         let mut named = Vec::new();
         if resolver.family(file) == Family::Ecma {
             let facts = &resolver.files[file];
-            for (position, symbol) in facts.symbols.iter().enumerate() {
-                if resolver.is_top_level((file, position)) {
-                    own.insert(symbol.name.as_str(), vec![None]);
-                }
+            for name in &facts.store_blockers {
+                own.insert(name.as_str(), vec![None]);
             }
             for (position, store) in facts.stores.iter().enumerate() {
                 let id = Some((file, position));
@@ -132,7 +130,7 @@ impl<'a> Resolver<'a> {
         {
             return Some((file, position));
         }
-        let binding = self.imports_named(file, name).next()?;
+        let binding = self.import_in_scope(file, name, chain, at)?;
         if binding.kind != ImportKind::Named || binding.type_only {
             return None;
         }
@@ -187,12 +185,14 @@ impl<'a> Resolver<'a> {
             return Outcome::none(Status::External);
         }
         let members = &self.files[store.0].stores[store.1].members;
-        members
+        let mut outcome = members
             .get(name)
             .and_then(|position| {
                 Outcome::of(Basis::ReceiverDeclaredType, vec![(store.0, *position)])
             })
-            .unwrap_or_else(|| Outcome::none(Status::Unresolved))
+            .unwrap_or_else(|| Outcome::none(Status::Unresolved));
+        outcome.store_member = true;
+        outcome
     }
 }
 
@@ -256,6 +256,54 @@ mod tests {
     }
 
     #[test]
+    fn a_renamed_action_can_be_passed_as_a_callback() {
+        use crate::index::resolve::testing::function_reference_rows;
+
+        let source = store_file();
+        let view = "import { useUsersStore } from './store'; function f() { const s = useUsersStore(); register(s.signOut); }";
+        let files = [("store.ts", source.as_str()), ("view.ts", view)];
+        let calls = function_reference_rows(&files, "view.ts");
+        assert!(calls.iter().any(|row| row.contains("store.ts#logout")));
+    }
+
+    #[test]
+    fn a_constant_shadows_an_exported_store() {
+        let stores = store_file();
+        let barrel = "export * from './stores'; export const useUsersStore = other();";
+        let view = "import { useUsersStore } from './barrel'; useUsersStore().logout();";
+        let files = [
+            ("stores.ts", stores.as_str()),
+            ("barrel.ts", barrel),
+            ("view.ts", view),
+        ];
+        let calls = rows(&files, "view.ts");
+        assert!(calls.iter().any(|row| row.contains(".logout")));
+        assert!(!calls.iter().any(|row| row.contains("ReceiverDeclaredType")));
+    }
+
+    #[test]
+    fn each_function_sees_its_own_store_import() {
+        let stores = store_file();
+        let view = "function a() { const {useUsersStore} = require('./a'); useUsersStore().logout(); }\nfunction b() { const {useUsersStore} = require('./b'); useUsersStore().logout(); }";
+        let files = [
+            ("a.ts", stores.as_str()),
+            ("b.ts", stores.as_str()),
+            ("view.ts", view),
+        ];
+        let calls = rows(&files, "view.ts");
+        assert!(calls.iter().any(|row| row.contains("a.ts#logout")));
+        assert!(calls.iter().any(|row| row.contains("b.ts#logout")));
+    }
+
+    #[test]
+    fn writing_a_nested_parameter_does_not_replace_the_action() {
+        let source = "import {defineStore} from 'pinia'; export const useS = defineStore('s', () => { function save() {} function f(save) { save = other; } return {save}; });";
+        let view = "import { useS } from './store'; useS().save();";
+        let calls = rows(&[("store.ts", source), ("view.ts", view)], "view.ts");
+        assert!(calls.iter().any(|row| row.contains("store.ts#save")));
+    }
+
+    #[test]
     fn private_factories_do_not_escape_their_module() {
         let source = "import { defineStore } from 'pinia'; const useS = defineStore('s', {actions: {save() {}}});";
         let view = "import { useS } from './store'; useS().save();";
@@ -303,6 +351,7 @@ mod tests {
     #[test]
     fn mutable_factories_and_replaced_members_do_not_give_store_edges() {
         for declaration in [
+            "const useS = defineStore('s', () => { function save() {} [save] = [other]; return {save}; });",
             "let useS = defineStore('s', {actions: {save() {}}});",
             "const useS = defineStore('s', {actions: {save() {}}, actions: other});",
             "const useS = defineStore('s', () => { function save() {} save = other; return {save}; });",

@@ -85,6 +85,8 @@ struct Outcome {
     candidates: Vec<Id>,
     /// The definitions that a later definition with the same name replaces.
     superseded: Vec<Id>,
+    /// An explicit store key can differ from the declared function name.
+    store_member: bool,
 }
 
 impl Outcome {
@@ -94,6 +96,7 @@ impl Outcome {
             basis: None,
             candidates: Vec::new(),
             superseded: Vec::new(),
+            store_member: false,
         }
     }
 
@@ -111,6 +114,7 @@ impl Outcome {
             basis: Some(basis),
             candidates,
             superseded: Vec::new(),
+            store_member: false,
         })
     }
 
@@ -126,6 +130,7 @@ impl Outcome {
             basis: Some(basis),
             candidates,
             superseded: Vec::new(),
+            store_member: false,
         }
     }
 }
@@ -5405,7 +5410,9 @@ impl<'a> Resolver<'a> {
             let symbol = self.symbol(*id);
             matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method)
                 // A member of a function value, as `handler.name` is, is not the function.
-                && (reference.receiver.is_none() || symbol.name == reference.name)
+                && (reference.receiver.is_none()
+                    || outcome.store_member
+                    || symbol.name == reference.name)
         };
         if outcome.candidates.is_empty() || !outcome.candidates.iter().all(is_function) {
             return Outcome::none(Status::Unresolved);
@@ -5942,6 +5949,9 @@ fn drop_values_that_name_no_function(files: &mut [FileSymbols]) {
         // name of an import of such a name.
         let mut functions: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for facts in files.iter() {
+            for store in &facts.stores {
+                functions.extend(store.members.keys().map(String::as_str));
+            }
             for (symbol, link) in facts.symbols.iter().zip(&facts.link_facts) {
                 if matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method) {
                     functions.insert(symbol.name.as_str());

@@ -174,14 +174,16 @@ impl Pairs {
     }
 }
 
-/// The rarest half of the lines, rounded up.
+/// A match needs more than half of the original lines. Even if all lines
+/// outside the prefix match, one line in this prefix must also match.
 fn rarest<'a>(
     lines: &[(&'a str, usize)],
+    original: usize,
     frequency: &HashMap<(&str, usize), usize>,
 ) -> Vec<(&'a str, usize)> {
     let mut ordered = lines.to_vec();
     ordered.sort_unstable_by_key(|line| (frequency[line], *line));
-    ordered.truncate(lines.len() - lines.len() / 2);
+    ordered.truncate(lines.len() - original / 2);
     ordered
 }
 
@@ -225,15 +227,15 @@ fn pair_similar(old: &[Unit], new: &[Unit], pairs: &mut Pairs, places: [Place; 4
     // Within each posting list the lengths increase, so skip functions
     // that cannot possibly share a majority with the query.
     let mut index: HashMap<(&str, usize), Vec<usize>> = HashMap::new();
-    for (group, ((_, lines), _)) in groups.iter().enumerate() {
-        for line in rarest(lines, &frequency) {
+    for (group, ((length, lines), _)) in groups.iter().enumerate() {
+        for line in rarest(lines, *length, &frequency) {
             index.entry(line).or_default().push(group);
         }
     }
     let mut scores = BTreeMap::new();
     for (position, lines) in new_lines {
         let mut candidates = Vec::new();
-        for line in rarest(&lines, &frequency) {
+        for line in rarest(&lines, lines.len(), &frequency) {
             let Some(ids) = index.get(&line) else {
                 continue;
             };
@@ -332,6 +334,27 @@ mod tests {
             unit("z", "renamed", "one\ntwo\nnew4"),
         ];
         assert_eq!(pair(&old, &new), [Some(3), Some(1), Some(0), Some(2)]);
+    }
+
+    #[test]
+    #[ignore = "timing: run in release"]
+    fn timing_moves_with_one_distinct_retained_line_scale_linearly() {
+        use crate::index::timing::{assert_scales_linearly, Stopwatch};
+
+        assert_scales_linearly("distinct moves", 4_000, |size| {
+            let mut old = Vec::new();
+            let mut new = Vec::new();
+            for i in 0..size {
+                let kept = format!("a\nb\nc\nkeep_{i}");
+                old.push(unit("old", "run", &format!("{kept}\ndrop_{i}\nlost_{i}")));
+                new.push(unit("new", "run", &kept));
+            }
+            let start = Stopwatch::start();
+            let result = pair(&old, &new);
+            let elapsed = start.elapsed();
+            assert!(result.iter().copied().eq((0..size).map(Some)));
+            elapsed
+        });
     }
 
     #[test]

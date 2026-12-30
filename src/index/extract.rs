@@ -2493,6 +2493,8 @@ pub struct FileSymbols {
     pub rebound: BTreeSet<String>,
     /// The Pinia stores at the top level of the file, sorted by name.
     pub stores: Vec<super::stores::Store>,
+    /// Explicit exports that take precedence over wildcard store exports.
+    pub store_blockers: Vec<String>,
     /// The facts that the class metrics use.
     pub members: MemberFacts,
     /// The body of each Python class, in the order of the symbols.
@@ -3256,10 +3258,19 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
         .map(|(position, (draft, _))| (draft.node.id(), position))
         .collect();
     let position_of = |owner: Option<usize>| owner.and_then(|id| positions.get(&id).copied());
+    for (binding, owner) in imports.iter_mut().zip(import_owners) {
+        let is_global = binding
+            .local_name
+            .as_deref()
+            .is_some_and(|name| extractor.global_names.contains(&(owner, name)));
+        binding.owner = position_of(owner.filter(|_| !is_global));
+    }
+    let mut store_blockers = Vec::new();
     let stores = if matches!(
         parsed.language,
         Language::JavaScript | Language::Jsx | Language::TypeScript | Language::Tsx
     ) {
+        store_blockers = super::stores::explicit_exports(parsed, &imports);
         let symbols_by_name = || {
             found
                 .iter()
@@ -3271,13 +3282,6 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
     } else {
         Vec::new()
     };
-    for (binding, owner) in imports.iter_mut().zip(import_owners) {
-        let is_global = binding
-            .local_name
-            .as_deref()
-            .is_some_and(|name| extractor.global_names.contains(&(owner, name)));
-        binding.owner = position_of(owner.filter(|_| !is_global));
-    }
     let (writes, declared): (Vec<RawLocal>, Vec<RawLocal>) = extractor
         .locals
         .into_iter()
@@ -3737,6 +3741,7 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
         path_targets: BTreeMap::new(),
         rebound: rebound_names(parsed),
         stores,
+        store_blockers,
         python_classes,
         attribute_writes,
         members: member_facts,
