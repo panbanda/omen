@@ -886,10 +886,12 @@ impl<'a> Resolver<'a> {
                 }
                 for &position in positions {
                     let owner = facts.imports[position].owner;
-                    let scope = scopes.entry((name, owner)).or_insert_with(|| ScopedImports {
-                        positions: Vec::new(),
-                        blocks: None,
-                    });
+                    let scope = scopes
+                        .entry((name, owner))
+                        .or_insert_with(|| ScopedImports {
+                            positions: Vec::new(),
+                            blocks: None,
+                        });
                     scope.positions.push(position);
                 }
             }
@@ -1079,7 +1081,10 @@ impl<'a> Resolver<'a> {
                     .iter()
                     .map(|&position| &imports[position])
                     .filter(|binding| {
-                        binding.block.as_ref().is_none_or(|block| block.contains(&at))
+                        binding
+                            .block
+                            .as_ref()
+                            .is_none_or(|block| block.contains(&at))
                     })
                     .min_by_key(|binding| binding.block.as_ref().map_or(usize::MAX, |b| b.len()))
             });
