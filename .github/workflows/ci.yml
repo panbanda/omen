@@ -43,11 +43,39 @@ jobs:
       - name: Build release
         run: cargo build --release
 
+  # The binary built on ubuntu-latest can require a newer glibc than
+  # the runtime image. Test the same target and linker used for releases.
+  docker:
+    name: Docker runtime
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - name: Cache cargo registry and build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Install the linker for an old C library
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install cargo-zigbuild==0.25.1 ziglang==0.17.1
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+
+      - name: Build the Linux release binary
+        run: cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.28
+
       - name: Test the runtime image
-        if: runner.os == 'Linux'
         run: |
           context=$(mktemp -d)
-          cp Dockerfile target/release/omen "$context/"
+          cp Dockerfile target/x86_64-unknown-linux-gnu/release/omen "$context/"
           docker build -t omen-ci "$context"
           docker run --rm omen-ci --version
           docker run --rm --entrypoint git omen-ci --version
