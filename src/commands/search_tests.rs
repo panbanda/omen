@@ -137,7 +137,7 @@ fn test_an_included_project_gets_its_index_from_the_query() {
     assert_eq!(files(&query()), ["[other] a.py"]);
 
     // An index that an older version of omen made is built again.
-    rusqlite::Connection::open(index_path(&other))
+    rusqlite::Connection::open(other.join(".omen/search.db"))
         .expect("open")
         .execute_batch(
             "UPDATE meta SET value = '1' WHERE key = 'index_version'; DELETE FROM symbols",

@@ -36,6 +36,7 @@ const PATTERN_KINDS: &[&str] = &[
     CATCH_DECLARATION,
     VARIABLE_DESIGNATION,
 ];
+const CONVERSION_OPERATOR_DECLARATION: &str = "conversion_operator_declaration";
 const CONSTRUCTOR_INITIALIZER: &str = "constructor_initializer";
 const IDENTIFIER: &str = "identifier";
 const IMPLICIT_OBJECT_CREATION_EXPRESSION: &str = "implicit_object_creation_expression";
@@ -323,7 +324,7 @@ impl LanguageSpec for CSharp {
             ANONYMOUS_METHOD_EXPRESSION,
             "constructor_declaration",
             "operator_declaration",
-            "conversion_operator_declaration",
+            CONVERSION_OPERATOR_DECLARATION,
         ]
     }
 
@@ -560,6 +561,27 @@ impl LanguageSpec for CSharp {
             GENERIC_NAME,
             STRUCT_KEYWORD,
         ]
+    }
+
+    fn conversion_kinds(&self) -> Vec<&'static str> {
+        vec![CONVERSION_OPERATOR_DECLARATION]
+    }
+
+    fn converted_types(&self, node: Node<'_>, context: &Context<'_, '_>) -> Vec<String> {
+        let mut cursor = node.walk();
+        let mut children = node.children(&mut cursor);
+        if !children.any(|child| child.kind() == "implicit") {
+            return Vec::new();
+        }
+        let parameter = node
+            .child_by_field_name("parameters")
+            .and_then(|parameters| parameters.named_child(0))
+            .and_then(|parameter| parameter.child_by_field_name("type"));
+        [node.child_by_field_name("type"), parameter]
+            .into_iter()
+            .flatten()
+            .map(|converted| split_type(&context.text(converted)).1)
+            .collect()
     }
 
     fn comment_kinds(&self) -> &'static [&'static str] {

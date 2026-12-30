@@ -181,13 +181,27 @@ pub fn fixture_repository() -> TempDir {
 }
 
 pub fn omen(repository: &Path) -> Command {
+    omen_as(repository, "json")
+}
+
+pub fn omen_as(repository: &Path, format: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_omen"));
     command
         .arg("-p")
         .arg(repository)
-        .args(["-f", "json"])
+        .args(["-f", format])
         .current_dir(repository);
     command
+}
+
+/// Calls one tool in a new `omen mcp` process and returns its envelope, or its error.
+pub fn mcp_call(repository: &Path, tool: &str, arguments: Value) -> Value {
+    let call = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": tool, "arguments": arguments}});
+    let response = mcp_responses(repository, &[call]).remove(0);
+    let text = response["result"]["content"][0]["text"].as_str();
+    let text = text.unwrap_or_else(|| panic!("no text in {response}"));
+    serde_json::from_str(text).expect("the envelope is JSON")
 }
 
 pub fn cli_json(repository: &Path, arguments: &[&str]) -> Value {

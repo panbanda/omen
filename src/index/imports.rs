@@ -1812,6 +1812,16 @@ pub fn resolve_imports(files: &mut [FileSymbols], manifests: &Manifests) {
                         [Some(qualifier), module]
                     })
                     .flatten()
+                    // An import can name a module or an item of a module.
+                    .chain(
+                        file.imports
+                            .iter()
+                            .filter(|binding| {
+                                file.language == Language::Rust
+                                    && binding.kind != ImportKind::ModuleDeclaration
+                            })
+                            .map(|binding| binding.module_path.as_str()),
+                    )
                     .collect();
                 // A declared type can have a path, as `shapes::Circle` has.
                 if file.language == Language::Rust {

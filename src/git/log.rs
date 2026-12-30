@@ -1056,9 +1056,7 @@ pub(crate) fn directory_tree<'repo>(
         .map_err(|e| Error::git(format!("Invalid ref '{reference}': {e}")))?
         .object()
         .map_err(|e| Error::git(format!("{e}")))?
-        .peel_to_commit()
-        .map_err(|e| Error::git(format!("{e}")))?
-        .tree()
+        .peel_to_tree()
         .map_err(|e| Error::git(format!("{e}")))?;
     if prefix.as_os_str().is_empty() {
         return Ok(Some(tree));

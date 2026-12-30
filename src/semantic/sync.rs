@@ -29,6 +29,7 @@ struct ParsedFile {
     symbols: Vec<CachedSymbol>,
     /// The module declarations of a Rust file.
     modules: Vec<ModuleDeclaration>,
+    syntax_error: bool,
 }
 
 /// The work that an update of an index has to do.
@@ -66,7 +67,16 @@ impl<'a> SyncManager<'a> {
         root_path: &Path,
         notice: &mut dyn FnMut(PendingWork),
     ) -> Result<SyncStats> {
-        let stats = self.update(file_set, root_path, notice)?;
+        let stats = self.update(file_set, root_path, false, notice)?;
+        self.cache.record_index_run()?;
+        Ok(stats)
+    }
+
+    /// Reads each file again and replaces the full index in one transaction.
+    /// A search of a different process sees the old index or the new index,
+    /// and never a part of one.
+    pub(crate) fn rebuild(&self, file_set: &FileSet, root_path: &Path) -> Result<SyncStats> {
+        let stats = self.update(file_set, root_path, true, &mut |_| {})?;
         self.cache.record_index_run()?;
         Ok(stats)
     }
@@ -75,6 +85,7 @@ impl<'a> SyncManager<'a> {
         &self,
         file_set: &FileSet,
         root_path: &Path,
+        rebuild: bool,
         notice: &mut dyn FnMut(PendingWork),
     ) -> Result<SyncStats> {
         let mut stats = SyncStats::default();
@@ -84,7 +95,11 @@ impl<'a> SyncManager<'a> {
         stats.checked = current_files.len();
 
         // Get indexed files
-        let indexed_files = self.cache.file_hashes()?;
+        let indexed_files = if rebuild {
+            HashMap::new()
+        } else {
+            self.cache.file_hashes()?
+        };
 
         // Find files to remove (deleted or moved)
         let removed: Vec<&String> = indexed_files
@@ -108,7 +123,7 @@ impl<'a> SyncManager<'a> {
         // the cache in each run.
         files_to_index.sort();
 
-        if removed.is_empty() && files_to_index.is_empty() {
+        if !rebuild && removed.is_empty() && files_to_index.is_empty() {
             return Ok(stats);
         }
         notice(PendingWork {
@@ -159,7 +174,10 @@ impl<'a> SyncManager<'a> {
             .map(|file| file.symbols.len())
             .sum();
         let write_bar = bar_of(chunk_count, "Writing", "to cache...");
-        let transaction = self.cache.transaction()?;
+        let transaction = self.cache.write_transaction()?;
+        if rebuild {
+            transaction.clear()?;
+        }
         for path in &removed {
             transaction.remove_file(path)?;
         }
@@ -181,7 +199,12 @@ impl<'a> SyncManager<'a> {
                     bar.inc(1);
                 }
             }
-            transaction.record_file_indexed(&file.rel_path, &file.file_hash, &file.modules)?;
+            transaction.record_file_indexed(
+                &file.rel_path,
+                &file.file_hash,
+                &file.modules,
+                file.syntax_error,
+            )?;
             stats.indexed += 1;
         }
         transaction.commit()?;
@@ -282,6 +305,7 @@ fn parse_file(path: &Path, root_path: &Path) -> Result<ParsedFile> {
 
     Ok(ParsedFile {
         modules: module_declarations(&facts),
+        syntax_error: facts.syntax_error,
         rel_path,
         file_hash,
         symbols,

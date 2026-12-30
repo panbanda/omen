@@ -161,15 +161,9 @@ impl IncrementalMutation {
 
     /// Find the git root directory from a given path.
     fn find_git_root(&self, path: &Path) -> Option<PathBuf> {
-        let mut current = path.to_path_buf();
-        loop {
-            if current.join(".git").exists() {
-                return Some(current);
-            }
-            if !current.pop() {
-                return None;
-            }
-        }
+        crate::git::GitRepo::open(path)
+            .ok()
+            .map(|repo| repo.root().to_path_buf())
     }
 }
 

@@ -1043,3 +1043,116 @@ fn test_rust_type_with_many_traits_finds_the_member_of_each_trait() {
         ["14 base -> A.java#Base.base", "15 runI3 -> A.java#I3.runI3"]
     );
 }
+
+#[test]
+fn regression_cpp_nested_namespaces() {
+    let files = [
+        ("a.cpp", "namespace x { static int f(int v){return v;} namespace detail { namespace { int k(int v){return v;} } int g(int v){ return f(v)+k(v); } } }"),
+        ("b.cpp", "namespace y { namespace detail { int f(int v){return v+1;} int k(int v){return v+1;} } }"),
+    ];
+    assert_eq!(
+        edges(&files, "a.cpp"),
+        ["1 f -> a.cpp#x.f", "1 k -> a.cpp#x.detail.k"]
+    );
+}
+
+#[test]
+fn regression_cpp_base_scope() {
+    for (prefix, base, target) in [
+        ("namespace o { struct Base {int bm();};", "::Base", "Base"),
+        ("namespace o { using Base = q::Base;", "Base", "q.Base"),
+        ("namespace o { using q::Base;", "Base", "q.Base"),
+        (
+            "struct Outer { struct Base {int bm();}; }; struct Child : Outer {",
+            "Base",
+            "Outer.Base",
+        ),
+    ] {
+        let source = format!("struct Base{{int bm();}}; namespace q{{struct Base{{int bm();}};}} {prefix} struct D : {base} {{ int a(){{return bm();}} }}; }};");
+        assert_eq!(
+            edges(&[("a.cpp", &source)], "a.cpp"),
+            [format!("1 bm -> a.cpp#{target}.bm")],
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn regression_incompatible_overloads() {
+    for (file,source) in [
+        ("A.java", "class Marker {} class Base { void log(String s){} } class Sub extends Base { void log(Marker m){} void log(Marker m, Object... rest){} void run(String s){ log(s); log(\"x\"); } }"),
+        ("A.cs", "interface Marker {} class Base { public void log(string s){} } class Sub : Base { void log(Marker m){} void log(Marker m, params object[] rest){} void run(string s){ log(s); log(\"x\"); } }")
+    ] {
+        assert_eq!(edges(&[(file,source)],file), vec![format!("1 log -> {file}#Base.log");2]);
+    }
+}
+
+#[test]
+fn regression_cpp_inherited_definition() {
+    let files = [
+        ("a.hpp", "namespace a { struct Base{int v();}; struct S:Base{int g();}; } namespace b { struct Base{int v();}; struct D:Base{int go();}; }"),
+        ("a.cpp", "#include \"a.hpp\"\nnamespace a { int Base::v(){return 1;} int S::g(){return v();} } namespace b { int Base::v(){return 2;} int D::go(){return v();} }"),
+    ];
+    assert_eq!(
+        edges(&files, "a.cpp"),
+        ["2 v -> a.cpp#a.Base.v", "2 v -> a.cpp#b.Base.v"]
+    );
+}
+
+#[test]
+fn regression_partial_base_fields() {
+    let source = "namespace R; public partial class Form { protected Bor bor = new Bor(); } public partial class Form { public void Show(){} } public class Bor { public int Get() => 1; } public class Main : Form { void Click(){ bor.Get(); } }";
+    let calls = edges(&[("A.cs", source)], "A.cs");
+    assert!(
+        calls.iter().any(|s| s.ends_with(" -> A.cs#Bor.Get")),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn regression_cpp_dependent_base() {
+    let source = "struct Base{int bm(){return 1;}}; struct Real{int bm(){return 2;}}; template<class Base> struct Mix : Base { int a(){ return this->bm(); } };";
+    let calls = edges(&[("a.cpp", source)], "a.cpp");
+    assert_eq!(calls.len(), 1);
+    assert!(!calls[0].contains(" -> "), "{calls:?}");
+}
+
+#[test]
+fn regression_java_empty_varargs() {
+    let source = "class A { void f(String s, Annotation... a){} void f(String s, Serializable x, Annotation... a){} void f(Class<?> c){} void run(String s){f(s);} }";
+    assert_eq!(
+        edges(&[("A.java", source)], "A.java"),
+        ["1 f -> A.java#A.f"]
+    );
+}
+
+#[test]
+fn regression_rust_unknown_associated_function() {
+    let files = [
+        (
+            "lib.rs",
+            "use security_framework::policy::SecPolicy; fn run(){ SecPolicy::create_ssl(); }",
+        ),
+        ("tests/helpers.rs", "fn create_ssl() {}"),
+    ];
+    let calls = edges(&files, "lib.rs");
+    assert_eq!(calls.len(), 1);
+    assert!(!calls[0].contains(" -> "), "{calls:?}");
+}
+
+#[test]
+fn regression_rust_unknown_item_is_not_its_module() {
+    let files = [
+        (
+            "src/lib.rs",
+            "mod policy; use crate::policy::SecPolicy; pub fn run() {SecPolicy::create_ssl();}",
+        ),
+        (
+            "src/policy.rs",
+            "make_type!(SecPolicy); #[test] fn create_ssl() {}",
+        ),
+    ];
+    let calls = edges(&files, "src/lib.rs");
+    assert_eq!(calls.len(), 1);
+    assert!(!calls[0].contains(" -> "), "{calls:?}");
+}

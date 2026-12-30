@@ -121,6 +121,9 @@ pub enum Command {
     /// Detect incomplete/placeholder implementations (todo!(), NotImplementedError, empty bodies)
     Stubs(StubsArgs),
 
+    /// Find tests that cannot fail on a wrong result, and tests that the source disables
+    WeakTests(WeakTestsArgs),
+
     /// Find dead/unreachable code
     #[command(alias = "dc")]
     Deadcode(DeadcodeArgs),
@@ -370,6 +373,16 @@ pub struct DiffArgs {
     #[arg(short, long)]
     pub target: Option<String>,
 
+    /// Compare with the working tree and not with HEAD: the staged changes, the changes
+    /// without a stage, and the files that git does not track and does not ignore
+    #[arg(long)]
+    pub worktree: bool,
+
+    /// Coverage report of a test run: LCOV, llvm-cov JSON, Istanbul JSON, coverage.py JSON, or a
+    /// Go cover profile. The JSON and the comment then have the changed lines that no test ran
+    #[arg(long, value_name = "FILE")]
+    pub coverage: Option<PathBuf>,
+
     /// Byte budget of the Markdown comment (0 = unlimited)
     #[arg(long, default_value_t = crate::changeset::markdown::DEFAULT_MAX_BYTES)]
     pub max_bytes: usize,
@@ -381,6 +394,13 @@ pub struct DiffArgs {
     /// Cap of the direct callers of each symbol in the JSON (0 = unlimited)
     #[arg(long, default_value_t = crate::commands::diff::DEFAULT_MAX_CALLERS)]
     pub max_callers: usize,
+
+    #[command(flatten)]
+    pub gate: GateArgs,
+
+    /// With `--gate`: count only this kind of new problem. Repeat the flag for more kinds
+    #[arg(long, value_enum, value_name = "KIND", action = clap::ArgAction::Append)]
+    pub gate_kind: Vec<crate::config::GateKind>,
 
     // `diff` has no file set to filter, so it takes only the pagination flags
     // and not the full `AnalyzerArgs`.
@@ -403,6 +423,11 @@ pub struct ComplexityArgs {
     /// Maximum cognitive complexity (default: from config or 30)
     #[arg(long)]
     pub max_cognitive: Option<u32>,
+
+    /// Coverage report of a test run: LCOV, llvm-cov JSON, Istanbul JSON, coverage.py JSON, or a
+    /// Go cover profile. Each function then has its executable lines and its covered lines
+    #[arg(long, value_name = "FILE")]
+    pub coverage: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -416,6 +441,20 @@ pub struct StubsArgs {
     /// Minimum severity that counts toward the gate (warn/error)
     #[arg(long, value_enum, default_value = "low")]
     pub gate_severity: GateSeverity,
+}
+
+#[derive(Args)]
+pub struct WeakTestsArgs {
+    #[command(flatten)]
+    pub common: AnalyzerArgs,
+
+    #[command(flatten)]
+    pub gate: GateArgs,
+
+    /// A kind that the gate counts. Repeat the flag for more kinds
+    /// (default: the `gate_kinds` value of the configuration, or each kind)
+    #[arg(long = "gate-kind", value_enum, value_name = "KIND", action = clap::ArgAction::Append)]
+    pub gate_kinds: Vec<crate::analyzers::weak_tests::Kind>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
@@ -514,6 +553,11 @@ pub struct TemporalArgs {
     /// Time period to analyze (e.g., 30d, 3m, 1y, all). The default is 30d.
     #[arg(long, value_parser = parse_window)]
     pub since: Option<String>,
+
+    /// List only the hidden couplings: the pairs with the dependency `none` and
+    /// without a test file. The summary is for all the couplings.
+    #[arg(long)]
+    pub hidden_only: bool,
 }
 
 #[derive(Args)]
@@ -819,7 +863,7 @@ pub struct MutationArgs {
     pub dry_run: bool,
 
     /// Coverage report. Only a mutant on a line that ran is tested. The formats
-    /// are llvm-cov JSON, Istanbul JSON, coverage.py JSON, and a Go cover profile
+    /// are LCOV, llvm-cov JSON, Istanbul JSON, coverage.py JSON, and a Go cover profile
     #[arg(long, value_name = "FILE")]
     pub coverage: Option<PathBuf>,
 

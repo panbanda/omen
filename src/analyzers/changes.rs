@@ -67,7 +67,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::core::{percentile, AnalysisContext, Analyzer as AnalyzerTrait, Result, RowFilter};
-use crate::git::{Blamer, FileChurnEntry, GitRepo};
+use crate::git::{Blamer, FileChurnEntry, GitRepo, Range};
 
 /// Weights for change-level defect prediction features.
 ///
@@ -1556,6 +1556,9 @@ pub struct DiffResult {
     pub source_branch: String,
     pub target_branch: String,
     pub merge_base: String,
+    /// The head is the working tree.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worktree: bool,
     pub score: f64,
     pub level: RiskLevel,
     pub lines_added: i32,
@@ -1574,26 +1577,33 @@ impl Analyzer {
     /// `repo_path` is a repository or a directory in one. The risk is that of
     /// the commits and the files that change the directory.
     pub fn analyze_diff(&self, repo_path: &Path, target: Option<&str>) -> Result<DiffResult> {
-        // Get current branch name
+        self.analyze_range(&Range::new(repo_path, target, false)?)
+    }
+
+    /// Analyze the changes of a range. With the working tree as the head, the
+    /// changes without a commit are a part of the lines and of the files, and
+    /// not of the commits.
+    pub fn analyze_range(&self, range: &Range) -> Result<DiffResult> {
+        let repo_path = range.directory();
         let source_branch = get_current_branch(repo_path)?;
+        let merge_base = range.base.clone();
 
-        // Auto-detect target if not specified
-        let target_branch = match target {
-            Some(t) => t.to_string(),
-            None => detect_default_branch(repo_path)?,
-        };
-
-        // Find merge-base
-        let merge_base = get_merge_base(repo_path, &target_branch, "HEAD")?;
-
-        // Get diff stats
-        let (lines_added, lines_deleted, files_modified) = get_diff_stats(repo_path, &merge_base)?;
+        let changes = range.file_changes()?;
+        let lines_added: i32 = changes.iter().map(|change| change.additions as i32).sum();
+        let lines_deleted: i32 = changes.iter().map(|change| change.deletions as i32).sum();
+        let files_modified = changes.len() as i32;
 
         // Count commits between merge-base and HEAD
         let commit_count = get_commit_count(repo_path, &merge_base)?;
 
         // Get lines per file for entropy calculation
-        let lines_per_file = get_lines_per_file(repo_path, &merge_base)?;
+        let lines_per_file: HashMap<String, i32> = changes
+            .iter()
+            .map(|change| {
+                let lines = change.additions as i32 + change.deletions as i32;
+                (change.path.to_string_lossy().to_string(), lines)
+            })
+            .collect();
         let entropy = calculate_entropy(&lines_per_file);
 
         // Compute file-level risk signals for the diff's files
@@ -1639,7 +1649,7 @@ impl Analyzer {
             entropy,
             unique_changes: commit_count,
             num_developers: developers_before(&repo, &merge_base, &history)?,
-            author_experience: experience_before(&repo, &merge_base)?,
+            author_experience: experience_before(&repo, &merge_base, uncommitted_author(range))?,
             is_fix: false,
             is_automated: false,
             ..Default::default()
@@ -1676,8 +1686,9 @@ impl Analyzer {
         Ok(DiffResult {
             generated_at: Timestamp::now(),
             source_branch,
-            target_branch,
+            target_branch: range.target.clone(),
             merge_base,
+            worktree: range.is_worktree(),
             score,
             level,
             lines_added,
@@ -1712,57 +1723,9 @@ fn get_current_branch(repo_path: &Path) -> Result<String> {
     repo.current_branch()
 }
 
-pub(crate) fn detect_default_branch(repo_path: &Path) -> Result<String> {
-    let repo = GitRepo::open(repo_path)?;
-    // Try main first
-    for branch in ["main", "master", "origin/main", "origin/master"] {
-        if repo.ref_exists(branch) {
-            return Ok(branch.to_string());
-        }
-    }
-
-    Err(crate::core::Error::git(
-        "Could not detect default branch (main/master)",
-    ))
-}
-
-fn get_merge_base(repo_path: &Path, ref1: &str, ref2: &str) -> Result<String> {
-    let repo = GitRepo::open(repo_path)?;
-    repo.merge_base(ref1, ref2)
-}
-
-fn get_diff_stats(repo_path: &Path, merge_base: &str) -> Result<(i32, i32, i32)> {
-    let repo = GitRepo::open(repo_path)?;
-    let changes = repo.diff_stats(merge_base, "HEAD")?;
-
-    let mut added = 0i32;
-    let mut deleted = 0i32;
-
-    for change in &changes {
-        added += change.additions as i32;
-        deleted += change.deletions as i32;
-    }
-
-    Ok((added, deleted, changes.len() as i32))
-}
-
 fn get_commit_count(repo_path: &Path, merge_base: &str) -> Result<i32> {
     let repo = GitRepo::open(repo_path)?;
     repo.commit_count(merge_base, "HEAD")
-}
-
-fn get_lines_per_file(repo_path: &Path, merge_base: &str) -> Result<HashMap<String, i32>> {
-    let repo = GitRepo::open(repo_path)?;
-    let changes = repo.diff_stats(merge_base, "HEAD")?;
-
-    let mut result = HashMap::new();
-    for change in changes {
-        let path_str = change.path.to_string_lossy().to_string();
-        let lines = change.additions as i32 + change.deletions as i32;
-        result.insert(path_str, lines);
-    }
-
-    Ok(result)
 }
 
 /// The number of people who changed the files before the branch.
@@ -1786,14 +1749,32 @@ fn developers_before(
 
 /// The number of commits before the branch of its author. A branch of more
 /// than one author has the value of the author with the fewest commits.
-fn experience_before(repo: &GitRepo, merge_base: &str) -> Result<i32> {
+fn experience_before(repo: &GitRepo, merge_base: &str, uncommitted: Option<String>) -> Result<i32> {
     let before = repo.commits_by_author(merge_base)?;
     let branch = repo.commits_by_author(&format!("{merge_base}..HEAD"))?;
     Ok(branch
         .keys()
+        .chain(&uncommitted)
         .map(|author| before.get(author).copied().unwrap_or(0))
         .min()
         .unwrap_or(0))
+}
+
+/// The author that git gives to a commit of the working tree. `None` for a
+/// range without a change in the working tree, and when git knows no author.
+fn uncommitted_author(range: &Range) -> Option<String> {
+    if !range.has_uncommitted_changes().unwrap_or(false) {
+        return None;
+    }
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(range.directory())
+        .args(["var", "GIT_AUTHOR_IDENT"])
+        .output()
+        .ok()?;
+    let identity = String::from_utf8_lossy(&output.stdout);
+    let (name, _) = identity.split_once(" <")?;
+    output.status.success().then(|| name.to_string())
 }
 
 fn generate_diff_recommendations(

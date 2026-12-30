@@ -5,19 +5,23 @@ use std::path::PathBuf;
 
 use serde_json::{json, Value};
 
-use super::analyzers::{analyze, run_and_tell};
+use super::analyzers::analyze;
+use super::coverage::measure_functions;
 use super::gate::{gate_dispatch, resolve_gate_mode, warn_limits_without_gate};
 use super::not_analyzed::nothing_measured;
-use super::scope::Scope;
+use super::scope::{inputs, Scope};
 use crate::analyzers::complexity::Analyzer;
 use crate::cli::GateMode;
 use crate::config::Config;
-use crate::core::Result;
-use crate::output::Format;
+use crate::core::{FilesystemSource, Result};
+use crate::output::{format_with_limits, Format};
+use crate::test_coverage::Coverage;
 
 pub struct ComplexityRequest {
     pub scope: Scope,
     pub gate: Option<GateMode>,
+    /// The coverage report of a test run.
+    pub coverage: Option<PathBuf>,
     pub max_cyclomatic: Option<u32>,
     pub max_cognitive: Option<u32>,
 }
@@ -31,23 +35,40 @@ pub fn run(
     format: Format,
     out: &mut dyn Write,
 ) -> Result<()> {
-    let (result, not_analyzed) = if matches!(format, Format::Sarif) {
-        let (result, report, not_analyzed) =
-            analyze(path, config, Some(&request.scope), Analyzer::default())?;
-        let (max_cyclomatic, max_cognitive) = limits(config, request);
-        let mut out = out;
-        format.format_value(&findings(&report, max_cyclomatic, max_cognitive), &mut out)?;
-        (result, not_analyzed)
-    } else {
-        run_and_tell(
-            path,
-            config,
-            format,
-            Some(&request.scope),
-            Analyzer::default(),
-            out,
-        )?
+    // An incorrect coverage report is an error before the analysis.
+    let measure = match &request.coverage {
+        Some(report) => {
+            let inputs = inputs(path, config, &request.scope)?;
+            let coverage = Coverage::read(report, path, inputs.files.files())?;
+            Some((coverage, inputs.source))
+        }
+        None => None,
     };
+    let (result, mut report, not_analyzed) =
+        analyze(path, config, Some(&request.scope), Analyzer::default())?;
+    if let Some((coverage, source)) = &measure {
+        let state = match source {
+            Some(commit) => measure_functions(&mut report, coverage, commit.as_ref(), None)?,
+            None => {
+                let disk = FilesystemSource::new(path);
+                measure_functions(&mut report, coverage, &disk, Some(path))?
+            }
+        };
+        for sentence in state.sentences() {
+            eprintln!("Note: {sentence}");
+        }
+    }
+    let mut out = out;
+    if matches!(format, Format::Sarif) {
+        if measure.is_some() {
+            eprintln!("Note: the SARIF format does not have the coverage.");
+        }
+        let (max_cyclomatic, max_cognitive) = limits(config, request);
+        format.format_value(&findings(&report, max_cyclomatic, max_cognitive), &mut out)?;
+    } else {
+        let (top, offset) = (request.scope.top, request.scope.offset);
+        format_with_limits(report, format, top, offset, &mut out)?;
+    }
     let gate = resolve_gate_mode(request.gate, config.complexity.gate);
     // The SARIF report uses the limits also without a gate.
     if !matches!(format, Format::Sarif) {
@@ -166,6 +187,7 @@ mod tests {
         ComplexityRequest {
             scope: Scope::default(),
             gate,
+            coverage: None,
             max_cyclomatic,
             max_cognitive: None,
         }

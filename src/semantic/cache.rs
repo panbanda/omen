@@ -40,7 +40,7 @@ const UPSERT_SYMBOL_SQL: &str = r#"
 /// makes for one source file change. A cache of a different version then has
 /// rows that are not valid for files that did not change, so omen makes the
 /// tables again and builds the index again.
-const INDEX_VERSION: u32 = 4;
+const INDEX_VERSION: u32 = 5;
 
 const SCHEMA_SQL: &str = r#"
     CREATE TABLE IF NOT EXISTS symbols (
@@ -72,6 +72,7 @@ const SCHEMA_SQL: &str = r#"
         file_path TEXT PRIMARY KEY,
         file_hash TEXT NOT NULL,
         modules TEXT NOT NULL,
+        syntax_error INTEGER NOT NULL,
         indexed_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
 
@@ -82,11 +83,12 @@ const SCHEMA_SQL: &str = r#"
 "#;
 
 const RECORD_FILE_SQL: &str = r#"
-    INSERT INTO files (file_path, file_hash, modules)
-    VALUES (?1, ?2, ?3)
+    INSERT INTO files (file_path, file_hash, modules, syntax_error)
+    VALUES (?1, ?2, ?3, ?4)
     ON CONFLICT(file_path) DO UPDATE SET
         file_hash = excluded.file_hash,
         modules = excluded.modules,
+        syntax_error = excluded.syntax_error,
         indexed_at = CURRENT_TIMESTAMP
 "#;
 
@@ -135,11 +137,57 @@ fn record_file_indexed_on(
     file_path: &str,
     file_hash: &str,
     modules: &[ModuleDeclaration],
+    syntax_error: bool,
 ) -> Result<()> {
     let modules = serde_json::to_string(modules)?;
     conn.prepare_cached(RECORD_FILE_SQL)
-        .and_then(|mut stmt| stmt.execute(params![file_path, file_hash, modules]))
+        .and_then(|mut stmt| stmt.execute(params![file_path, file_hash, modules, syntax_error]))
         .map_err(|e| Error::analysis(format!("Failed to record file indexed: {e}")))?;
+    Ok(())
+}
+
+fn drop_tables_on(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS symbols; DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS meta;",
+    )
+    .map_err(|e| Error::analysis(format!("Failed to remove the old tables: {e}")))
+}
+
+fn create_tables_on(conn: &Connection) -> Result<()> {
+    conn.execute_batch(SCHEMA_SQL)
+        .and_then(|()| {
+            conn.execute(
+                "INSERT OR IGNORE INTO meta (key, value) VALUES ('index_version', ?1)",
+                params![INDEX_VERSION.to_string()],
+            )
+        })
+        .map_err(|e| Error::analysis(format!("Failed to initialize cache schema: {e}")))?;
+    Ok(())
+}
+
+/// True if SQLite cannot read the file: it is not a database, or its content
+/// is damaged. A file that a different process locks is not damaged.
+pub(crate) fn is_damaged(path: &Path) -> bool {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    let answer = Connection::open(path).and_then(|conn| {
+        conn.query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0))
+    });
+    match answer {
+        Ok(answer) => answer != "ok",
+        Err(e) => matches!(e.sqlite_error_code(), Some(DatabaseCorrupt | NotADatabase)),
+    }
+}
+
+/// Deletes the file of a cache, with the two files that SQLite makes for it.
+pub(crate) fn delete_files(path: &Path) -> Result<()> {
+    for suffix in ["-wal", "-shm", ""] {
+        let mut file = path.as_os_str().to_os_string();
+        file.push(suffix);
+        match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(Error::Io(e)),
+            _ => {}
+        }
+    }
     Ok(())
 }
 
@@ -148,6 +196,13 @@ pub(crate) struct CacheTransaction<'connection> {
 }
 
 impl CacheTransaction<'_> {
+    /// Makes the tables again, without rows. A different process sees the old
+    /// rows until the commit, and then the new rows.
+    pub(crate) fn clear(&self) -> Result<()> {
+        drop_tables_on(&self.transaction)?;
+        create_tables_on(&self.transaction)
+    }
+
     pub(crate) fn upsert_symbol(&self, symbol: &CachedSymbol) -> Result<()> {
         upsert_symbol_on(&self.transaction, symbol)
     }
@@ -165,8 +220,15 @@ impl CacheTransaction<'_> {
         file_path: &str,
         file_hash: &str,
         modules: &[ModuleDeclaration],
+        syntax_error: bool,
     ) -> Result<()> {
-        record_file_indexed_on(&self.transaction, file_path, file_hash, modules)
+        record_file_indexed_on(
+            &self.transaction,
+            file_path,
+            file_hash,
+            modules,
+            syntax_error,
+        )
     }
 
     pub(crate) fn commit(self) -> Result<()> {
@@ -227,6 +289,14 @@ fn row_to_symbol(row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedSymbol> {
 impl EmbeddingCache {
     /// Open or create a cache at the given path.
     pub fn open(path: &Path) -> Result<Self> {
+        let cache = Self::connect(path)?;
+        cache.prepare_tables()?;
+        Ok(cache)
+    }
+
+    /// Opens a cache whose tables the caller makes again with
+    /// [`CacheTransaction::clear`]. The function does not read them.
+    pub(crate) fn connect(path: &Path) -> Result<Self> {
         let conn = Connection::open(path).map_err(|e| {
             Error::analysis(format!(
                 "Failed to open cache database {}: {}",
@@ -237,9 +307,7 @@ impl EmbeddingCache {
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
             .map_err(|e| Error::analysis(format!("Failed to configure cache database: {e}")))?;
 
-        let cache = Self { conn };
-        cache.prepare_tables()?;
-        Ok(cache)
+        Ok(Self { conn })
     }
 
     /// Create an in-memory cache (useful for testing).
@@ -266,8 +334,13 @@ impl EmbeddingCache {
         let transaction =
             Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
                 .map_err(fail)?;
-        self.migrate_if_needed()?;
-        self.init_schema()?;
+        // A different process can have made the tables before the transaction.
+        // The rows of a different version of omen are out of date, and the
+        // file hashes do not show it. The next index run reads each file again.
+        if !self.is_current()? {
+            drop_tables_on(&transaction)?;
+            create_tables_on(&transaction)?;
+        }
         transaction.commit().map_err(fail)
     }
 
@@ -296,21 +369,6 @@ impl EmbeddingCache {
             .optional()
             .map_err(fail)?;
         Ok(stored == Some(INDEX_VERSION.to_string()))
-    }
-
-    /// Drops the tables of a different version of omen. The next index run
-    /// then reads each file again. The file hashes do not show that the rows
-    /// of a file are out of date, and an old row does not have each column.
-    fn migrate_if_needed(&self) -> Result<()> {
-        if self.is_current()? {
-            return Ok(());
-        }
-        self.conn
-            .execute_batch(
-                "DROP TABLE IF EXISTS symbols; DROP TABLE IF EXISTS files; \
-                 DROP TABLE IF EXISTS meta;",
-            )
-            .map_err(|e| Error::analysis(format!("Failed to remove the old tables: {e}")))
     }
 
     /// Record that an index run read the full project. A project without
@@ -350,20 +408,6 @@ impl EmbeddingCache {
             .map_err(|e| Error::analysis(format!("Failed to check the index: {e}")))
     }
 
-    /// Initialize the database schema.
-    fn init_schema(&self) -> Result<()> {
-        self.conn
-            .execute_batch(SCHEMA_SQL)
-            .and_then(|()| {
-                self.conn.execute(
-                    "INSERT OR IGNORE INTO meta (key, value) VALUES ('index_version', ?1)",
-                    params![INDEX_VERSION.to_string()],
-                )
-            })
-            .map_err(|e| Error::analysis(format!("Failed to initialize cache schema: {}", e)))?;
-        Ok(())
-    }
-
     /// Insert or update a symbol in the cache.
     pub fn upsert_symbol(&self, symbol: &CachedSymbol) -> Result<()> {
         upsert_symbol_on(&self.conn, symbol)
@@ -374,6 +418,15 @@ impl EmbeddingCache {
             .conn
             .unchecked_transaction()
             .map_err(|e| Error::analysis(format!("Failed to start cache transaction: {e}")))?;
+        Ok(CacheTransaction { transaction })
+    }
+
+    /// A transaction that writes. It waits for the transaction of a different
+    /// process before it reads.
+    pub(crate) fn write_transaction(&self) -> Result<CacheTransaction<'_>> {
+        let transaction =
+            Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| Error::analysis(format!("Failed to start cache transaction: {e}")))?;
         Ok(CacheTransaction { transaction })
     }
 
@@ -443,7 +496,7 @@ impl EmbeddingCache {
 
     /// Record that a file has been indexed.
     pub fn record_file_indexed(&self, file_path: &str, file_hash: &str) -> Result<()> {
-        record_file_indexed_on(&self.conn, file_path, file_hash, &[])
+        record_file_indexed_on(&self.conn, file_path, file_hash, &[], false)
     }
 
     /// The Rust files that a `#[cfg(test)] mod name;` of a different file makes
@@ -506,6 +559,15 @@ impl EmbeddingCache {
             .collect();
 
         Ok(files)
+    }
+
+    /// The files whose tree has a syntax error, in path order. The cache can
+    /// miss symbols of them.
+    pub(crate) fn syntax_errors(&self) -> Result<Vec<String>> {
+        self.conn
+            .prepare_cached("SELECT file_path FROM files WHERE syntax_error ORDER BY file_path")
+            .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect())
+            .map_err(|e| Error::analysis(format!("Failed to query files: {e}")))
     }
 
     /// The content hash of each indexed file.
@@ -902,8 +964,7 @@ mod tests {
 
         // Wrap in EmbeddingCache -- migration should drop and recreate
         let cache = EmbeddingCache { conn };
-        cache.migrate_if_needed().unwrap();
-        cache.init_schema().unwrap();
+        cache.prepare_tables().unwrap();
 
         // Should work with new schema
         let symbol = CachedSymbol {
@@ -956,8 +1017,7 @@ mod tests {
         .unwrap();
 
         let cache = EmbeddingCache { conn };
-        cache.migrate_if_needed().unwrap();
-        cache.init_schema().unwrap();
+        cache.prepare_tables().unwrap();
 
         // Should accept chunk fields
         let symbol = CachedSymbol {
@@ -1056,8 +1116,7 @@ mod tests {
         .unwrap();
 
         let cache = EmbeddingCache { conn };
-        cache.migrate_if_needed().unwrap();
-        cache.init_schema().unwrap();
+        cache.prepare_tables().unwrap();
 
         assert!(cache.get_file_hash("a.rs").unwrap().is_none());
         let mut symbol = CachedSymbol {
@@ -1213,8 +1272,7 @@ mod tests {
         .unwrap();
 
         let cache = EmbeddingCache { conn };
-        cache.migrate_if_needed().unwrap();
-        cache.init_schema().unwrap();
+        cache.prepare_tables().unwrap();
 
         let symbol = CachedSymbol {
             file_path: "test.rs".to_string(),

@@ -49,6 +49,46 @@ pub fn lowercase(text: &str) -> String {
 
 /// Divide text into tokens.
 pub fn tokenize(text: &str) -> Vec<String> {
+    if text.is_ascii() {
+        ascii_tokens(text)
+    } else {
+        unicode_tokens(text)
+    }
+}
+
+/// The tokens of ASCII text. Most source code is ASCII, and this path is much
+/// faster. The normalization does not change such text, and each character is
+/// one byte. The rules are those of `unicode_tokens`.
+fn ascii_tokens(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for identifier in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        let identifier = identifier.trim_matches('_');
+        let first = tokens.len();
+        for segment in identifier.split('_').filter(|segment| !segment.is_empty()) {
+            let bytes = segment.as_bytes();
+            let mut start = 0;
+            for index in 1..bytes.len() {
+                let (previous, current) = (bytes[index - 1], bytes[index]);
+                let next_is_lowercase = bytes.get(index + 1).is_some_and(u8::is_ascii_lowercase);
+                let boundary = previous.is_ascii_digit() != current.is_ascii_digit()
+                    || current.is_ascii_uppercase()
+                        && (previous.is_ascii_lowercase()
+                            || previous.is_ascii_uppercase() && next_is_lowercase);
+                if boundary {
+                    tokens.push(segment[start..index].to_ascii_lowercase());
+                    start = index;
+                }
+            }
+            tokens.push(segment[start..].to_ascii_lowercase());
+        }
+        if tokens.len() - first > 1 {
+            tokens.push(identifier.to_ascii_lowercase());
+        }
+    }
+    tokens
+}
+
+fn unicode_tokens(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut identifier = String::new();
     for character in text.nfkc() {
@@ -285,6 +325,15 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn the_two_paths_give_equal_tokens_for_ascii_text(
+            any in "[\\x00-\\x7f]{0,60}",
+            identifiers in "[A-Ca-c0-2_ ]{0,60}"
+        ) {
+            prop_assert_eq!(ascii_tokens(&any), unicode_tokens(&any));
+            prop_assert_eq!(ascii_tokens(&identifiers), unicode_tokens(&identifiers));
+        }
+
         #[test]
         fn tokenize_is_deterministic(input in "\\PC{0,60}") {
             prop_assert_eq!(tokenize(&input), tokenize(&input));

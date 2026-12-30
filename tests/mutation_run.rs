@@ -718,3 +718,51 @@ fn the_gate_fails_when_no_changed_line_has_coverage() {
     let output = omen_mutation(repository.path(), &arguments);
     assert_eq!(output.status.code(), Some(2));
 }
+
+/// A change of the documentation has no source file, and a file can have no
+/// mutant. The score 0.0 is then not a result.
+#[test]
+fn the_gate_passes_a_scope_without_a_mutant() {
+    let repository = repository(&[("calc.py", ADD), ("README.md", "one\n")]);
+    write(repository.path(), "README.md", "two\n");
+    for filter in [["--changed-since", "HEAD"], ["--glob", "*.md"]] {
+        let output = omen_mutation(
+            repository.path(),
+            &[&["--gate", "error"], &filter[..]].concat(),
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{filter:?}: {stderr}");
+        assert!(
+            stderr.contains("no source file is in its scope"),
+            "{stderr}"
+        );
+    }
+
+    let without_mutants: &[(&str, &str)] = &[
+        ("a.go", "package a\n"),
+        ("a.rs", "// text\n"),
+        ("a.py", "NAMES = []\n"),
+        ("a.ts", "// text\n"),
+        ("a.js", "// text\n"),
+        ("a.tsx", "// text\n"),
+        ("a.jsx", "// text\n"),
+        ("A.java", "class A {}\n"),
+        ("a.c", "int value;\n"),
+        ("a.cpp", "class A {};\n"),
+        ("A.cs", "class A {}\n"),
+        ("a.rb", "# text\n"),
+        ("a.php", "<?php\n"),
+        ("a.sh", "# text\n"),
+    ];
+    for (file, content) in without_mutants {
+        write(repository.path(), file, content);
+    }
+    git(repository.path(), &["add", "."]);
+    git(repository.path(), &["commit", "-qm", "second"]);
+    for (file, _) in without_mutants {
+        let output = omen_mutation(repository.path(), &["--gate", "error", "--glob", file]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{file}: {stderr}");
+        assert!(stderr.contains("have no mutant"), "{file}: {stderr}");
+    }
+}

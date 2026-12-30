@@ -8,7 +8,7 @@ use tree_sitter::Node;
 use super::c;
 use crate::index::extract::{
     type_argument_names, Context, DefinitionRule, Draft, LanguageSpec, Linked, NameRule, Scope,
-    ScopeRole,
+    ScopeRole, ScopedName,
 };
 use crate::index::model::{Exported, Span, SymbolKind};
 
@@ -45,6 +45,7 @@ const CALL_SYNTAX: CallSyntax = CallSyntax {
 
 pub struct Cpp;
 
+const ALIAS_DECLARATION: &str = "alias_declaration";
 const CLASS_SPECIFIER: &str = "class_specifier";
 const NAMESPACE_DEFINITION: &str = "namespace_definition";
 const ATTRIBUTE_DECLARATION: &str = "attribute_declaration";
@@ -79,7 +80,7 @@ const DEFINITIONS: &[DefinitionRule] = &[
         NameRule::Field("name"),
     ),
     DefinitionRule::new(
-        "alias_declaration",
+        ALIAS_DECLARATION,
         SymbolKind::TypeAlias,
         NameRule::Field("name"),
     ),
@@ -193,21 +194,45 @@ fn block_using(
     if target.kind() != QUALIFIED_IDENTIFIER {
         return None;
     }
-    let block = context
-        .ancestors
-        .iter()
-        .rev()
-        .find(|found| {
-            let kind = found.kind();
-            kind == FIELD_DECLARATION_LIST || ALIAS_BLOCKS.contains(&kind)
-        })
-        .filter(|block| block.kind() == COMPOUND_STATEMENT)?;
+    let end = block_end(context)?;
     let (scopes, name) = split_qualified_name(target, context);
     Some(LocalName {
-        visible: Some(declaration.start_byte()..block.end_byte()),
+        visible: Some(declaration.start_byte()..end),
         using_scope: Some(scopes.join("::")),
         ..LocalName::untyped(context.text(name))
     })
+}
+
+/// The full name that a type or a `using` declaration gives, without template
+/// arguments. The names are `None` when the syntax does not name one definition.
+fn target_path(node: Node<'_>, context: &Context<'_, '_>) -> Option<Vec<String>> {
+    match node.kind() {
+        c::TYPE_IDENTIFIER | c::IDENTIFIER => Some(vec![context.text(node)]),
+        TEMPLATE_TYPE => target_path(node.child_by_field_name("name")?, context),
+        QUALIFIED_IDENTIFIER => {
+            let (mut names, last) = split_qualified_name(node, context);
+            // `::Base` starts at the global scope.
+            if node.child_by_field_name("scope").is_none() {
+                names.insert(0, String::new());
+            }
+            names.extend(target_path(last, context)?);
+            Some(names)
+        }
+        "struct_specifier" | "class_specifier" | "union_specifier" | "enum_specifier" => {
+            target_path(node.child_by_field_name("name")?, context)
+        }
+        _ => None,
+    }
+}
+
+/// The end of the function block that contains a declaration. The result is
+/// `None` for a declaration in a namespace, in a class, or in no scope.
+fn block_end(context: &Context<'_, '_>) -> Option<usize> {
+    let block = context.ancestors.iter().rev().find(|found| {
+        let kind = found.kind();
+        kind == FIELD_DECLARATION_LIST || ALIAS_BLOCKS.contains(&kind)
+    })?;
+    (block.kind() == COMPOUND_STATEMENT).then(|| block.end_byte())
 }
 
 /// The names at the template arguments of the last scope of a qualified name:
@@ -324,6 +349,10 @@ fn collect_base_names<'tree>(
                     TEMPLATE_TYPE => last.child_by_field_name("name").unwrap_or(last),
                     _ => last,
                 };
+                // `::Base` starts at the global scope.
+                if child.child_by_field_name("scope").is_none() {
+                    names.insert(0, String::new());
+                }
                 names.push(context.text(last));
                 out.push(names.join("::"));
             }
@@ -816,6 +845,76 @@ impl LanguageSpec for Cpp {
                         .map(|declared| declared_type(&declared, false));
                 }
             }
+        }
+    }
+
+    fn scoped_name_kinds(&self) -> Vec<&'static str> {
+        vec![
+            ALIAS_DECLARATION,
+            c::TYPE_DEFINITION,
+            USING_DECLARATION,
+            NAMESPACE_DEFINITION,
+        ]
+    }
+
+    fn scoped_names(&self, node: Node<'_>, context: &Context<'_, '_>, out: &mut Vec<ScopedName>) {
+        let mut add = |name: String, target: Option<Vec<String>>| {
+            out.push(ScopedName {
+                name,
+                container_path: context.path(),
+                target: target.map(|names| names.join("::")),
+                start: node.start_byte(),
+                block_end: block_end(context),
+            });
+        };
+        let field = |field| node.child_by_field_name(field);
+        match node.kind() {
+            ALIAS_DECLARATION => {
+                let Some((name, declared)) = field("name").zip(field("type")) else {
+                    return;
+                };
+                // A pointer or a reference to a type is a different type.
+                let is_plain = declared.child_by_field_name("declarator").is_none();
+                let target = declared
+                    .child_by_field_name("type")
+                    .filter(|_| is_plain)
+                    .and_then(|target| target_path(target, context));
+                add(context.text(name), target);
+            }
+            c::TYPE_DEFINITION => {
+                let target = field("type").and_then(|target| target_path(target, context));
+                let mut cursor = node.walk();
+                for name in node.children_by_field_name("declarator", &mut cursor) {
+                    if name.kind() == c::TYPE_IDENTIFIER {
+                        add(context.text(name), target.clone());
+                    }
+                }
+            }
+            USING_DECLARATION => {
+                let Some(target) = node.named_child(0) else {
+                    return;
+                };
+                let target = target_path(target, context);
+                if context.text(node).starts_with("using namespace") {
+                    add("*".to_string(), target);
+                } else if let Some(names) = target.filter(|names| names.len() > 1) {
+                    let last = names[names.len() - 1].clone();
+                    // `using Base::Base;` gives constructors and no name.
+                    if names[names.len() - 2] != last {
+                        add(last, Some(names));
+                    }
+                }
+            }
+            NAMESPACE_DEFINITION => {
+                let mut cursor = node.walk();
+                let is_inline = node
+                    .children(&mut cursor)
+                    .any(|child| child.kind() == "inline");
+                if let Some(name) = field("name").filter(|_| is_inline) {
+                    add("*".to_string(), Some(vec![context.text(name)]));
+                }
+            }
+            _ => {}
         }
     }
 

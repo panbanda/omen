@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use rayon::prelude::*;
 use regex::Regex;
@@ -51,6 +51,19 @@ impl MatchBasis {
             Self::Words => words_of(text),
             Self::IdentifierParts => tokenize(text).into_iter().map(Cow::Owned).collect(),
         }
+    }
+
+    /// True if a document has a word of the query. The answer is that of
+    /// `has_term_of` of an engine with these documents, because a pair of
+    /// words is in a document only when each of its words is. The function
+    /// makes no engine, thus it is much faster.
+    fn has_word_of(self, query: &str, docs: &[(String, DocMeta)]) -> bool {
+        let wanted: HashSet<Cow<'_, str>> = self.words_of(query).into_iter().collect();
+        !wanted.is_empty()
+            && docs.par_iter().any(|(text, _)| {
+                let mut words = self.words_of(text).into_iter();
+                words.any(|word| wanted.contains(&word))
+            })
     }
 }
 
@@ -333,6 +346,66 @@ impl TfidfEngine {
     }
 }
 
+/// The documents of one search, and the engines that omen fitted from them.
+/// The fit is most of the time of a search, thus omen fits an engine only when
+/// a query needs it.
+pub struct Corpus {
+    docs: Vec<(String, DocMeta)>,
+    words: OnceLock<TfidfEngine>,
+    parts: OnceLock<TfidfEngine>,
+}
+
+impl Corpus {
+    pub fn new(docs: Vec<(String, DocMeta)>) -> Self {
+        Self {
+            docs,
+            words: OnceLock::new(),
+            parts: OnceLock::new(),
+        }
+    }
+
+    /// The number of documents.
+    pub fn len(&self) -> usize {
+        self.docs.len()
+    }
+
+    /// True if the corpus has no documents.
+    pub fn is_empty(&self) -> bool {
+        self.docs.is_empty()
+    }
+
+    /// The engine that compares the terms of a basis.
+    pub fn engine(&self, basis: MatchBasis) -> &TfidfEngine {
+        let fitted = self.fitted(basis);
+        if let Some(engine) = fitted.get() {
+            return engine;
+        }
+        // Fitting uses Rayon, which can schedule another query on this thread.
+        // Finish the parallel work before taking the initialization lock.
+        let engine = TfidfEngine::fit_by(basis, &self.docs);
+        fitted.get_or_init(|| engine)
+    }
+
+    fn fitted(&self, basis: MatchBasis) -> &OnceLock<TfidfEngine> {
+        match basis {
+            MatchBasis::Words => &self.words,
+            MatchBasis::IdentifierParts => &self.parts,
+        }
+    }
+
+    /// The first basis for which a document has a term of the query, with its
+    /// engine: the full words, and then the parts of the identifiers.
+    pub fn matching(&self, query: &str) -> Option<(&TfidfEngine, MatchBasis)> {
+        [MatchBasis::Words, MatchBasis::IdentifierParts]
+            .into_iter()
+            .find(|basis| match self.fitted(*basis).get() {
+                Some(engine) => engine.has_term_of(query),
+                None => basis.has_word_of(query, &self.docs),
+            })
+            .map(|basis| (self.engine(basis), basis))
+    }
+}
+
 /// The words of a text in lowercase. A word is a sequence of word characters:
 /// letters, digits, and underscores.
 fn words_of(text: &str) -> Vec<Cow<'_, str>> {
@@ -384,6 +457,33 @@ fn count_equal_sorted(keys: &[TermKey]) -> Vec<(TermKey, u32)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn concurrent_queries_share_the_first_fitted_engine() {
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let docs = (0..64)
+                .map(|_| ("some_value".to_string(), make_meta("some_value")))
+                .collect();
+            let corpus = Corpus::new(docs);
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .unwrap();
+            let shared = pool.install(|| {
+                let engines: Vec<_> = (0..16)
+                    .into_par_iter()
+                    .map(|_| corpus.engine(MatchBasis::Words))
+                    .collect();
+                engines
+                    .iter()
+                    .all(|engine| std::ptr::eq(*engine, engines[0]))
+            });
+            done.send(shared).unwrap();
+        });
+        assert!(result
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap());
+    }
     use super::*;
 
     #[test]
@@ -403,6 +503,53 @@ mod tests {
         assert_eq!(found[0].0.symbol_name, "doubledReal");
         assert!(!parts.has_term_of("absent"));
         assert!(!parts.has_term_of(""));
+    }
+
+    /// The scan of the documents agrees with the engine for each query, and a
+    /// query that finds nothing makes no engine.
+    #[test]
+    fn a_corpus_selects_the_basis_that_the_engines_select() {
+        let docs = || {
+            ["doubledReal(value) größe", "_hidden(other_name)", ""]
+                .map(|text| (text.to_string(), make_meta("f")))
+                .to_vec()
+        };
+        let engines = [MatchBasis::Words, MatchBasis::IdentifierParts]
+            .map(|basis| (TfidfEngine::fit_by(basis, &docs()), basis));
+        for query in [
+            "",
+            "+",
+            "real",
+            "REAL value",
+            "doubledreal",
+            "value absent",
+            "absent value",
+            "absent",
+            "hidden",
+            "_hidden",
+            "name",
+            "other name",
+            "größe",
+            "GRÖSSE",
+            "real größe",
+        ] {
+            let expected = engines
+                .iter()
+                .find(|(engine, _)| engine.has_term_of(query))
+                .map(|(_, basis)| *basis);
+            let corpus = Corpus::new(docs());
+            let basis = || corpus.matching(query).map(|(_, basis)| basis);
+            assert_eq!(basis(), expected, "{query:?}");
+            let fitted = [&corpus.words, &corpus.parts].map(|engine| engine.get().is_some());
+            let wanted = |basis| expected == Some(basis);
+            let wanted = [MatchBasis::Words, MatchBasis::IdentifierParts].map(wanted);
+            assert_eq!(fitted, wanted, "{query:?}");
+            // The answer of the engines that the corpus keeps is the same.
+            for one in [MatchBasis::Words, MatchBasis::IdentifierParts] {
+                corpus.engine(one);
+            }
+            assert_eq!(basis(), expected, "{query:?}");
+        }
     }
 
     fn make_meta(name: &str) -> DocMeta {

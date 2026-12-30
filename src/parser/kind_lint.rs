@@ -67,6 +67,8 @@ fn index_tables(language: Language) -> Vec<(&'static str, Vec<&'static str>)> {
         ("index_import", spec.import_kinds()),
         ("index_import_hook", spec.import_hook_kinds()),
         ("index_module", spec.module_kinds()),
+        ("index_scoped_name", spec.scoped_name_kinds()),
+        ("index_conversion", spec.conversion_kinds()),
         ("index_call", spec.call_syntax().kinds()),
         ("index_call_hook", spec.call_hook_kinds()),
         ("index_region", spec.region_kinds().kinds()),

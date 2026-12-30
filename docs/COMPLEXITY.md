@@ -122,3 +122,40 @@ Omen does not count a recursion through a second function.
 
 `max_nesting` is the largest nesting level in the function. It starts at 0 for
 the function: the functions around it do not add to it.
+
+## Coverage
+
+`omen complexity --coverage FILE` reads the coverage report of a test run. The
+MCP tool `complexity` has the parameter `coverage`. Omen does not run the tests.
+The formats are LCOV, LLVM-cov JSON, Istanbul JSON, coverage.py JSON, and a Go
+cover profile.
+
+Each function then has two more keys:
+
+| Key | Value |
+|---|---|
+| `executable_lines` | The lines from `start_line` to `end_line` that the report has as executable. |
+| `covered_lines` | The number of these lines that a test ran. |
+
+- The tool that wrote the report decides which lines are executable. Istanbul
+  and coverage.py count the first line of a statement only.
+- The lines of a function in a function count for the two functions.
+- A function without an executable line has the value 0 for the two keys.
+
+`coverage` in the report has the files without a correct number:
+
+| Key | Files | The numbers |
+|---|---|---|
+| `not_in_report` | The report does not have the file. | Absent. |
+| `out_of_date` | The report has an executable line after the end of the file, or, for coverage.py and Istanbul, on an empty line. The report is for a different content. | Absent. |
+| `newer_than_report` | The file changed after the report. | Present. They can be wrong. |
+
+Omen gives no value of 0% or 100% for a file that the report does not have, and
+no score that has the complexity and the coverage together. It cannot find each
+old report: an edit that keeps the number of lines and that has an older time
+than the report gives no sign. With `--ref`, omen does not compare the times.
+
+The paths of the report can be absolute, relative to the repository, relative to
+the directory of `-p`, or, for Go, start with the name of the module. A report
+that has no file of the repository is an error. The SARIF format does not have
+the coverage.

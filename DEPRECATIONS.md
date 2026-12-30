@@ -56,6 +56,17 @@ new behaviour, and the necessary change in a client.
 |---|---|---|---|
 | A Go function literal that a declaration of more than one name binds, as in `f, g := func() {}, func(t *testing.T) {}` or `var f, g = ...` | The span started at the name. It contained the later names and the earlier literals, and the signature of `g` was `g := func() {}, func(t *testing.T)`. | The span is the literal alone. The signature of `g` is `func(t *testing.T)`, and `start_line` and the source are those of the literal. This changes `outline`, `symbol`, and each other output that gives the signature or the range of a symbol. A declaration of one name keeps the span from the name. The keys do not change. | Read the name from `name`, not from `signature`. |
 
+### The gate, the working tree, and the coverage of `diff`
+
+| Area | 5.1.0 | Now | Change in a client |
+|---|---|---|---|
+| `new_findings` of `diff` | The kinds `stub` and `satd`. | Also the kind `complexity`: an added function above a limit of `[complexity]`, and a changed function above a limit whose value also grew. `summary.new_complexity` has the number. | Accept the kind `complexity`. |
+| A stub or a debt comment in a function that moved or has a new name, and a debt comment that disappeared in one changed file and came in a different one | New in `new_findings`. | Not new. | None. |
+| An added symbol that is a moved or renamed function | No relation with the removed symbol. | `moved_from` has the key of the removed symbol. | None, unless the client rejects unknown keys. |
+| A changed file above the size limit of the complexity | `diff` did not name the file. | `not_analyzed.over_size_limit` has it. | None. |
+| The pull-request comment | The section "New stubs and debt comments". | The section "New stubs, debt comments, and complex functions", and one more row in the summary table. | None, unless the client reads the title. |
+| `gate` in the table `[diff]` of the configuration | An unknown key. | The gate of `omen diff`. With `error`, `omen diff` exits with the status 2 when the change adds a problem, also in the GitHub Action. | None. |
+
 ### The history, the score, and the report
 
 | Area | 5.1.0 | Now | Change in a client |
@@ -90,7 +101,9 @@ new behaviour, and the necessary change in a client.
 |---|---|---|---|
 | Source files of a language that omen does not support, and files with a syntax error | No message. | `not_analyzed` in the summary of the report and in the envelope of an MCP tool, and a line on stderr. It is absent when there is nothing to say. | None, unless the client rejects unknown keys. |
 | A gate whose scope has source code that omen cannot read, and no file that it can read | It passed, or `score` gave an error with the exit status 1. | It says that it measured nothing. `--gate error` fails with the exit status 2. | Exclude the files, or remove the gate. |
-| A gate whose scope has no source file | `All 0 functions within thresholds`. | `The gate measured nothing: no source file is in its scope.` It passes. | None. |
+| A gate whose scope has no source file | `All 0 functions within thresholds`. `mutation` failed with the score 0.0%, and `score` gave an error. | `The gate measured nothing: no source file is in its scope.` It passes. | None. |
+| `mutation --gate` with files that have no mutant | It failed with the score 0.0%. | The gate does not apply, and a line on stderr says so. | None. |
+| `security --gate` on a branch that changes only source files that omen cannot read | It passed. | It says that it measured nothing. `--gate error` fails with the exit status 2. | Exclude the files in the configuration. |
 
 ### Values that omen did not obey
 
@@ -150,6 +163,9 @@ file, so their counts change, and the health score changes with them.
 | `-f sarif` | One result for each JSON object with a file, also for a metric or a symbol, with the line 1 when it had none. | One result for each finding. A command without findings gives no results and a note on stderr. | None. |
 | `-f sarif complexity` | One result for each function. | One result for each function above a limit. The message gives the value and the limit. | Set the limits with `--max-cyclomatic` and `--max-cognitive`. |
 | `-f sarif clones`, `smells`, and `flags` | Results without a correct place. | The first place of a clone, with the second place in `relatedLocations`. Each component of a smell. Each reference to a flag. | None. |
+| `ruleId` and `rules` | The id `omen.finding` for each result. For `omen -f sarif security`, the category, for example `command_execution`, and a rule for each category. | One rule for each kind of finding, for example `omen.satd.design`, `omen.deadcode.function`, or `omen.security.command_execution`. The report has only the rules that occur. See the table in `README.md`. | A code scanning service closes each alert with an old id and opens it again with the new id, one time. Dismiss an alert again if you dismissed it before. Change each filter that uses an old id. |
+| `-f sarif tdg` | No results. | One result for each critical defect. | None. |
+| `-f sarif diff` | No results. | One result for each new stub, debt comment, and sink. | None. |
 | `artifactLocation.uri` | The path of the file. | A URI reference: a space is `%20`. | Decode the URI. |
 
 ### Search
@@ -164,10 +180,20 @@ file, so their counts change, and the health score changes with them.
 | Rows of `search` | No `is_test`. | Each row has `is_test`. `--exclude-tests` and `exclude_tests` remove the test rows and add `tests_excluded`. `--max-complexity` is the CLI form of `max_complexity`. | None. |
 | Scores of `search` in a project with more than 10,000 different terms | The search kept only the 10,000 most frequent terms, so a rare name gave no result. | The search keeps each term. A rare name gives a result, the scores are lower, and some ranks change. | Use `--min-score 0`, which is the default, or select a new limit. The same applies to `min_score` of the MCP tool. |
 | `search query --files` with `--include-project` | No effect. | The filter applies to each project. A `[label] ` before the path selects one project. | None. |
+| `search index --force` | It deleted `.omen/search.db`. A query at the same time could give no result. | It replaces the index in one transaction. It deletes the file only when SQLite cannot read it. | None. |
 | MCP `search` with `include_projects` | A project without an index gave no results. | The tool updates the index of each project before the search. | None. |
 | Result of `search` | `query`, `total_symbols`, and `results`. | Also `root`, the absolute path of the project, `kind`, and `match`. | None, unless the client rejects unknown keys. |
 | A query that has no full word of a function | No result. | The search compares the parts of the identifiers, and `match` is `identifier_parts`. The types that agree are in `types`, with `types_match`. `match` is `null` when no function agrees. | Read `match` to know how strong a result is. |
 | Types in `search` | Not in the index. | `--kind type` and `kind` search in the types. The default is `function`, and `results` then has only functions, as before. | None. |
+
+### The reasons of `tdg` and `temporal`
+
+| Area | 5.1.0 | Now | Change in a client |
+|---|---|---|---|
+| Rows of `tdg` | `critical_defects_count` only. | Also `critical_defects`, with `line`, `kind`, and `text`, and `total_reason`, the text that tells why the score is 0. A file without a defect does not have the two keys. | None, unless the client rejects unknown keys. |
+| MCP `tdg` | No list. | The parameter `max_defects` (default 10) limits the list of each file. `critical_defects_omitted` gives the rest. | Send `"max_defects": 0` for the full list. |
+| Rows and `summary` of `temporal` | The two files and their commits. | Also `dependency` in each row, and `hidden_couplings` and `unknown_dependencies` in `summary`. | None, unless the client rejects unknown keys. |
+| `new_findings` of `diff` | `kind`, `file`, `line`, and `detail`. | Also `category` and `severity`. | None, unless the client rejects unknown keys. |
 
 ### The MCP connection
 

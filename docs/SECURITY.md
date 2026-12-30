@@ -31,7 +31,9 @@ The MCP tool `security` has the same sections and filters. The tools `symbol` an
 these results has the fields `guards_complete` and `guards_unknown_reason`. The summary
 has the number of the entry points with a guard list that is not complete, and the
 number for each reason. The SARIF output has the two numbers in the properties of the
-run.
+run. The rule id of a sink is `omen.security.<category>`, for example
+`omen.security.command_execution`. The SARIF output has only the rules of the
+categories that occur.
 
 ## Sink categories
 
@@ -216,7 +218,11 @@ experimental = false           # include the experimental categories
 ```
 
 The gate (`--gate`) compares the branch with its base and counts the sinks that the
-change adds. You can add sinks and entry points for your own wrappers and
+change adds. The filters `--changed-since`, `--glob`, `--exclude`, and
+`--exclude-tests` select the rows of the report. They do not change the gate, thus a
+filter never lets a new sink pass. When the branch changes only source files that omen
+cannot read, the gate fails, because it measured nothing. `omen diff --gate` counts the same sinks with the same keys, but not a
+sink in a function that only moved. You can add sinks and entry points for your own wrappers and
 frameworks with `[[security.sinks]]` and `[[security.entry_points]]`. See
 `omen.example.toml`.
 

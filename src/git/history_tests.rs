@@ -221,8 +221,8 @@ fn a_change_set_of_a_subdirectory_reads_the_two_versions_of_its_files() {
 /// The change set, its security block, and the risk of a directory, against `main`.
 fn diff_of(repo: &TestRepo, directory: &str) -> Value {
     let path = repo.path().join(directory);
-    let report =
-        crate::commands::diff::analyze(&path, Some("main"), &Config::default(), 20).unwrap();
+    let range = crate::git::Range::new(&path, Some("main"), false).unwrap();
+    let report = crate::commands::diff::analyze(&range, &Config::default(), None, 20).unwrap();
     serde_json::to_value(report).unwrap()
 }
 

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use super::analyzers::{run_analyzer_instance, score_analyzer};
 use super::gate::{gate_dispatch, resolve_gate_mode, warn_limits_without_gate};
-use super::not_analyzed::nothing_measured;
+use super::not_analyzed::{nothing_measured, tell};
 use crate::cli::{GateMode, TrendPeriod};
 use crate::config::Config;
 use crate::core::{FileSet, NotAnalyzed, Result};
@@ -38,16 +38,15 @@ pub fn run(
     );
     let result =
         match run_analyzer_instance(path, config, format, None, score_analyzer(config), out) {
-            // Without a file that omen can read, the analyzer gives no score.
-            Err(error) if gate == GateMode::Error => {
+            // Without a file that omen can read, the analyzer gives no score,
+            // and no report has the files that omen did not read.
+            Err(error) => {
                 let files = FileSet::from_path(path, config)?;
-                let not_analyzed = NotAnalyzed::of_index(&files, []);
-                return match nothing_measured(gate, files.len(), &not_analyzed) {
-                    Some(Err(violation)) => Err(violation),
-                    _ => Err(error),
-                };
+                let not_analyzed = NotAnalyzed::of_files(&files, []);
+                tell(&not_analyzed);
+                return nothing_measured(gate, files.len(), &not_analyzed).unwrap_or(Err(error));
             }
-            result => result?,
+            Ok(result) => result,
         };
     apply_gate(&result, config, request, gate)
 }

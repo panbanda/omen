@@ -14,8 +14,8 @@ use omen::cli::MutationSubcommand;
 use omen::cli::{Cli, Command, ImpactDirection, McpSubcommand, OutputFormat, ScoreSubcommand};
 use omen::commands;
 use omen::commands::analyzers::{
-    self, ChurnRequest, ClonesRequest, DeadcodeRequest, FlagsRequest, Plain, WindowRequest,
-    WindowedRequest,
+    self, ChurnRequest, ClonesRequest, DeadcodeRequest, FlagsRequest, Plain, TemporalRequest,
+    WindowRequest, WindowedRequest,
 };
 use omen::commands::benchmark::BenchmarkRequest;
 use omen::commands::complexity::ComplexityRequest;
@@ -30,6 +30,7 @@ use omen::commands::score::{ScoreRequest, TrendRequest};
 use omen::commands::security::SecurityRequest;
 use omen::commands::stubs::StubsRequest;
 use omen::commands::symbol::SymbolRequest;
+use omen::commands::weak_tests::WeakTestsRequest;
 use omen::config::Config;
 use omen::mcp::McpServer;
 use omen::output::Format;
@@ -162,6 +163,7 @@ fn run_with_path(cli: &Cli, path: &PathBuf) -> omen::core::Result<()> {
             let request = ComplexityRequest {
                 scope: scope_of(cli, &args.common),
                 gate: args.gate.mode,
+                coverage: args.coverage.clone(),
                 max_cyclomatic: args.max_cyclomatic,
                 max_cognitive: args.max_cognitive,
             };
@@ -175,14 +177,26 @@ fn run_with_path(cli: &Cli, path: &PathBuf) -> omen::core::Result<()> {
             };
             commands::stubs::run(path, &config, &request, format, &mut stdout())?;
         }
+        Command::WeakTests(args) => {
+            let request = WeakTestsRequest {
+                scope: scope_of(cli, &args.common),
+                gate: args.gate.mode,
+                gate_kinds: args.gate_kinds.clone(),
+            };
+            commands::weak_tests::run(path, &config, &request, format, &mut stdout())?;
+        }
         Command::Diff(args) => {
             let request = DiffRequest {
                 target: args.target.clone(),
+                worktree: args.worktree,
+                coverage: args.coverage.clone(),
                 top: args.pagination.top,
                 offset: args.pagination.offset,
                 max_bytes: args.max_bytes,
                 max_nodes: args.max_nodes,
                 max_callers: args.max_callers,
+                gate: args.gate.mode,
+                gate_kinds: args.gate_kind.clone(),
             };
             commands::diff::run(path, &config, &request, format, &mut stdout())?;
         }
@@ -251,11 +265,12 @@ fn run_with_path(cli: &Cli, path: &PathBuf) -> omen::core::Result<()> {
             )?;
         }
         Command::Temporal(args) => {
-            let request = WindowedRequest {
+            let request = TemporalRequest {
                 scope: scope_of(cli, &args.common),
                 window: WindowRequest {
                     since: args.since.clone(),
                 },
+                hidden_only: args.hidden_only,
             };
             analyzers::run_temporal(path, &config, format, &request, &mut stdout())?;
         }

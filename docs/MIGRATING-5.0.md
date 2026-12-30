@@ -66,6 +66,10 @@ The gate of `score` applies only to the bare `score` command. `score trend` refu
 - `all`: the flags apply to each analyzer section.
 - SARIF output: the flags do not apply.
 
+### Rule ids of SARIF
+
+A version after 5.1.0 gives each kind of finding its own rule id, for example `omen.satd.design` or `omen.clone`. Before that, each result had the id `omen.finding`, and `omen -f sarif security` used the category without a prefix, for example `command_execution`. A code scanning service identifies an alert by its rule id. Thus each alert with an old id closes and opens again with the new id, one time. A dismissed alert opens again too. `README.md` has the list of the ids.
+
 ### Output of `all`
 
 `all` obeys `-f`. Before 5.0, it always wrote JSON. The default format is Markdown, so `omen all` now writes Markdown. Use `omen -f json all` to get JSON.

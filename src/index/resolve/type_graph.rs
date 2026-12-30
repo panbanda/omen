@@ -97,8 +97,8 @@ enum Place<'a> {
     Name(usize, &'a str),
     /// The one type that a different file gives for the name.
     Type(Id),
-    /// The path of a Ruby type in all files.
-    RubyPath(NamePath),
+    /// The path of a Ruby type or of a C++ namespace in all files.
+    AnyFilePath(NamePath),
     /// The name of a type in all files.
     AnyFile(&'a str),
 }
@@ -445,24 +445,27 @@ impl<'a> Resolver<'a> {
         first_twin
     }
 
-    /// The places that the members of a type have. A Ruby module has the
-    /// members of each file that opens it, and a module of a different
-    /// language has the members of each module with its name.
+    /// The places that the members of a type have. A Ruby module and a C++
+    /// namespace have the members of each file that opens them, and a module of
+    /// a different language has the members of each module with its name.
     fn member_places(&self, owner: Id) -> Vec<Place<'a>> {
         let name = self.symbol(owner).name.as_str();
         let ruby = self.family(owner.0) == Family::Ruby;
         let module = self.symbol(owner).kind == SymbolKind::Module;
+        let path = self.member_path(owner);
+        if module && self.family(owner.0) == Family::C {
+            return vec![Place::AnyFilePath(path)];
+        }
         if module && !ruby {
             return vec![Place::AnyFile(name)];
         }
-        let path = self.member_path(owner);
         let mut places = vec![
             Place::Path(owner.0, path.clone()),
             Place::Name(owner.0, name),
             Place::Type(owner),
         ];
         if module {
-            places.push(Place::RubyPath(path));
+            places.push(Place::AnyFilePath(path));
         }
         // The members of the other parts of a C# partial type.
         places.extend(self.partials().first.get(&owner).copied().map(Place::Type));
@@ -529,8 +532,9 @@ impl<'a> Resolver<'a> {
             let path = &self.facts(id).container_path;
             if path.last() == Some(container) {
                 add(Place::Path(id.0, path.clone()));
-                if family == Family::Ruby && kind == MemberKind::Callable {
-                    add(Place::RubyPath(path.clone()));
+                let by_path = matches!(family, Family::Ruby | Family::C);
+                if by_path && kind == MemberKind::Callable {
+                    add(Place::AnyFilePath(path.clone()));
                 }
             }
             if let Some(owner) = self.partial_owner(id) {
@@ -540,13 +544,20 @@ impl<'a> Resolver<'a> {
                 if path.is_empty() {
                     add(Place::Name(id.0, container));
                 }
-                if family != Family::Ruby && self.module_names.contains(&(family, container)) {
+                let by_name = !matches!(family, Family::Ruby | Family::C);
+                if by_name && self.module_names.contains(&(family, container)) {
                     add(Place::AnyFile(container));
                 }
             }
-            if let [owner] = self.types(container, None, id.0).as_slice() {
+            let types = self.types(container, None, id.0);
+            // Two C++ namespaces can have a type with one name. The path of
+            // the member tells which type has the member.
+            let mut owners = types.iter().copied().filter(|owner| {
+                family != Family::C || !self.is_cpp_type(path) || self.member_path(*owner) == *path
+            });
+            if let (Some(owner), None) = (owners.next(), owners.next()) {
                 if owner.0 != id.0 {
-                    add(Place::Type(*owner));
+                    add(Place::Type(owner));
                 }
             }
         }
@@ -645,22 +656,14 @@ impl<'a> Resolver<'a> {
         found
     }
 
-    /// The functions `name` of the C++ namespace with the full path `path`.
-    pub(super) fn functions_of_namespace(
-        &self,
-        path: &[&str],
-        name: &str,
-        arity: usize,
-    ) -> Vec<Id> {
+    /// The functions `name` of the C++ namespace with the full path `path`, in
+    /// each file.
+    pub(super) fn functions_of_namespace(&self, path: &NamePath, name: &str) -> Vec<Id> {
         let holders = self.holders(Family::C, MemberKind::Callable, name);
-        let (Some(holders), Some(last)) = (holders, path.last().copied()) else {
-            return Vec::new();
-        };
-        let last = self.by_name.get_key_value(last).map(|(name, _)| *name);
-        let found = last.and_then(|last| holders.members.get(&Place::AnyFile(last)));
-        let found = found.into_iter().flatten().copied();
-        let complete = |id: &Id| self.facts(*id).container_path.is(path);
-        self.preferred(found.filter(complete).collect(), arity)
+        let place = Place::AnyFilePath(path.clone());
+        holders
+            .and_then(|holders| holders.members.get(&place).cloned())
+            .unwrap_or_default()
     }
 
     /// The search of `members` from the node `start`.
@@ -858,7 +861,9 @@ impl<'a> Resolver<'a> {
                     Some((id.filter(|_| node == from).unwrap_or(first), own))
                 });
                 if let Some((id, own)) = own {
-                    returned.extend(own.filter(|_| declared.insert(id)));
+                    // The parts of a C# partial type are one type.
+                    let type_of = self.partials().first.get(&id).copied().unwrap_or(id);
+                    returned.extend(own.filter(|_| declared.insert(type_of)));
                 } else if graph.enter(from, node, graph.is_list(node), &mut seen) {
                     let next = match &graph.nodes[node].types {
                         Types::One(_) => {
@@ -953,7 +958,7 @@ impl<'a> Resolver<'a> {
                 let has_path = path.last() == Some(container);
                 if family == Family::Ruby {
                     if has_path && symbol.name == "initialize" {
-                        add(Place::RubyPath(path.clone()));
+                        add(Place::AnyFilePath(path.clone()));
                     }
                     continue;
                 }
@@ -991,7 +996,7 @@ impl<'a> Resolver<'a> {
         let at = |place: Place<'a>| members.get(&place).into_iter().flatten().copied();
         let path = self.member_path(owner);
         if self.family(owner.0) == Family::Ruby {
-            let mut found: Vec<Id> = at(Place::RubyPath(path)).collect();
+            let mut found: Vec<Id> = at(Place::AnyFilePath(path)).collect();
             // Two programs of a repository can define one class each with the
             // same name, thus the `initialize` of the file of the class comes
             // first.
@@ -1003,9 +1008,15 @@ impl<'a> Resolver<'a> {
         if let Some(first) = self.partials().first.get(&owner) {
             return at(Place::Type(*first)).collect();
         }
-        at(Place::Path(owner.0, path))
+        // Two C++ namespaces can have a type with one name.
+        let of_type = |id: &Id| {
+            let container = &self.facts(*id).container_path;
+            self.family(owner.0) != Family::C || *container == path || !self.is_cpp_type(container)
+        };
+        let outside = at(Place::AnyFile(name)).filter(|id| id.0 != owner.0);
+        at(Place::Path(owner.0, path.clone()))
             .chain(at(Place::Name(owner.0, name)))
-            .chain(at(Place::AnyFile(name)).filter(|id| id.0 != owner.0))
+            .chain(outside.filter(of_type))
             .collect()
     }
 

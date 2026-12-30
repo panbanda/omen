@@ -161,7 +161,12 @@ fn each_row_tells_if_it_is_test_code_in_each_language() {
             root,
             &json!({"query": extensions, "exclude_tests": true, "top_k": 1000, "limit": 0}),
         );
-        assert_eq!(mcp["result"], excluded, "{language}");
+        // The CLI puts diagnostics in the report. MCP puts the same block
+        // in the envelope, alongside the result.
+        let mut expected = excluded;
+        let unread = expected.as_object_mut().unwrap().remove("not_analyzed");
+        assert_eq!(mcp.get("not_analyzed"), unread.as_ref(), "{language}");
+        assert_eq!(mcp["result"], expected, "{language}");
     }
 }
 
@@ -475,4 +480,105 @@ fn a_search_for_functions_gives_the_types_when_no_function_agrees() {
         .unwrap();
     let sarif: Value = serde_json::from_slice(&sarif.stdout).unwrap();
     assert_eq!(sarif["runs"][0]["results"].as_array().unwrap().len(), 2);
+}
+
+fn force_index(root: &Path) -> (bool, String) {
+    let output = omen(root)
+        .args(["search", "index", "--force"])
+        .output()
+        .unwrap();
+    let messages = String::from_utf8(output.stderr).unwrap();
+    (output.status.success(), messages)
+}
+
+/// Each query sees the old index or the new index, and never an empty one.
+#[test]
+fn a_forced_index_and_a_query_at_the_same_time_are_correct() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    for number in 0..5 {
+        let source = format!("def copied_{number}():\n    return copied\n");
+        std::fs::write(root.join(format!("f{number}.py")), source).unwrap();
+    }
+    query_with_messages(root, "copied");
+    for round in 0..8 {
+        std::thread::scope(|scope| {
+            let queries = [(); 2].map(|()| scope.spawn(|| query_with_messages(root, "copied")));
+            let (success, messages) = force_index(root);
+            assert!(success, "round {round}: {messages}");
+            assert!(messages.contains("Indexed 5 files"), "{round}: {messages}");
+            for query in queries {
+                let (report, messages) = query.join().unwrap();
+                assert_eq!(report["total_symbols"], 5, "round {round}: {messages}");
+                assert_eq!(report["results"].as_array().unwrap().len(), 5);
+            }
+        });
+    }
+}
+
+/// A connection that is open during `--force` reads the rows of the new index.
+/// The file stays, thus the connection does not read a deleted database.
+#[test]
+fn a_forced_index_replaces_the_rows_and_not_the_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::write(root.join("a.py"), "def one():\n    pass\n").unwrap();
+    query_with_messages(root, "one");
+    let connection = rusqlite::Connection::open(root.join(".omen/search.db")).unwrap();
+    let names = || -> Vec<String> {
+        let mut statement = connection
+            .prepare("SELECT symbol_name FROM symbols ORDER BY symbol_name")
+            .unwrap();
+        let rows = statement.query_map([], |row| row.get(0)).unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    };
+    // The hash of the file does not show that its rows are gone.
+    connection.execute_batch("DELETE FROM symbols").unwrap();
+    assert_eq!(names(), [""; 0]);
+    let (success, messages) = force_index(root);
+    assert!(success, "{messages}");
+    assert_eq!(names(), ["one"]);
+}
+
+/// `--force` repairs an index that SQLite cannot read, and an index with the
+/// tables of a different program.
+#[test]
+fn a_forced_index_repairs_a_damaged_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let mut source = String::new();
+    for number in 0..200 {
+        source.push_str(&format!("def one_{number}():\n    return {number}\n\n"));
+    }
+    std::fs::write(root.join("a.py"), source).unwrap();
+    let (expected, _) = query_with_messages(root, "return");
+    let file = root.join(".omen/search.db");
+    let healthy = std::fs::read(&file).unwrap();
+    let mut damaged = healthy.clone();
+    // The first page has the header and the names of the tables.
+    damaged[4096..].fill(0xa5);
+    let other = root.join("other.db");
+    rusqlite::Connection::open(&other)
+        .unwrap()
+        .execute_batch("CREATE TABLE meta (name TEXT); CREATE TABLE symbols (id INTEGER);")
+        .unwrap();
+    let foreign = std::fs::read(&other).unwrap();
+    for (name, content, is_deleted) in [
+        ("not a database", b"text ".repeat(500), true),
+        ("damaged pages", damaged, true),
+        ("other tables", foreign, false),
+    ] {
+        std::fs::write(&file, content).unwrap();
+        let (success, messages) = force_index(root);
+        assert!(success, "{name}: {messages}");
+        assert!(messages.contains("Indexed 1 files"), "{name}: {messages}");
+        assert_eq!(
+            messages.contains("damaged"),
+            is_deleted,
+            "{name}: {messages}"
+        );
+        let (report, messages) = query_with_messages(root, "return");
+        assert_eq!(report, expected, "{name}");
+        assert_eq!(messages, "", "{name}");
+    }
 }

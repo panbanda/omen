@@ -4,7 +4,10 @@
 //! not call a forge API.
 
 use super::mermaid;
-use super::model::{ChangeSet, FileChange, FindingKind, NewFinding, SymbolChange};
+use super::model::{
+    ChangeSet, ChangeState, FileChange, FindingKind, NewFinding, SymbolChange, TestChangeKind,
+};
+use crate::test_coverage::{FileRow, ReportState};
 
 /// The first line of the comment. A CI step finds its own comment with it.
 pub const MARKER: &str = "<!-- omen:diff -->";
@@ -14,6 +17,9 @@ pub const MARKER: &str = "<!-- omen:diff -->";
 pub const DEFAULT_MAX_BYTES: usize = 60000;
 
 pub const DEFAULT_MAX_NODES: usize = 30;
+
+/// The cap of the line ranges in one cell.
+const MAX_LINE_RANGES: usize = 8;
 
 #[derive(Debug, Clone)]
 pub struct CommentOptions {
@@ -155,17 +161,43 @@ fn header(changes: &ChangeSet) -> String {
                 summary.cyclomatic_before, summary.cyclomatic_after
             ),
         ),
+        (
+            "Tests",
+            format!(
+                "+{} added, -{} removed, {} disabled",
+                summary.tests_added, summary.tests_removed, summary.tests_disabled
+            ),
+        ),
         ("New stubs", summary.new_stubs.to_string()),
         ("New debt comments", summary.new_satd.to_string()),
+        (
+            "Functions above a complexity limit, new or grown",
+            summary.new_complexity.to_string(),
+        ),
         ("Hotspots touched", summary.hotspots_touched.to_string()),
     ];
+    let covered = changes.coverage.is_some().then(|| {
+        let totals = summary
+            .uncovered_changed_lines
+            .zip(summary.executable_changed_lines);
+        let value = match totals {
+            Some((uncovered, executable)) => format!("{uncovered} of {executable}"),
+            None => "no executable line".to_string(),
+        };
+        ("Changed lines that no test ran", value)
+    });
     let mut text = format!(
-        "{MARKER}\n## Omen diff\n\nBase {} (merge base with {}), head {}.\n\n| Measure | Value |\n| --- | --- |\n",
+        "{MARKER}\n## Omen diff\n\nBase {} (merge base with {}), head {}{}.\n\n| Measure | Value |\n| --- | --- |\n",
         code(&changes.base),
         code(&changes.target),
-        code(&changes.head)
+        code(&changes.head),
+        if changes.worktree {
+            " with the changes of the working tree"
+        } else {
+            ""
+        }
     );
-    for (name, value) in rows {
+    for (name, value) in rows.into_iter().chain(covered) {
         text.push_str(&format!("| {name} | {value} |\n"));
     }
     let not_analyzed = changes.not_analyzed.as_ref();
@@ -184,6 +216,7 @@ pub fn minimum_bytes(changes: &ChangeSet) -> usize {
 
 fn own_sections<'a>(changes: &'a ChangeSet, options: &'a CommentOptions) -> Vec<Section<'a>> {
     vec![
+        (1, Box::new(|budget| tests_section(changes, budget))),
         (4, Box::new(|budget| symbols_section(changes, budget))),
         (1, Box::new(|budget| signatures_section(changes, budget))),
         (
@@ -313,7 +346,15 @@ fn omitted(count: usize, what: &str, command: &str) -> String {
 }
 
 fn full_command(changes: &ChangeSet) -> String {
-    format!("omen diff -t {} -f markdown --max-bytes 0", changes.target)
+    let worktree = if changes.worktree { " --worktree" } else { "" };
+    let coverage = match changes.coverage {
+        Some(_) => " --coverage FILE",
+        None => "",
+    };
+    format!(
+        "omen diff -t {}{worktree}{coverage} -f markdown --max-bytes 0",
+        changes.target
+    )
 }
 
 fn sorted_symbols(changes: &ChangeSet) -> Vec<&SymbolChange> {
@@ -333,6 +374,103 @@ fn complexity_cell(symbol: &SymbolChange) -> String {
     )
 }
 
+/// The tests that call the symbol and that run. The disabled tests are apart.
+fn tests_cell(symbol: &SymbolChange) -> String {
+    let disabled = symbol.disabled_test_callers();
+    let active = symbol.test_callers() - disabled;
+    if disabled == 0 {
+        active.to_string()
+    } else {
+        format!("{active} (+{disabled} disabled)")
+    }
+}
+
+/// The tests that the branch removes or disables. It is the first section:
+/// without these tests, a green run tells less than before.
+fn tests_section(changes: &ChangeSet, budget: usize) -> String {
+    if changes.test_changes.is_empty() {
+        return String::new();
+    }
+    let rows = changes
+        .test_changes
+        .iter()
+        .map(|test| {
+            let change = match test.change {
+                TestChangeKind::Removed => "- removed".to_string(),
+                TestChangeKind::Disabled => format!(
+                    "disabled by {}",
+                    code(test.form.as_deref().unwrap_or_default())
+                ),
+            };
+            format!(
+                "| {change} | {} | {} |\n",
+                code(&test.name),
+                code(&format!("{}:{}", test.file, test.line))
+            )
+        })
+        .collect();
+    let command = full_command(changes);
+    Rows {
+        head:
+            "\n### Tests removed or disabled\n\n| Change | Test | Location |\n| --- | --- | --- |\n"
+                .to_string(),
+        rows,
+        tail: "",
+        note: Box::new(move |count| omitted(count, "tests", &command)),
+    }
+    .fit(budget)
+}
+
+/// The changed lines of a symbol that no test ran, for example `2 of 5: 14-15`.
+/// A file that the report does not measure has no number.
+fn coverage_cell(symbol: &SymbolChange, state: &ReportState) -> String {
+    let has = |files: &[FileRow]| files.iter().any(|row| row.file == symbol.file);
+    match &symbol.coverage {
+        Some(coverage) if coverage.executable_changed_lines > 0 => {
+            let lines = &coverage.uncovered_lines;
+            let count = format!("{} of {}", lines.len(), coverage.executable_changed_lines);
+            if lines.is_empty() {
+                count
+            } else {
+                format!("{count}: {}", line_ranges(lines))
+            }
+        }
+        _ if symbol.state == ChangeState::Removed => "none".to_string(),
+        _ if has(&state.not_in_report) => "not in report".to_string(),
+        _ if has(&state.out_of_date) => "report out of date".to_string(),
+        _ => "none".to_string(),
+    }
+}
+
+/// Lines as ranges, for example `3, 7-9`. The lines are in order.
+fn line_ranges(lines: &[u32]) -> String {
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for line in lines {
+        match ranges.last_mut() {
+            Some((_, last)) if *last + 1 == *line => *last = *line,
+            _ => ranges.push((*line, *line)),
+        }
+    }
+    let shown: Vec<String> = ranges
+        .iter()
+        .take(MAX_LINE_RANGES)
+        .map(|(first, last)| {
+            if first == last {
+                first.to_string()
+            } else {
+                format!("{first}-{last}")
+            }
+        })
+        .collect();
+    let more = ranges.len() - shown.len();
+    let more = if more > 0 {
+        format!(", and {more} more")
+    } else {
+        String::new()
+    };
+    format!("{}{more}", shown.join(", "))
+}
+
 fn symbols_section(changes: &ChangeSet, budget: usize) -> String {
     let symbols = sorted_symbols(changes);
     if symbols.is_empty() {
@@ -341,8 +479,11 @@ fn symbols_section(changes: &ChangeSet, budget: usize) -> String {
     let rows = symbols
         .iter()
         .map(|symbol| {
+            let covered = changes.coverage.as_ref().map_or(String::new(), |state| {
+                format!(" {} |", coverage_cell(symbol, state))
+            });
             format!(
-                "| {} {} | {} | {} | {} | {} / {} | {} | {} |\n",
+                "| {} {} | {} | {} | {} | {} / {} | {} | {} |{covered}\n",
                 symbol.state.prefix(),
                 symbol.state.name(),
                 code(display(&symbol.key)),
@@ -350,14 +491,18 @@ fn symbols_section(changes: &ChangeSet, budget: usize) -> String {
                 complexity_cell(symbol),
                 symbol.direct_callers.len(),
                 symbol.transitive_callers,
-                symbol.test_callers(),
+                tests_cell(symbol),
                 symbol.weakest_basis.as_deref().unwrap_or("none"),
             )
         })
         .collect();
     let command = full_command(changes);
+    let (title, rule) = match changes.coverage {
+        Some(_) => (" Changed lines that no test ran |", " --- |"),
+        None => ("", ""),
+    };
     Rows {
-        head: "\n### Changed symbols\n\n| Change | Symbol | Location | Complexity | Direct / transitive callers | Tests | Weakest edge |\n| --- | --- | --- | --- | --- | --- | --- |\n".to_string(),
+        head: format!("\n### Changed symbols\n\n| Change | Symbol | Location | Complexity | Direct / transitive callers | Tests | Weakest edge |{title}\n| --- | --- | --- | --- | --- | --- | --- |{rule}\n"),
         rows,
         tail: "",
         note: Box::new(move |count| omitted(count, "symbols", &command)),
@@ -470,6 +615,7 @@ fn findings_section(changes: &ChangeSet, budget: usize) -> String {
             let kind = match finding.kind {
                 FindingKind::Stub => "stub",
                 FindingKind::Satd => "debt comment",
+                FindingKind::Complexity => "complexity",
             };
             format!(
                 "- {kind}: {} {}\n",
@@ -482,7 +628,10 @@ fn findings_section(changes: &ChangeSet, budget: usize) -> String {
     Rows {
         head: format!(
             "\n{}",
-            details("New stubs and debt comments", findings.len())
+            details(
+                "New stubs, debt comments, and complex functions",
+                findings.len()
+            )
         ),
         rows,
         tail: DETAILS_END,
@@ -506,7 +655,11 @@ fn callers_section(changes: &ChangeSet, budget: usize) -> String {
                 .direct_callers
                 .iter()
                 .map(|caller| {
-                    let test = if caller.is_test { " (test)" } else { "" };
+                    let test = match (caller.test_disabled, caller.is_test) {
+                        (true, _) => " (disabled test)",
+                        (_, true) => " (test)",
+                        _ => "",
+                    };
                     format!(
                         "{} at {}{test}",
                         code(display(&caller.key)),
@@ -621,10 +774,13 @@ mod tests {
                 file: "app/main.rs".to_string(),
                 line: 4,
                 is_test: false,
+                test_disabled: false,
             }],
             transitive_callers: 3,
             weakest_basis: Some("same_file".to_string()),
             is_test: false,
+            moved_from: None,
+            coverage: None,
         }
     }
 
@@ -633,6 +789,7 @@ mod tests {
             target: "main".to_string(),
             base: "aaaaaaa".to_string(),
             head: "bbbbbbb".to_string(),
+            worktree: false,
             summary: Summary {
                 files_changed: 2,
                 lines_added: 20,
@@ -645,7 +802,13 @@ mod tests {
                 cyclomatic_after: 5,
                 new_stubs: 1,
                 new_satd: 2,
+                new_complexity: 0,
                 hotspots_touched: 1,
+                tests_added: 0,
+                tests_removed: 1,
+                tests_disabled: 1,
+                executable_changed_lines: None,
+                uncovered_changed_lines: None,
             },
             symbols: vec![
                 symbol("src/a.rs#run", ChangeState::Changed, Some(3), Some(5)),
@@ -664,8 +827,26 @@ mod tests {
             }],
             notes: Vec::new(),
             not_analyzed: None,
+            test_changes: vec![
+                TestChange {
+                    name: "tests.area_is_exact".to_string(),
+                    file: "app/shapes.rs".to_string(),
+                    line: 30,
+                    change: TestChangeKind::Removed,
+                    form: None,
+                },
+                TestChange {
+                    name: "tests.area_of_zero".to_string(),
+                    file: "app/shapes.rs".to_string(),
+                    line: 40,
+                    change: TestChangeKind::Disabled,
+                    form: Some("#[ignore]".to_string()),
+                },
+            ],
             new_findings: vec![NewFinding {
                 kind: FindingKind::Stub,
+                category: "not_implemented".to_string(),
+                severity: "high".to_string(),
                 file: "src/a.rs".to_string(),
                 line: 12,
                 detail: "todo!()".to_string(),
@@ -682,6 +863,8 @@ mod tests {
                 ],
             },
             security: None,
+            coverage: None,
+            files_read: 2,
         }
     }
 
@@ -787,9 +970,50 @@ mod tests {
             text.contains("| Cyclomatic complexity of the changed symbols | 3 -> 5 (+2) |"),
             "{text}"
         );
+        assert!(
+            text.contains("| Tests | +0 added, -1 removed, 1 disabled |"),
+            "{text}"
+        );
         assert!(text.contains("| New stubs | 1 |"), "{text}");
         assert!(text.contains("| New debt comments | 2 |"), "{text}");
         assert!(text.contains("| Hotspots touched | 1 |"), "{text}");
+    }
+
+    #[test]
+    fn test_removed_and_disabled_tests_are_the_first_section() {
+        let text = default_render(&sample());
+        assert!(
+            text.contains("| - removed | `tests.area_is_exact` | `app/shapes.rs:30` |"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "| disabled by `#[ignore]` | `tests.area_of_zero` | `app/shapes.rs:40` |"
+            ),
+            "{text}"
+        );
+        let place = |heading: &str| text.find(heading).expect("heading");
+        assert!(place("### Tests removed or disabled") < place("### Changed symbols"));
+        let mut changes = sample();
+        changes.test_changes.clear();
+        assert!(!default_render(&changes).contains("### Tests removed"));
+    }
+
+    #[test]
+    fn test_disabled_test_callers_are_apart_from_the_active_ones() {
+        let mut changes = sample();
+        for (number, disabled) in [(1, false), (2, true)] {
+            changes.symbols[0].direct_callers.push(CallerRef {
+                key: format!("app/main.rs#test{number}"),
+                file: "app/main.rs".to_string(),
+                line: number,
+                is_test: true,
+                test_disabled: disabled,
+            });
+        }
+        let text = default_render(&changes);
+        assert!(text.contains("| 3 / 3 | 1 (+1 disabled) |"), "{text}");
+        assert!(text.contains("(disabled test)"), "{text}");
     }
 
     #[test]
@@ -811,6 +1035,71 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("| CC none -> 1, CG none -> 3 |"), "{text}");
+    }
+
+    #[test]
+    fn test_coverage_adds_one_column_and_one_row_of_the_summary() {
+        let without = default_render(&sample());
+        assert!(!without.contains("no test ran"));
+
+        let mut changes = sample();
+        let row = |file: &str| FileRow {
+            file: file.to_string(),
+            is_test: false,
+        };
+        changes.coverage = Some(ReportState {
+            not_in_report: vec![row("src/new.rs")],
+            out_of_date: vec![row("src/old.rs")],
+            newer_than_report: Vec::new(),
+        });
+        changes.summary.executable_changed_lines = Some(9);
+        changes.summary.uncovered_changed_lines = Some(3);
+        let measured = |executable, uncovered: &[u32]| {
+            Some(SymbolCoverage {
+                executable_changed_lines: executable,
+                uncovered_lines: uncovered.to_vec(),
+            })
+        };
+        changes.symbols[0].coverage = measured(9, &[12, 14, 15]);
+        changes.symbols[1].coverage = measured(0, &[]);
+        changes.symbols.extend([
+            symbol("src/new.rs#a", ChangeState::Added, None, Some(1)),
+            symbol("src/old.rs#b", ChangeState::Added, None, Some(1)),
+        ]);
+        let text = default_render(&changes);
+        assert!(
+            text.contains("| Changed lines that no test ran | 3 of 9 |"),
+            "{text}"
+        );
+        let cell_of = |name: &str| {
+            let row = text.lines().find(|line| line.contains(name)).unwrap();
+            row.trim_end_matches(" |")
+                .rsplit(" | ")
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(
+            cell_of("| Weakest edge |"),
+            "Changed lines that no test ran"
+        );
+        assert_eq!(cell_of("~ changed | `run`"), "3 of 9: 12, 14-15");
+        assert_eq!(cell_of("+ added | `helper`"), "none");
+        assert_eq!(cell_of("- removed | `old`"), "none");
+        assert_eq!(cell_of("`src/new.rs:10`"), "not in report");
+        assert_eq!(cell_of("`src/old.rs:10`"), "report out of date");
+
+        changes.summary.executable_changed_lines = None;
+        changes.summary.uncovered_changed_lines = None;
+        let text = default_render(&changes);
+        assert!(text.contains("| Changed lines that no test ran | no executable line |"));
+    }
+
+    #[test]
+    fn test_line_ranges_have_a_cap() {
+        assert_eq!(line_ranges(&[3, 7, 8, 9]), "3, 7-9");
+        let lines: Vec<u32> = (0..12).map(|n| n * 2 + 1).collect();
+        assert_eq!(line_ranges(&lines), "1, 3, 5, 7, 9, 11, 13, 15, and 4 more");
     }
 
     #[test]

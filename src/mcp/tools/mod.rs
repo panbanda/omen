@@ -217,13 +217,14 @@ impl ToolSpec {
 }
 
 /// The tools in the sequence that `tools/list` shows them.
-static TOOLS: [&ToolSpec; 26] = [
+static TOOLS: [&ToolSpec; 27] = [
     &navigation::CONTEXT,
     &navigation::OUTLINE,
     &analysis::COMPLEXITY,
     &analysis::SATD,
     &analysis::DEADCODE,
     &analysis::STUBS,
+    &analysis::WEAK_TESTS,
     &analysis::CHURN,
     &analysis::CLONES,
     &analysis::DEFECT,

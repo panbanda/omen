@@ -13,8 +13,10 @@ Base `7537d9d` (merge base with `main`), head `e0a576e`.
 | Symbols | +3 added, -1 removed, ~3 changed |
 | Callers affected | 0 |
 | Cyclomatic complexity of the changed symbols | 4 -> 9 (+5) |
+| Tests | +0 added, -0 removed, 0 disabled |
 | New stubs | 1 |
 | New debt comments | 1 |
+| Functions above a complexity limit, new or grown | 0 |
 | Hotspots touched | 1 |
 
 ### Changed symbols
@@ -79,7 +81,7 @@ flowchart LR
 </details>
 
 <details>
-<summary>New stubs and debt comments (2)</summary>
+<summary>New stubs, debt comments, and complex functions (2)</summary>
 
 - debt comment: `src/shapes.rs:15` `// TODO: replace this estimate`
 - stub: `src/shapes.rs:21` `todo!()`

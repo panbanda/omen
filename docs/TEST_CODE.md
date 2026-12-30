@@ -45,7 +45,7 @@ path follows no test convention.
 | C# | The class of a method that is a test entry. | A method with an attribute of NUnit, xUnit, or MSTest, such as `[Test]`, `[Fact]`, `[Theory]`, and `[TestMethod]`. A class with `[TestFixture]` or `[TestClass]`. |
 | Ruby | The body of a class whose superclass is `Minitest::Test`, `Minitest::Spec`, or a name that ends in `TestCase` or `IntegrationTest`. A block of `describe`, `it`, `specify`, `shared_examples`, `shared_examples_for`, or `shared_context`, also with the receiver `RSpec`. | Such a class, and its `test_*`, `setup`, and `teardown` methods. In a test file: a `test_*` method. |
 | PHP | The body of a class that extends a class whose name ends in `TestCase`. The class of a method that is a test entry. | Such a class, and its `test*` methods and hook methods such as `setUp`. A method with `#[Test]` or a related PHPUnit attribute. A method whose documentation comment has `@test`, `@before`, `@after`, or `@dataProvider`. |
-| C, C++ | The body of a use of a test macro: `TEST`, `TEST_F`, `TEST_P`, `TYPED_TEST`, `TYPED_TEST_P`, `TEST_CASE`, `TEST_CASE_METHOD`, `SCENARIO`, `BOOST_AUTO_TEST_CASE`, `BOOST_FIXTURE_TEST_CASE`, `Test`, and `ParameterizedTest`. | The function that the macro defines, when the grammar gives a function. In a C test file: a function whose name starts with `test` (Unity). |
+| C, C++ | The body of a use of a test macro: `TEST`, `TEST_F`, `TEST_P`, `TYPED_TEST`, `TYPED_TEST_P`, `TEST_CASE`, `TEST_CASE_METHOD`, `SCENARIO`, `BOOST_AUTO_TEST_CASE`, `BOOST_FIXTURE_TEST_CASE`, `Test`, `ParameterizedTest`, and `IGNORE_TEST`. The macro can be in a namespace or in a `#if` block. | The function that the macro defines, when the grammar gives a function. In a C test file: a function whose name starts with `test` (Unity). |
 | Bash | No syntax. A Bats file has the extension `.bats`, and omen does not read it. | In a test file: a function whose name starts with `test` (shUnit2). |
 
 These conditions are not test code:
@@ -57,16 +57,47 @@ These conditions are not test code:
   use the name `context`.
 - An ECMAScript call such as `it.next()` or `hooks.beforeEach(run)`.
 
+## The tests
+
+`src/index/test_cases.rs` reads the test code and gives the tests of a file:
+the units that a test runner reports. A hook, a fixture, a benchmark, a fuzz
+target, and an example are test entries, but they are not tests. In
+JavaScript, TypeScript, and RSpec a test is a call with a title and a
+callback, and it has no symbol. Its name has the titles of its suites. A call
+that gives the name of a function in place of a callback is not a test here.
+
+Each test has the form that disables it, when the source disables it without a
+condition. The form can be on the test, on its class, on its suite, or on its
+module:
+
+| Language | Forms |
+|---|---|
+| Rust | `#[ignore]` |
+| Python | `@pytest.mark.skip`, `@pytest.mark.skipif(True)`, `@unittest.skip`, `pytestmark`, and a call of `pytest.skip` or `self.skipTest` as the first statement |
+| JavaScript, JSX, TypeScript, TSX | `it.skip`, `test.fixme`, `describe.skip`, `xit`, `xtest`, `xdescribe`, the option `skip: true`, and a call of `this.skip` or `t.skip` as the first statement |
+| Go | A call of `t.Skip`, `t.Skipf`, or `t.SkipNow` as the first statement |
+| Java | `@Disabled`, `@Ignore`, `@Test(enabled = false)`, and a call of `Assumptions.abort` or `assumeTrue(false)` as the first statement |
+| C# | `Skip = "..."` in `[Fact]` and `[Theory]`, `[Ignore]`, `[Explicit]`, and a call of `Assert.Ignore`, `Assert.Inconclusive`, or `Assert.Skip` as the first statement |
+| Ruby | `xit`, `xdescribe`, `xcontext`, `:skip`, `skip: true`, and a call of `skip` or `omit` as the first statement |
+| PHP | A call of `markTestSkipped` or `markTestIncomplete` as the first statement |
+| C, C++ | The prefix `DISABLED_`, `GTEST_SKIP`, `TEST_IGNORE`, `IGNORE_TEST`, `.disabled = true`, the tag `[.]`, `doctest::skip()`, `boost::unit_test::disabled()`, and `#if 0` |
+| Bash | A call of `startSkipping` as the first statement |
+
+A skip with a condition, such as `@pytest.mark.skipif(sys.platform == "win32")`
+or `if testing.Short() { t.Skip() }`, does not disable the test.
+
 ## The consumers
 
 | Consumer | Use |
 |---|---|
 | `deadcode` | A test entry is not dead code, and each definition that it reaches is used. Each item has `is_test`. |
 | `security` | A sink in test code, and an entry point in test code, has `in_test: true`. |
-| `diff` | A caller that is test code has `is_test: true`, and the column `Tests` counts these callers. |
+| `diff` | A caller that is test code has `is_test: true`, and the column `Tests` counts these callers. The disabled tests are apart. |
+| `weak-tests` | The report has the tests of the test code. See "The tests". |
 | `impact`, `symbol` | Each caller and each callee has `is_test`. |
 | `task_context` | A symbol that is test code has the role hint `test_candidate`, with the basis `test_syntax_or_path`. |
 | `tdg` | The critical defects of test code are not in the result. |
+| `temporal` | A coupling with a test file is not a hidden coupling. |
 | `clones` | The clones of Rust test code are not in the result. |
 | `search` | Each result has `is_test`. The cache keeps the module declarations of each Rust file, thus a change of `#[cfg(test)] mod name;` also changes the rows of the module file. |
 | Each list of files or of symbols | Each row has `is_test`, and `--exclude-tests` removes the test rows. See `docs/LISTS_AND_WINDOWS.md`. |

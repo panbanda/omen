@@ -308,7 +308,8 @@ impl Analyzer {
         let root = ctx.files.root();
         let coverage = match &self.coverage_path {
             Some(path) => {
-                Some(coverage::parse_auto(path)?.for_repository(root, &go_modules(ctx.files))?)
+                let modules = coverage::go_modules(root, ctx.files.files().iter().cloned());
+                Some(coverage::parse_auto(path)?.for_repository(root, &modules)?)
             }
             None => None,
         };
@@ -356,7 +357,7 @@ impl Analyzer {
         if self.incremental {
             let base_ref = match &self.base_ref {
                 Some(base_ref) => base_ref.clone(),
-                None => super::changes::detect_default_branch(root)?,
+                None => crate::git::GitRepo::open(root)?.default_branch()?,
             };
             let total = mutants.len();
             mutants = ci::IncrementalMutation::new(&base_ref).filter_to_changes(mutants, root)?;
@@ -591,34 +592,6 @@ fn test_code_index(ctx: &AnalysisContext<'_>) -> Result<Arc<crate::index::build:
     context.code_index()
 }
 
-/// The name and the directory of each Go module that has a file of the set.
-fn go_modules(files: &FileSet) -> Vec<(String, PathBuf)> {
-    let directories: BTreeSet<&Path> = files
-        .files()
-        .iter()
-        .filter(|file| file.extension().is_some_and(|extension| extension == "go"))
-        .flat_map(|file| file.ancestors().skip(1))
-        .collect();
-    directories
-        .into_iter()
-        .filter_map(|directory| {
-            let manifest = files.root().join(directory).join("go.mod");
-            let text = std::fs::read_to_string(manifest).ok()?;
-            let name = text.lines().find_map(|line| {
-                let name = line.trim().strip_prefix("module ")?;
-                Some(
-                    name.split("//")
-                        .next()?
-                        .trim()
-                        .trim_matches('"')
-                        .to_string(),
-                )
-            })?;
-            Some((name, directory.to_path_buf()))
-        })
-        .collect()
-}
-
 impl AnalyzerTrait for Analyzer {
     type Output = Analysis;
 
@@ -827,14 +800,15 @@ pub struct Summary {
 }
 
 impl Summary {
-    /// The reason why the options of the run left no mutant to test. The score
-    /// then has no meaning, and a gate must not read it. A run in which each
-    /// mutant is a build error or a timeout, or has no coverage, gives no reason.
+    /// The reason why the run had no mutant to test: the files have none, or
+    /// the options removed each of them. The score then has no meaning, and a
+    /// gate must not read it. A run in which each mutant is a build error or a
+    /// timeout, or has no coverage, gives no reason.
     pub fn reason_without_result(&self) -> Option<String> {
-        if self.total_mutants == 0
-            || self.uncovered > 0
-            || self.skipped + self.equivalent != self.total_mutants
-        {
+        if self.total_mutants + self.uncovered == 0 {
+            return Some("the selected files have no mutant".to_string());
+        }
+        if self.uncovered > 0 || self.skipped + self.equivalent != self.total_mutants {
             return None;
         }
         Some(format!(

@@ -65,6 +65,7 @@ const MIRRORS: &[Mirror] = &[
     mirror("satd", &["satd"]),
     mirror("deadcode", &["deadcode"]),
     mirror("stubs", &["stubs"]),
+    mirror("weak_tests", &["weak-tests"]),
     mirror("churn", &["churn"]).option(&["--since", "3650d"], r#"{"since": "3650d"}"#),
     mirror("clones", &["clones"]).option(&["--include-tests"], r#"{"include_tests": true}"#),
     mirror("defect", &["defect"]).option(&["--since", "3650d"], r#"{"since": "3650d"}"#),
@@ -372,6 +373,7 @@ const PRIMARY_LISTS: &[(&str, &str)] = &[
     ("satd", "/items"),
     ("deadcode", "/items"),
     ("stubs", "/stubs"),
+    ("weak_tests", "/weak_tests"),
     ("churn", "/files"),
     ("clones", "/clones"),
     ("defect", "/files"),
@@ -396,6 +398,14 @@ const PRIMARY_LISTS: &[(&str, &str)] = &[
 /// The tools whose primary list is permitted to be empty on the fixture,
 /// each with the configuration label and the reason.
 const ALLOWED_EMPTY: &[((&str, &str), &str)] = &[
+    (
+        ("defaults", "weak_tests"),
+        "The fixture has no weak test, and the snapshots of other commands read the fixture. The file tests/weak_tests.rs gives weak tests to the command.",
+    ),
+    (
+        ("configuration", "weak_tests"),
+        "The fixture has no weak test, and the snapshots of other commands read the fixture. The file tests/weak_tests.rs gives weak tests to the command.",
+    ),
     (
         ("defaults", "flags"),
         "No flag provider is on by default. The configuration test and the option of `flags` give items.",
@@ -552,11 +562,13 @@ const PARAMETER_FLAGS: &[((&str, &str), &str)] = &[
     (("clones", "include_tests"), "include_tests"),
     (("diff", "base"), "target"),
     (("diff", "max_callers"), "max_callers"),
+    (("diff", "worktree"), "worktree"),
     (("churn", "since"), "since"),
     (("changes", "since"), "since"),
     (("defect", "since"), "since"),
     (("hotspot", "since"), "since"),
     (("temporal", "since"), "since"),
+    (("temporal", "hidden_only"), "hidden_only"),
     (("flags", "provider"), "provider"),
     (("flags", "stale_days"), "stale_days"),
     (("search", "query"), "query"),
@@ -565,6 +577,8 @@ const PARAMETER_FLAGS: &[((&str, &str), &str)] = &[
     (("search", "files"), "files"),
     (("search", "kind"), "kind"),
     (("search", "max_complexity"), "max_complexity"),
+    (("diff", "coverage"), "coverage"),
+    (("complexity", "coverage"), "coverage"),
     (("search", "include_projects"), "include_project"),
     (("get_symbol", "name"), "name"),
     // The flag is the opposite of the parameter.
@@ -615,6 +629,10 @@ const MCP_ONLY: &[((&str, &str), &str)] = &[
     (
         ("diff", "head"),
         "An alias of `base` that the tool keeps for old clients.",
+    ),
+    (
+        ("tdg", "max_defects"),
+        "The CLI lists each critical defect. The tool has a limit to keep its result small.",
     ),
     (("repomap", "max_symbols"), NO_FLAG_FIXED_VALUE),
     (("repomap", "compact"), TABLE_ENCODING),
@@ -681,6 +699,14 @@ const CLI_ONLY: &[((&str, &str), &str)] = &[
     (("complexity", "max_cognitive"), GATE),
     (("stubs", "gate"), GATE),
     (("stubs", "gate_severity"), GATE),
+    (("weak-tests", "gate"), GATE),
+    (("weak-tests", "gate_kinds"), GATE),
+    (
+        ("weak-tests", "exclude_tests"),
+        "Each row is a test, thus the flag removes each row.",
+    ),
+    (("diff", "gate"), GATE),
+    (("diff", "gate_kind"), GATE),
     (("security", "gate"), GATE),
     (("security", "target"), GATE),
     (("security", "gate_category"), GATE),

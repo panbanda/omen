@@ -24,6 +24,7 @@ use super::model::{
     NO_ARITY,
 };
 use super::name_path::NamePath;
+use super::test_cases::{test_cases, TestCase};
 use super::test_code::{self, MarkContext, MarkTable, TestMark};
 use crate::core::Language;
 use crate::parser::ParseResult;
@@ -313,6 +314,24 @@ pub struct ReferenceFacts {
     /// What the call runs when its name is a Bash alias. The resolver
     /// resolves the name of the alias value in place of the name of the reference.
     pub alias: Option<crate::index::lang::bash::Alias>,
+}
+
+/// A name that a C++ declaration gives to a different definition: a type alias,
+/// `using scope::name;`, `using namespace name;`, or `inline namespace name`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedName {
+    /// The name. It is `*` for a namespace whose names the scope has too.
+    pub name: String,
+    /// The names of the scopes that contain the declaration.
+    pub container_path: NamePath,
+    /// The path of the definition, without template arguments. It starts with
+    /// `::` when it starts at the global scope. `None` when the syntax does
+    /// not name one definition, as `typename T::type` does not.
+    pub target: Option<String>,
+    /// The byte where the declaration starts.
+    pub start: usize,
+    /// The end of the block, when the declaration is in a block of a function.
+    pub block_end: Option<usize>,
 }
 
 /// The names of a receiver. The receivers of the calls of one chain share the
@@ -1037,6 +1056,31 @@ pub trait LanguageSpec: Sync {
         self.call_syntax().call_kinds()
     }
 
+    /// Each node kind for which the walk calls `scoped_names`.
+    fn scoped_name_kinds(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
+
+    /// Adds the names that a node gives to a different definition.
+    fn scoped_names(
+        &self,
+        _node: Node<'_>,
+        _context: &Context<'_, '_>,
+        _out: &mut Vec<ScopedName>,
+    ) {
+    }
+
+    /// Each node kind for which the walk calls `converted_types`.
+    fn conversion_kinds(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
+
+    /// The names of the types that a user-defined implicit conversion at a
+    /// node gives or takes.
+    fn converted_types(&self, _node: Node<'_>, _context: &Context<'_, '_>) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Describes the call at a node. The default reads the table.
     fn call<'tree>(&self, node: Node<'tree>, context: &Context<'_, 'tree>) -> Option<Call<'tree>> {
         self.call_syntax().call(node, context)
@@ -1626,6 +1670,12 @@ struct Extractor<'a, 'tree> {
     /// The local name and the exported name of each export of a name of this
     /// file under a different name.
     export_aliases: Vec<(String, String)>,
+    scoped_name_kinds: Vec<&'static str>,
+    /// See `FileSymbols::scoped_names`.
+    scoped_names: Vec<ScopedName>,
+    conversion_kinds: Vec<&'static str>,
+    /// See `FileSymbols::converted_types`.
+    converted_types: BTreeSet<String>,
     language: Language,
     members: Option<Recorder>,
     memo: Memo,
@@ -1650,6 +1700,8 @@ struct KindFacts {
     scope: bool,
     test_mark: bool,
     generated: bool,
+    scoped_name: bool,
+    conversion: bool,
     rule: Option<DefinitionRule>,
     region: Option<RegionKind>,
     /// The roles of the kind in the facts of the members, as `members::kind_bits` gives.
@@ -1677,6 +1729,8 @@ impl<'tree> Extractor<'_, 'tree> {
             scope: self.spec.scope_kinds().contains(&kind),
             test_mark: self.test_mark_kinds.contains(&kind),
             generated: self.generated_kinds.contains(&kind),
+            scoped_name: self.scoped_name_kinds.contains(&kind),
+            conversion: self.conversion_kinds.contains(&kind),
             rule: self.rules.get(kind).copied(),
             region: self.region_kinds.of(kind),
             member_bits: self.members.as_ref().map_or(0, |recorder| {
@@ -1962,6 +2016,8 @@ impl<'tree> Extractor<'_, 'tree> {
             scope: opens_scope,
             test_mark,
             generated,
+            scoped_name,
+            conversion,
             rule,
             region,
             member_bits,
@@ -2099,6 +2155,16 @@ impl<'tree> Extractor<'_, 'tree> {
         if generated {
             let drafts = self.generated_drafts(node);
             self.found.extend(drafts);
+        }
+        if scoped_name {
+            let mut names = Vec::new();
+            self.spec
+                .scoped_names(node, &self.context(node), &mut names);
+            self.scoped_names.extend(names);
+        }
+        if conversion {
+            let types = self.spec.converted_types(node, &self.context(node));
+            self.converted_types.extend(types);
         }
         if opens_scope {
             let implementation = self.spec.implementation(node, &self.context(node));
@@ -2443,6 +2509,8 @@ pub struct FileSymbols {
     /// The whole file is test code: its path follows a test convention, or a
     /// `#[cfg(test)]` declaration of a different file names it.
     pub test_file: bool,
+    /// The tests of the file, in source order. See `crate::index::test_cases`.
+    pub test_cases: Vec<TestCase>,
     /// The export table of the file has only its own names and its named
     /// re-exports, because its wildcard re-exports need more work than the
     /// cap of `crate::index::export_tables` gives.
@@ -2458,6 +2526,12 @@ pub struct FileSymbols {
     /// The namespaces of the `global using` directives of a C# file. They
     /// apply to each file of the project.
     pub global_usings: Vec<String>,
+    /// The C++ names that a declaration gives to a different definition, in
+    /// source order.
+    pub scoped_names: Vec<ScopedName>,
+    /// The names of the C# types that a user-defined implicit conversion of
+    /// the file gives or takes.
+    pub converted_types: BTreeSet<String>,
     /// The Rust traits that a type implements: the type and the trait of each
     /// `impl Trait for Type`, with their paths given from the file.
     pub implementations: Vec<(String, String)>,
@@ -3137,6 +3211,10 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
         loops: Vec::new(),
         open_regions: Vec::new(),
         export_aliases: Vec::new(),
+        scoped_name_kinds: spec.scoped_name_kinds(),
+        scoped_names: Vec::new(),
+        conversion_kinds: spec.conversion_kinds(),
+        converted_types: BTreeSet::new(),
         language: parsed.language,
         members: Recorder::new(parsed.language),
         memo: Memo::default(),
@@ -3614,6 +3692,15 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
     let (python_classes, attribute_writes) = python
         .map(|python| python.finish(&symbols))
         .unwrap_or_default();
+    let test_cases = test_cases(
+        parsed.root_node(),
+        &parsed.source,
+        parsed.language,
+        &symbols,
+        &imports,
+        &mark_table.ranges,
+        test_file,
+    );
     FileSymbols {
         file: file.to_string(),
         language: parsed.language,
@@ -3643,6 +3730,7 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
         test_ranges: mark_table.ranges,
         test_lines: mark_table.lines,
         test_file,
+        test_cases,
         barrel_not_resolved: false,
         component: parsed.component.clone(),
         csharp_project: None,
@@ -3652,6 +3740,8 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
         } else {
             Vec::new()
         },
+        scoped_names: extractor.scoped_names,
+        converted_types: extractor.converted_types,
         implementations,
     }
 }

@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::core::{FileSet, Result};
+use crate::core::{FileSet, NotAnalyzed, Result};
 
 pub use cache::EmbeddingCache;
 pub use search::{SearchEngine, SearchFilters, SearchKind, SearchOutput, SearchResult};
@@ -61,27 +61,57 @@ pub struct SemanticSearch {
     config: SearchConfig,
 }
 
+/// The file of the index. The function makes its directory if it can.
+fn cache_file(config: &SearchConfig, root_path: &Path) -> PathBuf {
+    let file = config
+        .cache_path
+        .clone()
+        .unwrap_or_else(|| root_path.join(".omen").join("search.db"));
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    file
+}
+
 impl SemanticSearch {
     /// Create a new semantic search instance.
     pub fn new(config: &SearchConfig, root_path: impl AsRef<Path>) -> Result<Self> {
         let root_path = root_path.as_ref().to_path_buf();
-
-        let cache_path = config
-            .cache_path
-            .clone()
-            .unwrap_or_else(|| root_path.join(".omen").join("search.db"));
-
-        if let Some(parent) = cache_path.parent() {
-            std::fs::create_dir_all(parent).ok();
-        }
-
-        let cache = EmbeddingCache::open(&cache_path)?;
-
+        let cache = EmbeddingCache::open(&cache_file(config, &root_path))?;
         Ok(Self {
             cache,
             root_path,
             config: config.clone(),
         })
+    }
+
+    /// Builds the full index again. The old index stays until the new one is
+    /// complete, thus a search at the same time is correct. Only a file that
+    /// SQLite cannot read is deleted.
+    pub fn rebuild(
+        config: &SearchConfig,
+        root_path: impl AsRef<Path>,
+        files: &FileSet,
+    ) -> Result<(Self, SyncStats)> {
+        let root_path = root_path.as_ref();
+        let cache_file = cache_file(config, root_path);
+        let build = || {
+            let search = Self {
+                cache: EmbeddingCache::connect(&cache_file)?,
+                root_path: root_path.to_path_buf(),
+                config: config.clone(),
+            };
+            let stats = SyncManager::new(&search.cache).rebuild(files, root_path)?;
+            Ok((search, stats))
+        };
+        match build() {
+            Err(_) if cache::is_damaged(&cache_file) => {
+                eprintln!("Removed the damaged index: {}", cache_file.display());
+                cache::delete_files(&cache_file)?;
+                build()
+            }
+            built => built,
+        }
     }
 
     /// An index that is only in memory. It is empty before the first run of
@@ -96,19 +126,38 @@ impl SemanticSearch {
 
     /// Index the repository (or update the index).
     pub fn index(&self, file_config: &Config) -> Result<SyncStats> {
-        self.index_with_notice(file_config, &mut |_| {})
+        let files = FileSet::from_path(&self.root_path, file_config)?;
+        self.index_files(&files, &mut |_| {})
     }
 
-    /// Updates the index. `notice` gets the work before it starts, and only
-    /// when the index is not up to date.
-    pub fn index_with_notice(
+    /// Updates the index with the files of the project. `notice` gets the work
+    /// before it starts, and only when the index is not up to date.
+    pub fn index_files(
         &self,
-        file_config: &Config,
+        files: &FileSet,
         notice: &mut dyn FnMut(PendingWork),
     ) -> Result<SyncStats> {
-        let file_set = FileSet::from_path(&self.root_path, file_config)?;
-        let sync_manager = SyncManager::new(&self.cache);
-        sync_manager.sync_with_notice(&file_set, &self.root_path, notice)
+        SyncManager::new(&self.cache).sync_with_notice(files, &self.root_path, notice)
+    }
+
+    /// The files that the index does not have, or whose tree has a syntax
+    /// error. `files` made the index. `name` gives the name of a file in the
+    /// block, and only the files with a name that `accepts` accepts are there.
+    pub fn not_analyzed(
+        &self,
+        files: &FileSet,
+        name: impl Fn(&str) -> String,
+        accepts: impl Fn(&str) -> bool,
+    ) -> Result<NotAnalyzed> {
+        let syntax_errors: Vec<String> = self
+            .cache
+            .syntax_errors()?
+            .iter()
+            .map(|file| name(file))
+            .filter(|file| accepts(file))
+            .collect();
+        let files = files.retain(|file| accepts(&name(&file.to_string_lossy())));
+        Ok(NotAnalyzed::of_files(&files, &syntax_errors))
     }
 
     /// Search for symbols matching the query.

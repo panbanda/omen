@@ -2878,6 +2878,7 @@ fn test_each_repository_command_gives_the_same_output_from_each_working_director
         &["complexity"],
         &["satd"],
         &["stubs"],
+        &["weak-tests"],
         &["deadcode"],
         &["churn"],
         &["clones"],
@@ -3020,7 +3021,7 @@ fn test_all_applies_top_to_each_section_as_the_single_command_does() {
     let all: serde_json::Value =
         serde_json::from_str(&all_output(&["-f", "json", "all", "--top", "1"])).unwrap();
     let sections = all["analyzers"].as_array().unwrap();
-    assert_eq!(sections.len(), 19, "`--top` must not remove a section");
+    assert_eq!(sections.len(), 20, "`--top` must not remove a section");
 
     for command in ["satd", "stubs", "complexity"] {
         let single: serde_json::Value =
@@ -3070,6 +3071,12 @@ const GATE_CASES: &[GateCase] = &[
         arguments: &["stubs"],
         thresholds: "",
         source: "pub fn later() -> u32 { todo!() }\n",
+    },
+    GateCase {
+        command: "weak_tests",
+        arguments: &["weak-tests"],
+        thresholds: "",
+        source: "#[test]\nfn nothing() {}\n",
     },
     #[cfg(feature = "mutation")]
     GateCase {
@@ -3290,6 +3297,7 @@ fn test_top_lists_the_same_items_in_json_and_markdown_for_each_command() {
         (&["complexity"], None),
         (&["satd"], None),
         (&["stubs"], None),
+        (&["weak-tests"], None),
         (&["deadcode"], None),
         (&["churn"], None),
         (&["clones"], None),
@@ -3850,6 +3858,7 @@ fn test_each_analyzer_reads_a_cpp_header_with_the_extension_h_as_cpp() {
         &["cohesion"],
         &["deadcode"],
         &["stubs"],
+        &["weak-tests"],
         &["satd"],
         &["tdg"],
         &["repomap"],

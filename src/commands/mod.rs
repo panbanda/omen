@@ -19,6 +19,7 @@ pub mod analyzers;
 pub mod benchmark;
 pub mod complexity;
 pub mod context;
+pub mod coverage;
 pub mod diff;
 pub mod eval;
 pub mod gate;
@@ -37,6 +38,7 @@ pub mod security;
 pub mod stubs;
 pub mod symbol;
 pub mod test_rows;
+pub mod weak_tests;
 #[cfg(test)]
 pub(crate) mod testing {
     use std::path::PathBuf;

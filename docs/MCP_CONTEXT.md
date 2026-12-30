@@ -83,6 +83,8 @@ takes: the value in the configuration, or the built-in default.
 | `changes` | `since` | `changes.since` (30d). The value `all` is an `invalid_argument` error. |
 | `hotspot` | `since` | `hotspot.since` (90d) |
 | `temporal` | `since` | `30d` |
+| `temporal` | `hidden_only` | `false` |
+| `tdg` | `max_defects` | 10. The CLI has no limit. The value 0 removes the limit. |
 | each tool with `exclude_tests` | `exclude_tests` | `false` |
 | `flags` | `provider` | `feature_flags.providers` |
 | `flags` | `stale_days` | `feature_flags.stale_days` (90) |
@@ -219,19 +221,28 @@ the keys that the tool gave before. The change set adds these keys:
 | Key | Value |
 |---|---|
 | `head` | The short hash of `HEAD`. `merge_base` is the base. |
-| `summary` | The counts of the full change set: the files, the lines, the added, removed, and changed symbols, the callers affected, the cyclomatic complexity before and after, the new stubs, the new debt comments, and the hotspots touched. |
+| `worktree` | `true` when the call has `worktree: true`. Absent in each other call. |
+| `summary` | The counts of the full change set: the files, the lines, the added, removed, and changed symbols, the callers affected, the cyclomatic complexity before and after, the new stubs, the new debt comments, the new or grown functions above a complexity limit (`new_complexity`), and the hotspots touched. With `coverage`, also `executable_changed_lines` and `uncovered_changed_lines`. |
 | `symbols` | The primary list. Each entry is one symbol that the branch added, removed, or changed. |
 | `files` | Each changed file with its lines, its changed symbols, its maximum cyclomatic complexity, its hotspot severity, and its owners. |
-| `new_findings` | Each stub and each debt comment that the head has and the base does not have. |
+| `new_findings` | Each stub and each debt comment that the head has and the base does not have, and each function that is new above a limit of `[complexity]` or that is above a limit and grew. `kind` is `stub`, `satd`, or `complexity`. A problem of a function or a file that only moved is not new. |
+| `coverage` | The changed files that the coverage report does not measure as they are now. Absent without the parameter `coverage`. |
+| `test_changes` | Each test that the branch removes or disables, with `name`, `file`, `line`, `change` (`removed` or `disabled`), and `form`, the part of the source that disables the test. A test without a symbol has its titles as its name. |
 | `notes` | The limits of this change set that the reader must know. |
 | `security` | The sinks, the entry points, and the paths that the branch adds or removes, and the changed symbols on a path. |
 
 One entry of `symbols` has `key`, `name`, `kind`, `file`, `line`, `state`,
 `is_test`, `signature_before`, `signature_after`, `complexity_before`,
 `complexity_after`, `direct_callers`, `direct_caller_count`,
-`test_caller_count`, `direct_callers_omitted`, `transitive_callers`, and
-`weakest_basis`. `state` is `added`, `removed`, or `changed`. Each caller has
-`key`, `file`, `line`, and `is_test`. Give a `key` to `get_symbol` or `impact`.
+`test_caller_count`, `disabled_test_caller_count`, `direct_callers_omitted`,
+`transitive_callers`, and `weakest_basis`. `state` is `added`, `removed`, or
+`changed`. Each caller has `key`, `file`, `line`, and `is_test`. A caller that
+is a test that the source disables has `test_disabled: true`:
+`test_caller_count` counts it, and `disabled_test_caller_count` gives the
+number of these callers. Give a `key` to `get_symbol` or `impact`. A test of
+JavaScript, TypeScript, or RSpec is a callback without a symbol. Its key is
+the file, `#`, and its titles, and `get_symbol` does not accept it.
+An added function that moved has `moved_from`, the key of the removed one.
 
 The order of `symbols` puts the entries with the most effect first:
 
@@ -241,16 +252,33 @@ The order of `symbols` puts the entries with the most effect first:
 4. The key decides between two symbols that are equal in the other rules.
 
 The Markdown comment of `omen diff -f markdown` uses the same order. A symbol
-is test code when its file is a test file or its name starts with `test_` or
-`Test`. The same rule gives `is_test` of a caller.
+is test code by the rule of `docs/TEST_CODE.md`. The same rule gives `is_test`
+of a caller.
 
 `limit` and `offset` page `symbols`. `summary` is always the count of the full
 change set. `max_callers` (default 20) is the maximum number of
 `direct_callers` of one symbol. The callers that are not test code come first.
-`direct_caller_count` and `test_caller_count` are always complete, and
+`direct_caller_count`, `test_caller_count`, and `disabled_test_caller_count`
+are always complete, and
 `direct_callers_omitted` is the number of callers that the cap removed. The
 value 0 removes the cap. The lists `files`, `new_findings`, and the lists in
 `security` have no cap.
+
+With `worktree: true`, the head is the files on disk: the staged changes, the
+other changes, and the files that git does not track and does not ignore. Use it
+to check an edit before the commit. The tool does not have the gate of the
+command: `new_findings` and `security.sinks_added` have what the gate counts.
+
+`coverage` is the path of the report of a test run: LCOV, LLVM-cov JSON,
+Istanbul JSON, coverage.py JSON, or a Go cover profile. The path is relative to
+the root of the server. The tool does not run the tests. Each symbol then has
+`executable_changed_lines` and `uncovered_lines`. A symbol of a file in
+`coverage.not_in_report` or in `coverage.out_of_date` does not have them, because
+the report does not measure the file. A file in `coverage.newer_than_report`
+changed after the report, thus its numbers can be wrong. A file that is not a
+coverage report of the repository gives the error `invalid_argument`.
+`complexity` has the same parameter, and each function then has
+`executable_lines` and `covered_lines`. See `docs/COMPLEXITY.md`.
 
 The result does not have the call graph of the Markdown comment. Call `impact`
 with a key for the callers of one symbol. When the branch has no changes,
@@ -266,6 +294,10 @@ definitions that `exclude_tests` removed and that the other filters accept.
 Each search first updates the index in `.omen/search.db`, so that it agrees
 with the present files. When the server cannot write that file, it makes the
 index in memory for each search and writes a warning on stderr. An empty `include_projects` is the same as no `include_projects`.
+If the client supplies `_meta.progressToken` on a search call, the server sends
+`notifications/progress` when it checks the indexes, starts a project update,
+and begins ranking results. The first search builds any missing index.
+
 
 `kind` selects the list. `function`, the default, searches in functions,
 methods, and constructors. `type` searches in classes, structs, interfaces,

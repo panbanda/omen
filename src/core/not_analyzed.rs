@@ -76,6 +76,39 @@ impl NotAnalyzed {
         }
     }
 
+    /// The block of the files of an analysis that does not read the Vue
+    /// components.
+    pub fn of_files<'a>(
+        files: &FileSet,
+        syntax_errors: impl IntoIterator<Item = &'a String>,
+    ) -> Self {
+        Self {
+            unsupported_languages: count_languages(files.unsupported(), files.components().len()),
+            ..Self::of_index(files, syntax_errors)
+        }
+    }
+
+    /// Adds the block of different files. The names stay the first names of
+    /// all, because each list has its first names.
+    pub fn merge(&mut self, other: Self) {
+        for one in other.unsupported_languages {
+            let known = self.unsupported_languages.iter_mut();
+            match known.into_iter().find(|at| at.language == one.language) {
+                Some(known) => known.files += one.files,
+                None => self.unsupported_languages.push(one),
+            }
+        }
+        sort_languages(&mut self.unsupported_languages);
+        merge_files(&mut self.syntax_errors, other.syntax_errors);
+        merge_files(&mut self.over_size_limit, other.over_size_limit);
+    }
+
+    /// Adds the files that are too large for the measure of the complexity.
+    pub fn with_over_size_limit<'a>(mut self, files: impl IntoIterator<Item = &'a String>) -> Self {
+        self.over_size_limit = NamedFiles::of(files);
+        self
+    }
+
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
@@ -141,6 +174,25 @@ impl NotAnalyzed {
     }
 }
 
+fn merge_files(files: &mut Option<NamedFiles>, other: Option<NamedFiles>) {
+    let Some(other) = other else {
+        return;
+    };
+    let Some(files) = files else {
+        *files = Some(other);
+        return;
+    };
+    files.total += other.total;
+    files.files.extend(other.files);
+    files.files.sort();
+    files.files.truncate(NAMED_FILES);
+}
+
+fn sort_languages(languages: &mut [LanguageFiles]) {
+    languages
+        .sort_by(|left, right| (right.files, &left.language).cmp(&(left.files, &right.language)));
+}
+
 fn files_word(count: usize) -> &'static str {
     if count == 1 {
         "file"
@@ -172,8 +224,7 @@ fn count_languages<'a>(
             files,
         })
         .collect();
-    languages
-        .sort_by(|left, right| (right.files, &left.language).cmp(&(left.files, &right.language)));
+    sort_languages(&mut languages);
     languages
 }
 
@@ -262,6 +313,33 @@ mod tests {
         block.add_to(&mut report);
         assert_eq!(report, json!({"summary": {"total": 1}}));
         assert_eq!(block.sentence(), None);
+    }
+
+    #[test]
+    fn two_blocks_give_the_counts_and_the_first_names_of_all_the_files() {
+        let mut both = block(&["a.kt"], &["b.py", "d.py", "f.py", "h.py", "j.py", "l.py"]);
+        both.merge(block(&["b.kt", "c.swift"], &["a.py", "c.py"]));
+        both.merge(block(&["d.swift", "e.swift"], &[]));
+        assert_eq!(
+            serde_json::to_value(&both).unwrap(),
+            json!({
+                "unsupported_languages": [
+                    {"language": "Swift", "files": 3},
+                    {"language": "Kotlin", "files": 2}
+                ],
+                "syntax_errors": {"total": 8, "files": ["a.py", "b.py", "c.py", "d.py", "f.py"]}
+            })
+        );
+    }
+
+    #[test]
+    fn a_component_is_in_the_block_of_an_analysis_that_does_not_read_it() {
+        let files = ["App.vue", "a.py"].map(PathBuf::from).to_vec();
+        let set = FileSet::from_files(PathBuf::from("."), files);
+        assert!(NotAnalyzed::of_index(&set, []).is_empty());
+        let block = NotAnalyzed::of_files(&set, []);
+        assert_eq!(block.unsupported_languages[0].language, "Vue");
+        assert!(block.has_unread_files());
     }
 
     #[test]

@@ -1,0 +1,40 @@
+---
+source: tests/output_shape.rs
+expression: "shape(&response, &dynamic_key_objects)"
+---
+{
+  "id": "number",
+  "jsonrpc": "string",
+  "result": {
+    "content": [
+      {
+        "text": {
+          "has_more": "bool",
+          "hints": [],
+          "index": "null",
+          "next_offset": "null",
+          "offset": "number",
+          "result": {
+            "summary": {
+              "can_fail": "number",
+              "conditional_skip": "number",
+              "disabled": "number",
+              "findings": "number",
+              "no_assertion": "number",
+              "not_known": "number",
+              "not_known_reasons": {},
+              "tautology": "number",
+              "total_tests": "number"
+            },
+            "weak_tests": []
+          },
+          "returned": "number",
+          "tool": "string",
+          "total_items": "number",
+          "truncated": []
+        },
+        "type": "string"
+      }
+    ]
+  }
+}

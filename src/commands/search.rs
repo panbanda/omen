@@ -4,9 +4,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use super::not_analyzed::tell;
 use crate::cli::{SearchQueryArgs, SearchSubcommand};
 use crate::config::Config;
-use crate::core::{Error, Result};
+use crate::core::{Error, FileSet, Result};
 use crate::output::Format;
 use crate::semantic::multi_repo::Projects;
 use crate::semantic::search::{find, SearchKind, SearchResult};
@@ -27,16 +28,15 @@ pub fn run(
 
     match subcommand {
         SearchSubcommand::Index(args) => {
-            if args.force {
-                // Remove existing cache
-                let cache_path = index_path(path);
-                if cache_path.exists() {
-                    std::fs::remove_file(&cache_path)?;
-                    eprintln!("Removed existing index: {}", cache_path.display());
-                }
-            }
-            let search = SemanticSearch::new(&SearchConfig::default(), path)?;
-            let stats = search.index(config)?;
+            let files = FileSet::from_path(path, config)?;
+            let (search, stats) = if args.force {
+                SemanticSearch::rebuild(&SearchConfig::default(), path, &files)?
+            } else {
+                let search = SemanticSearch::new(&SearchConfig::default(), path)?;
+                let stats = search.index_files(&files, &mut |_| {})?;
+                (search, stats)
+            };
+            tell(&search.not_analyzed(&files, str::to_string, |_| true)?);
             if args.force {
                 eprintln!(
                     "Indexed {} files ({} symbols), {} errors",
@@ -65,6 +65,7 @@ pub fn run(
             output.results.drain(..offset.min(output.results.len()));
             // `--offset` pages `results`. `--kind type` pages the types.
             output.types.truncate(limit);
+            tell(&output.not_analyzed);
 
             match format {
                 Format::Json | Format::JsonCompact | Format::Mermaid => {
@@ -127,10 +128,6 @@ fn say_results(out: &mut dyn Write, results: &[SearchResult]) -> Result<()> {
     Ok(())
 }
 
-fn index_path(project: &Path) -> PathBuf {
-    project.join(".omen").join("search.db")
-}
-
 /// The first `count` results of a query in the root and in the projects of
 /// `--include-project`. Each index is up to date before the search, as in the
 /// MCP tool.
@@ -181,15 +178,12 @@ fn query(
         &args.query,
         &filters,
         |file| filter.accepts(file),
-        |kind, basis| projects.fit(kind, basis).map(Arc::new),
+        |kind| projects.corpus(kind).map(Arc::new),
     )?;
-    Ok(SearchOutput::new(
-        &args.query,
-        root,
-        args.kind,
-        found,
-        count,
-    ))
+    Ok(SearchOutput {
+        not_analyzed: projects.not_analyzed(&filter)?,
+        ..SearchOutput::new(&args.query, root, args.kind, found, count)
+    })
 }
 
 /// The values of a flag that takes a list with commas.

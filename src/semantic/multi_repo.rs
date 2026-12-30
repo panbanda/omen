@@ -8,15 +8,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::config::Config;
-use crate::core::{Error, Result};
+use crate::core::{Error, FileSet, NotAnalyzed, Result};
 
 use super::search::{documents, SearchKind};
-use super::tfidf::{MatchBasis, TfidfEngine};
+use super::tfidf::Corpus;
 use super::{PendingWork, SearchConfig, SemanticSearch};
 
 /// The indexes that one search reads.
 pub struct Projects {
     searches: Vec<SemanticSearch>,
+    /// The files of each project. An update sets them.
+    files: Vec<FileSet>,
     /// The error of each index that omen could not open.
     problems: Vec<Option<Error>>,
     /// The label of each project. It is empty when the root is the only project.
@@ -49,6 +51,7 @@ impl Projects {
                 project_labels(&paths)
             },
             searches,
+            files: Vec::new(),
             problems,
         })
     }
@@ -61,6 +64,7 @@ impl Projects {
     /// directory, it makes the index in memory. The search then gives the same
     /// results, and `notify` gets the reason.
     pub fn update(&mut self, config: &Config, notify: &mut dyn FnMut(Notice<'_>)) -> Result<()> {
+        self.files.clear();
         let projects = self.searches.iter_mut().zip(&mut self.problems);
         for (position, (search, problem)) in projects.enumerate() {
             let project = search.root_path.clone();
@@ -71,9 +75,10 @@ impl Projects {
                 own = Config::load_default(&project)?;
                 &own
             };
+            let files = FileSet::from_path(&project, config)?;
             let updated = match problem.take() {
                 Some(problem) => Err(problem),
-                None => search.index_with_notice(config, &mut |work| {
+                None => search.index_files(&files, &mut |work| {
                     notify(Notice::Update {
                         project: &project,
                         work,
@@ -82,13 +87,14 @@ impl Projects {
             };
             if let Err(reason) = updated {
                 let in_memory = SemanticSearch::in_memory(&SearchConfig::default(), &project)?;
-                in_memory.index(config)?;
+                in_memory.index_files(&files, &mut |_| {})?;
                 *search = in_memory;
                 notify(Notice::InMemory {
                     project: &project,
                     reason: &reason,
                 });
             }
+            self.files.push(files);
         }
         Ok(())
     }
@@ -104,14 +110,29 @@ impl Projects {
         &self.labels
     }
 
-    /// Fits one engine from the symbols of one kind of all the projects.
-    pub fn fit(&self, kind: SearchKind, basis: MatchBasis) -> Result<TfidfEngine> {
+    /// The files in which the search did not look, or not in all their code,
+    /// after an update. A file that the filter does not accept is not there.
+    pub fn not_analyzed(&self, filter: &FileFilter) -> Result<NotAnalyzed> {
+        let mut all = NotAnalyzed::default();
+        for (position, (search, files)) in self.searches.iter().zip(&self.files).enumerate() {
+            let label = self.labels.get(position);
+            let name = |file: &str| match label {
+                Some(label) => format!("[{label}] {file}"),
+                None => file.to_string(),
+            };
+            all.merge(search.not_analyzed(files, name, |file| filter.accepts(file))?);
+        }
+        Ok(all)
+    }
+
+    /// The symbols of one kind of all the projects.
+    pub fn corpus(&self, kind: SearchKind) -> Result<Corpus> {
         let mut docs = Vec::new();
         for (position, search) in self.searches.iter().enumerate() {
             let label = self.labels.get(position).map(String::as_str);
             docs.extend(documents(&search.cache, kind, label)?);
         }
-        Ok(TfidfEngine::fit_by(basis, &docs))
+        Ok(Corpus::new(docs))
     }
 
     /// The filter for the `files` option of a search. Without files, it
@@ -207,25 +228,20 @@ type EngineKey = Vec<(PathBuf, Option<String>, blake3::Hash)>;
 /// uses two.
 const MAX_PROJECT_SETS: usize = 2;
 
-/// The engines of one state of a set of projects.
-type Engines = Vec<((SearchKind, MatchBasis), Arc<TfidfEngine>)>;
+/// The documents of one state of a set of projects, with their engines.
+type Corpora = Vec<(SearchKind, Arc<Corpus>)>;
 
-/// The fitted engines that a server keeps. The fit is most of the time of a
-/// search, and its result is the same until an index changes.
+/// The documents and the fitted engines that a server keeps. The fit is most of
+/// the time of a search, and its result is the same until an index changes.
 #[derive(Default)]
 pub struct EngineCache {
     /// The engines of the last search are at the end.
-    engines: Vec<(EngineKey, Engines)>,
+    engines: Vec<(EngineKey, Corpora)>,
 }
 
 impl EngineCache {
-    /// The engine of the projects in their present state.
-    pub fn load(
-        &mut self,
-        projects: &Projects,
-        kind: SearchKind,
-        basis: MatchBasis,
-    ) -> Result<Arc<TfidfEngine>> {
+    /// The symbols of the projects in their present state.
+    pub fn corpus(&mut self, projects: &Projects, kind: SearchKind) -> Result<Arc<Corpus>> {
         // In a read transaction, the digest and the symbols are of one state,
         // also when a different process writes the index.
         let transactions = projects
@@ -242,7 +258,7 @@ impl EngineCache {
             ));
         }
         let known = self.engines.iter().position(|(known, _)| *known == key);
-        let (key, mut fitted) = match known {
+        let (key, mut corpora) = match known {
             Some(position) => self.engines.remove(position),
             None => {
                 let paths = |key: &EngineKey| -> Vec<PathBuf> {
@@ -254,20 +270,20 @@ impl EngineCache {
                 if self.engines.len() == MAX_PROJECT_SETS {
                     self.engines.remove(0);
                 }
-                (key, Engines::new())
+                (key, Corpora::new())
             }
         };
-        let engine = match fitted.iter().find(|(known, _)| *known == (kind, basis)) {
-            Some((_, engine)) => Arc::clone(engine),
+        let corpus = match corpora.iter().find(|(known, _)| *known == kind) {
+            Some((_, corpus)) => Arc::clone(corpus),
             None => {
-                let engine = Arc::new(projects.fit(kind, basis)?);
-                fitted.push(((kind, basis), Arc::clone(&engine)));
-                engine
+                let corpus = Arc::new(projects.corpus(kind)?);
+                corpora.push((kind, Arc::clone(&corpus)));
+                corpus
             }
         };
         drop(transactions);
-        self.engines.push((key, fitted));
-        Ok(engine)
+        self.engines.push((key, corpora));
+        Ok(corpus)
     }
 }
 
@@ -321,6 +337,7 @@ fn directory_name(path: &Path) -> String {
 mod tests {
     use super::*;
     use crate::semantic::search::ranked_definitions;
+    use crate::semantic::tfidf::MatchBasis;
     use crate::semantic::SearchResult;
 
     /// A project with one indexed Rust file.
@@ -337,7 +354,12 @@ mod tests {
             .unwrap();
     }
 
-    fn search(engine: &TfidfEngine, query: &str) -> Vec<SearchResult> {
+    fn functions(projects: &Projects) -> Arc<Corpus> {
+        Arc::new(projects.corpus(SearchKind::Function).unwrap())
+    }
+
+    fn search(corpus: &Corpus, query: &str) -> Vec<SearchResult> {
+        let engine = corpus.engine(MatchBasis::Words);
         ranked_definitions(engine, query, usize::MAX, |_, _| true)
     }
 
@@ -389,9 +411,7 @@ mod tests {
         write_project(&second, "pub fn parse_args() { read(); }\n");
 
         let projects = Projects::open(&first, std::slice::from_ref(&second)).unwrap();
-        let engine = projects
-            .fit(SearchKind::Function, MatchBasis::Words)
-            .unwrap();
+        let engine = functions(&projects);
         assert_eq!(engine.len(), 2);
         let results = search(&engine, "read");
         let mut found = files(&results);
@@ -399,13 +419,7 @@ mod tests {
         assert_eq!(found, ["[app-2] lib.rs", "[app] lib.rs"]);
 
         let alone = Projects::open(&first, &[]).unwrap();
-        assert_eq!(
-            files(&search(
-                &alone.fit(SearchKind::Function, MatchBasis::Words).unwrap(),
-                "read"
-            )),
-            ["lib.rs"]
-        );
+        assert_eq!(files(&search(&functions(&alone), "read")), ["lib.rs"]);
     }
 
     /// Updates the projects and gives the notices.
@@ -437,12 +451,7 @@ mod tests {
             "{notices:?}"
         );
         assert_eq!(update(&mut projects), [""; 0]);
-        let results = search(
-            &projects
-                .fit(SearchKind::Function, MatchBasis::Words)
-                .unwrap(),
-            "read",
-        );
+        let results = search(&functions(&projects), "read");
         assert_eq!(files(&results), ["a.rs", "b.rs"]);
     }
 
@@ -465,12 +474,7 @@ mod tests {
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert!(notices[0].contains("other/.omen/search.db"), "{notices:?}");
         assert!(notices[0].contains("in memory"), "{notices:?}");
-        let results = search(
-            &projects
-                .fit(SearchKind::Function, MatchBasis::Words)
-                .unwrap(),
-            "read",
-        );
+        let results = search(&functions(&projects), "read");
         assert_eq!(files(&results), ["[other] lib.rs", "[root] lib.rs"]);
 
         // The file of the index is not a database.
@@ -479,16 +483,7 @@ mod tests {
         std::fs::write(other.join(".omen/search.db"), "text ".repeat(500)).unwrap();
         let mut projects = Projects::open(&other, &[]).unwrap();
         assert_eq!(update(&mut projects).len(), 1);
-        assert_eq!(
-            search(
-                &projects
-                    .fit(SearchKind::Function, MatchBasis::Words)
-                    .unwrap(),
-                "read"
-            )
-            .len(),
-            1
-        );
+        assert_eq!(search(&functions(&projects), "read").len(), 1);
     }
 
     #[test]
@@ -535,55 +530,41 @@ mod tests {
         let both = || Projects::open(&root, std::slice::from_ref(&other)).unwrap();
 
         let mut cache = EngineCache::default();
-        let engine = cache
-            .load(&alone(), SearchKind::Function, MatchBasis::Words)
-            .unwrap();
-        let labelled = cache
-            .load(&both(), SearchKind::Function, MatchBasis::Words)
-            .unwrap();
+        let engine = cache.corpus(&alone(), SearchKind::Function).unwrap();
+        let labelled = cache.corpus(&both(), SearchKind::Function).unwrap();
         assert!(Arc::ptr_eq(
             &engine,
-            &cache
-                .load(&alone(), SearchKind::Function, MatchBasis::Words)
-                .unwrap()
+            &cache.corpus(&alone(), SearchKind::Function).unwrap()
         ));
         assert!(Arc::ptr_eq(
             &labelled,
-            &cache
-                .load(&both(), SearchKind::Function, MatchBasis::Words)
-                .unwrap()
+            &cache.corpus(&both(), SearchKind::Function).unwrap()
         ));
 
-        // The two bases of one set of projects stay together.
-        let parts = cache
-            .load(&alone(), SearchKind::Function, MatchBasis::IdentifierParts)
-            .unwrap();
-        assert!(!Arc::ptr_eq(&engine, &parts));
-        let again = cache
-            .load(&alone(), SearchKind::Function, MatchBasis::IdentifierParts)
-            .unwrap();
-        assert!(Arc::ptr_eq(&parts, &again));
-        let words = cache
-            .load(&alone(), SearchKind::Function, MatchBasis::Words)
-            .unwrap();
-        assert!(Arc::ptr_eq(&engine, &words));
+        // The two kinds of one set of projects stay together, and a corpus
+        // keeps the engine of each basis.
+        let types = cache.corpus(&alone(), SearchKind::Type).unwrap();
+        assert!(!Arc::ptr_eq(&engine, &types));
+        let again = cache.corpus(&alone(), SearchKind::Type).unwrap();
+        assert!(Arc::ptr_eq(&types, &again));
+        let functions = cache.corpus(&alone(), SearchKind::Function).unwrap();
+        assert!(Arc::ptr_eq(&engine, &functions));
+        for basis in [MatchBasis::Words, MatchBasis::IdentifierParts] {
+            assert!(std::ptr::eq(engine.engine(basis), functions.engine(basis)));
+        }
         assert_eq!(cache.engines.len(), MAX_PROJECT_SETS);
 
         // A changed file, a new file, and a removed file each change the index.
         std::fs::write(root.join("lib.rs"), "pub fn changed() { read(); }\n").unwrap();
         index(&root);
-        let changed = cache
-            .load(&alone(), SearchKind::Function, MatchBasis::Words)
-            .unwrap();
+        let changed = cache.corpus(&alone(), SearchKind::Function).unwrap();
         assert_eq!(search(&changed, "read")[0].symbol_name, "changed");
         assert_eq!(search(&changed, "read").len(), 1);
         std::fs::write(root.join("new.rs"), "pub fn added() { read(); }\n").unwrap();
         index(&root);
         assert_eq!(
             search(
-                &cache
-                    .load(&alone(), SearchKind::Function, MatchBasis::Words)
-                    .unwrap(),
+                &cache.corpus(&alone(), SearchKind::Function).unwrap(),
                 "read"
             )
             .len(),
@@ -592,17 +573,13 @@ mod tests {
         std::fs::remove_file(root.join("lib.rs")).unwrap();
         index(&root);
         let results = search(
-            &cache
-                .load(&alone(), SearchKind::Function, MatchBasis::Words)
-                .unwrap(),
+            &cache.corpus(&alone(), SearchKind::Function).unwrap(),
             "read",
         );
         assert_eq!(files(&results), ["new.rs"]);
         assert_eq!(
             files(&search(
-                &cache
-                    .load(&both(), SearchKind::Function, MatchBasis::Words)
-                    .unwrap(),
+                &cache.corpus(&both(), SearchKind::Function).unwrap(),
                 "added"
             ))
             .len(),
@@ -610,9 +587,7 @@ mod tests {
         );
 
         let more = Projects::open(&root, std::slice::from_ref(&third)).unwrap();
-        cache
-            .load(&more, SearchKind::Function, MatchBasis::Words)
-            .unwrap();
+        cache.corpus(&more, SearchKind::Function).unwrap();
         assert_eq!(cache.engines.len(), MAX_PROJECT_SETS);
     }
 }

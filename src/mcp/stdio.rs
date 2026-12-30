@@ -35,6 +35,7 @@ enum Event {
     End(std::io::Result<()>),
     /// The answer of the tool call with this number.
     Answer(u64, JsonRpcResponse),
+    Progress(u64, Value),
 }
 
 /// What the server does with a line, in the order of the lines.
@@ -51,13 +52,41 @@ struct Call {
 }
 
 thread_local! {
-    /// The cancellation flag of the tool call that runs on this thread.
+    static PROGRESS: RefCell<Option<Progress>> = const { RefCell::new(None) };
     static CANCELLED: RefCell<Arc<AtomicBool>> = RefCell::default();
 }
 
 /// The cancellation flag of the tool call that runs on this thread.
 pub(super) fn cancellation() -> Arc<AtomicBool> {
     CANCELLED.with(|flag| Arc::clone(&flag.borrow()))
+}
+
+struct Progress {
+    events: Sender<Event>,
+    number: u64,
+    token: Value,
+    step: u64,
+}
+
+/// Report completed steps on the call thread. Only the transport writes stdout.
+pub(super) fn progress(message: &str) {
+    PROGRESS.with_borrow_mut(|state| {
+        if let Some(state) = state {
+            state.step += 1;
+            let notification = serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {
+                    "progressToken": state.token,
+                    "progress": state.step,
+                    "message": message,
+                }
+            });
+            let _ = state
+                .events
+                .send(Event::Progress(state.number, notification));
+        }
+    });
 }
 
 /// Answers the lines of `reader` until its end.
@@ -126,6 +155,11 @@ where
                 "request line exceeds size limit".to_string(),
             )),
             Ok(Event::End(result)) => end = Some(result),
+            Ok(Event::Progress(number, notification)) => {
+                if call.as_ref().is_some_and(|call| call.number == number) {
+                    write_response(&mut writer, &notification)?;
+                }
+            }
             Ok(Event::Answer(number, response)) => {
                 // The answer of a cancelled call has a different number.
                 if call.as_ref().is_some_and(|call| call.number == number) {
@@ -184,6 +218,17 @@ fn start_call(
         .stack_size(CALL_STACK_SIZE)
         .spawn(move || {
             CANCELLED.set(cancelled);
+            if let Some(token) = request.params.as_ref()
+                .and_then(|params| params.pointer("/_meta/progressToken"))
+                .filter(|token| token.is_string() || token.is_number())
+            {
+                PROGRESS.set(Some(Progress {
+                    events: events.clone(),
+                    number,
+                    token: token.clone(),
+                    step: 0,
+                }));
+            }
             let id = request.id.clone();
             let response = catch_unwind(AssertUnwindSafe(|| server.handle_request(request)))
                 .unwrap_or_else(|_| JsonRpcResponse {
@@ -288,7 +333,7 @@ fn write_parse_error(writer: &mut impl Write, detail: &str) -> Result<()> {
     )
 }
 
-fn write_response(writer: &mut impl Write, response: &JsonRpcResponse) -> Result<()> {
+fn write_response(writer: &mut impl Write, response: &impl serde::Serialize) -> Result<()> {
     let mut line = serde_json::to_vec(response)?;
     line.push(b'\n');
     writer.write_all(&line)?;
@@ -318,6 +363,53 @@ pub(super) fn stdout_is_closed() -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cold_search_reports_progress_only_to_clients_that_request_it() {
+        for token in [json!("search-1"), json!(42), Value::Null] {
+            let directory = tempfile::tempdir().unwrap();
+            std::fs::write(
+                directory.path().join("a.py"),
+                "def available():\n    pass\n",
+            )
+            .unwrap();
+            let server = Arc::new(McpServer::new(
+                directory.path().to_path_buf(),
+                crate::config::Config::default(),
+            ));
+            let mut request = json!({"jsonrpc":"2.0", "id":1,"method":"tools/call",
+                "params":{"name":"search","arguments":{"query":"available"}}});
+            if !token.is_null() {
+                request["params"]["_meta"] = json!({"progressToken":token});
+            }
+            let mut output = Vec::new();
+            serve(
+                &server,
+                std::io::Cursor::new(format!("{request}\n")),
+                &mut output,
+                || false,
+            )
+            .unwrap();
+            let mut messages: Vec<Value> = String::from_utf8(output)
+                .unwrap()
+                .lines()
+                .map(|s| serde_json::from_str(s).unwrap())
+                .collect();
+            let answer = messages.pop().unwrap();
+            assert_eq!(answer["id"], 1);
+            assert!(answer.get("result").is_some(), "{answer}");
+            if token.is_null() {
+                assert!(messages.is_empty());
+            } else {
+                assert!(messages.len() >= 2, "{messages:?}");
+                for (i, m) in messages.iter().enumerate() {
+                    assert_eq!(m["method"], "notifications/progress");
+                    assert_eq!(m["params"]["progressToken"], token);
+                    assert_eq!(m["params"]["progress"], i + 1);
+                    assert!(m["params"]["message"].is_string());
+                }
+            }
+        }
+    }
     use super::*;
     use std::sync::mpsc::Receiver;
 

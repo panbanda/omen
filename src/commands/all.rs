@@ -129,6 +129,8 @@ fn run_with_source(
     let security_analyzer = crate::analyzers::security::Analyzer::from_config(config)?;
     let clones_analyzer = crate::analyzers::duplicates::Analyzer::from_config(config);
 
+    let weak_tests_analyzer = crate::analyzers::weak_tests::Analyzer::from_config(config);
+
     // Run analyzers in parallel using std::thread::scope.
     //
     // Group A: file-based analyzers (no git dependency)
@@ -150,6 +152,7 @@ fn run_with_source(
                 run_and_collect!(&ctx, crate::analyzers::flags::Analyzer, "flags"),
                 run_instance_and_collect!(&ctx, security_analyzer, "security"),
                 run_instance_and_collect!(&ctx, clones_analyzer, "clones"),
+                run_instance_and_collect!(&ctx, weak_tests_analyzer, "weak-tests"),
             ]
         });
 

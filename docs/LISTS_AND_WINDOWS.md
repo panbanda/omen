@@ -29,6 +29,7 @@ most important. A second key breaks each tie, so two runs give the same order.
 | `stubs` | `stubs` | Severity, from `high` to `low`. Then the file and the line. |
 | `tdg` | `files` | `total`, lowest first: a low score is much debt. Then the path. |
 | `temporal` | `couplings` | `coupling_strength`, highest first. Then the number of co-changes, then the paths. |
+| `weak-tests` | `weak_tests` | `no_assertion` and `tautology`, then `conditional_skip`, then `disabled`. Then the file and the line. |
 
 `security` gives its sinks in the order of the file and the position. A sink
 has no severity.
@@ -94,7 +95,9 @@ of what the analyzer read is for all files: `total_definitions` and
 A percentile or a rank of a row is also from all files.
 
 Filters that select no source file give a note on stderr, because the empty
-report then tells nothing about the code. A gate then passes.
+report then tells nothing about the code. A gate then passes. The gate of
+`security` is different: it compares the branch with its base, and no filter
+changes what it reads.
 
 `exclude` and `include_generated` of the configuration are different: they tell
 which files are a part of the program. No command reads an excluded file, and
@@ -122,14 +125,15 @@ nothing to say.
 
 | Key | Files |
 |---|---|
-| `unsupported_languages` | The files of a programming language that omen does not support, by language. The extension of the file gives the language. `F# or GLSL` is one name, because the two languages use one extension. Markup, style, query, data, and build files do not count. `Vue` is here when the analyzer does not read components. |
+| `unsupported_languages` | The files of a programming language that omen does not support, by language. The extension of the file gives the language. `F# or GLSL` is one name, because the two languages use one extension. Markup, style, query, and data files do not count. These build files also do not count: each name that ends with `.gradle.kts`, `Package.swift`, `Package@swift-VERSION.swift`, and `mix.exs`. `Vue` is here when the analyzer does not read components. |
 | `syntax_errors` | The files that the grammar of omen cannot read in full. The analyzer read them and can miss code near the error. Only a command that parses the files has this key: `churn`, `temporal`, `ownership`, and `changes` do not. |
 | `over_size_limit` | The files that are too large for the measure of the complexity. `complexity` also has them in `summary.skipped_files`. |
 
 `files` has the first five names, and `total` has the number of all. The block
 has the files that the filters select, and no file that the configuration
 excludes. `symbol` and `impact` give the block of all files, because a caller
-can be in each of them. Each section of `all` has the block of its command,
+can be in each of them. `search` has the files of each project that it reads,
+and `--files` selects them. Each section of `all` has the block of its command,
 and the report has one block for all the sections. A command also writes one
 line on stderr.
 
@@ -139,6 +143,15 @@ A gate that read no file does not say that the code is within the limits:
   measured nothing. With `--gate error` it fails with the exit status 2.
 - When its scope has no source code, such as a change of the documentation, the
   gate says so and passes.
+
+The scope of the gate of `security` is the files that the branch changes. When
+omen can read no file of the repository, the scope is all its files. `score`
+has no report and no score without a file that omen can read. Without a gate it
+then fails with the exit status 1. The gate of `mutation` does not apply when
+the selected files have no mutant.
+
+The scope of `diff --gate` is the changed files at the head. A change that only
+removes files has no source code in its scope.
 
 ## The rows that are test code
 
@@ -160,6 +173,7 @@ in test code, and `tests_excluded` is the number of removed sinks. For
 `search`, the option applies before the cut at `--top` or `top_k`, and the
 number is for the rows that the other filters accept. A command
 without a list of files, such as `changes`, gives an error for the flag.
+Every row in `weak-tests` describes a test, so the flag removes every row.
 
 The key `exclude_tests` of the configuration is a different control. It
 removes the test files from the input of `clones` and `temporal`.
@@ -346,3 +360,48 @@ A weight or a score that the code holds as a 32-bit float is in the JSON as
 its shortest decimal: `0.3`, not `0.30000001192092896`. The `confidence` of
 `deadcode` has two decimal places. The `churn_score` of a hotspot is the exact
 decimal of its commits and lines: `220.57`, not `220.56999999999996`.
+
+## The dependency of a coupling
+
+Each row of `temporal` has `dependency`. The value comes from the shared index
+of the source files, in one direction or in the other one. When more than one
+value applies, the first one of this table is the answer:
+
+| Value | Evidence |
+|---|---|
+| `import` | An import, an include, or a load statement of one file names the other file, also for a type only. An import of a Go package names each file of the package. A Rust path such as `crate::shop::run()` names the module `crate::shop`. |
+| `call` | omen resolves a call, or a function that is a value, from one file to the other one, and there is no import. |
+| `module` | Only a Rust `mod name;` connects the files. |
+| `unknown` | omen cannot tell. See the list below. |
+| `none` | omen read the two files and resolves no edge between them. |
+
+`none` means "no edge that omen resolves". It does not prove that the files are
+independent: a framework, a string, or a data format can connect them. A call
+that agrees with a definition only by its name is not evidence.
+
+`unknown` has these causes:
+
+- The index does not have one of the files. The file is deleted, the
+  configuration excludes it, or omen does not read its language. A lock file, a
+  JSON file, and a generated file that omen does not read are in this group.
+- An import or a call has more than one possible file, and the other file is one
+  of them.
+- In Go, Java, C#, PHP, Ruby, and Rust, a file uses the name of a type that the
+  other file defines, and no import gives the name. omen does not resolve such a
+  use in a signature or in a field.
+- One of the files is a Go file with the standard header
+  `// Code generated ... DO NOT EDIT.`. Its generator can have an input that omen
+  does not know. No other language has a standard header, thus omen does not
+  guess: a generated file of a different language that the index has is a source
+  file. Use the key `exclude` to remove such files.
+
+A coupling is hidden when its value is `none` and none of its files is a test
+file, by the rule of `docs/TEST_CODE.md`. A test file changes with the code that
+it tests, which is not a hidden dependency. omen does not guess which file a
+test file tests: such a row keeps its value `none`, but it is not hidden. With
+the default `exclude_tests = true`, `temporal` has no test files.
+
+`--hidden-only` (MCP: `hidden_only`) lists only the hidden couplings. The summary
+is for all the couplings: `hidden_couplings` counts the hidden ones, and
+`unknown_dependencies` counts the rows with the value `unknown`. omen makes the
+index only when there is a coupling.

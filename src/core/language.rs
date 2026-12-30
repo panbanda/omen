@@ -153,9 +153,26 @@ const UNSUPPORTED: &[(&str, &str)] = &[
     ("zsh", "Zsh"),
 ];
 
+/// The file describes the build or the package, and its extension is that of a
+/// programming language: a Gradle script in Kotlin, a Swift manifest, and a Mix
+/// file of Elixir. A Swift manifest can have a tools version in its name, as in
+/// `Package@swift-5.9.swift`. The tools find these files by their names.
+fn is_build_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.ends_with(".gradle.kts")
+                || matches!(name, "Package.swift" | "mix.exs")
+                || name.starts_with("Package@swift-") && name.ends_with(".swift")
+        })
+}
+
 /// The name of the programming language of a file, when omen does not support
-/// it. `None` for each other file.
+/// it. `None` for each other file, and for a build file.
 pub fn unsupported_language(path: &Path) -> Option<&'static str> {
+    if is_build_file(path) {
+        return None;
+    }
     let extension = path.extension()?.to_str()?;
     UNSUPPORTED
         .iter()
@@ -318,6 +335,25 @@ mod tests {
         assert_eq!(unsupported_language(Path::new("a.KT")), Some("Kotlin"));
         for other in ["a.go", "a.vue", "a.md", "a.sql", "Makefile", ".kt"] {
             assert_eq!(unsupported_language(Path::new(other)), None, "{other}");
+        }
+        for build in [
+            "build.gradle.kts",
+            "app/settings.gradle.kts",
+            "conventions.gradle.kts",
+            "Package.swift",
+            "lib/Package@swift-5.9.swift",
+            "mix.exs",
+        ] {
+            assert_eq!(unsupported_language(Path::new(build)), None, "{build}");
+        }
+        for (source, language) in [
+            ("gradle.kts", "Kotlin"),
+            ("script.main.kts", "Kotlin"),
+            ("PackageList.swift", "Swift"),
+            ("test/mix_test.exs", "Elixir"),
+        ] {
+            let found = unsupported_language(Path::new(source));
+            assert_eq!(found, Some(language), "{source}");
         }
     }
 

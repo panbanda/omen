@@ -76,7 +76,7 @@ impl FileSet {
     }
 
     /// The set of the files for which `keep` is true.
-    fn retain(&self, keep: impl Fn(&Path) -> bool) -> Self {
+    pub(crate) fn retain(&self, keep: impl Fn(&Path) -> bool) -> Self {
         let kept = |files: &[PathBuf]| -> Vec<PathBuf> {
             files.iter().filter(|file| keep(file)).cloned().collect()
         };

@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use super::Result;
+use crate::git::discover;
 
 /// Trait for reading file contents from different sources.
 ///
@@ -83,11 +84,20 @@ impl TreeSource {
 
     /// Like `new`, but a directory that the commit does not have is empty.
     pub fn new_or_empty(directory: impl AsRef<Path>, commit_sha: &str) -> Result<Self> {
-        let directory = directory.as_ref();
-        if let Some(source) = Self::find(directory, commit_sha)? {
+        Self::in_objects(directory.as_ref(), commit_sha, None)
+    }
+
+    /// Like `new_or_empty`, for a commit or a tree. With `objects`, the source
+    /// reads the objects from that directory. See `git::discover`.
+    pub(crate) fn in_objects(
+        directory: &Path,
+        revision: &str,
+        objects: Option<&Path>,
+    ) -> Result<Self> {
+        if let Some(source) = Self::find_in(directory, revision, objects)? {
             return Ok(source);
         }
-        let repo = discover(directory)?;
+        let repo = discover(directory, objects)?;
         let tree_id = repo.empty_tree().id.as_bytes().to_vec();
         Ok(Self {
             repo_path: directory.to_path_buf(),
@@ -98,7 +108,11 @@ impl TreeSource {
 
     /// Like `new`. The value is `None` if the commit does not have the directory.
     pub fn find(directory: &Path, commit_sha: &str) -> Result<Option<Self>> {
-        let repo = discover(directory)?;
+        Self::find_in(directory, commit_sha, None)
+    }
+
+    fn find_in(directory: &Path, commit_sha: &str, objects: Option<&Path>) -> Result<Option<Self>> {
+        let repo = discover(directory, objects)?;
         let prefix = match repo.workdir() {
             Some(root) => crate::git::prefix_of(root, directory)?,
             None => PathBuf::new(),
@@ -233,11 +247,6 @@ impl ContentSource for TreeSource {
         files.sort();
         Ok(files)
     }
-}
-
-fn discover(directory: &Path) -> Result<gix::Repository> {
-    gix::discover(directory)
-        .map_err(|e| super::Error::git(format!("Failed to open repository: {e}")))
 }
 
 #[cfg(test)]

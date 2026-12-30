@@ -22,6 +22,7 @@ pub mod smells;
 pub mod stubs;
 pub mod tdg;
 pub mod temporal;
+pub mod weak_tests;
 
 // Re-export analyzer types for convenience
 pub use complexity::Analyzer as ComplexityAnalyzer;

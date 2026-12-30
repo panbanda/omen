@@ -14,6 +14,8 @@ pub mod spec;
 pub mod suppress;
 mod syntax;
 
+pub(crate) use syntax::has_generated_header;
+
 use serde::{Deserialize, Serialize};
 
 use super::model::Span;

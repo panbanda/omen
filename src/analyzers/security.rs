@@ -499,22 +499,18 @@ impl AnalyzerTrait for Analyzer {
     }
 }
 
-/// The report as SARIF 2.1.0. A result is a sink. The level is `warning` for a sink
-/// with an import or a builtin as its basis, and `note` for a sink with only the name.
+/// The report as SARIF 2.1.0. A result is a sink. The rules are those of the
+/// categories that occur, with the ids that `omen all` gives them. The level is
+/// `warning` for a sink with an import or a builtin as its basis, and `note` for
+/// a sink with only the name.
 pub fn sarif(report: &Report) -> Value {
-    let rules: Vec<Value> = SinkCategory::ALL
-        .iter()
-        .map(|category| {
-            json!({
-                "id": category.name(),
-                "name": category.name(),
-                "shortDescription": {
-                    "text": format!("A call, a member, or a literal of the category {}.", category.name())
-                },
-                "properties": {"cwe": format!("CWE-{}", category.cwe())},
-            })
-        })
-        .collect();
+    let mut rules: BTreeMap<&str, Value> = BTreeMap::new();
+    for sink in &report.sinks {
+        let name = sink.category.name();
+        rules
+            .entry(name)
+            .or_insert_with(|| crate::output::sarif_rule(crate::output::SECURITY_RULE, Some(name)));
+    }
     let results: Vec<Value> = report
         .sinks
         .iter()
@@ -525,7 +521,7 @@ pub fn sarif(report: &Report) -> Value {
                 "warning"
             };
             json!({
-                "ruleId": sink.category.name(),
+                "ruleId": rules[sink.category.name()]["id"],
                 "level": level,
                 "message": {
                     "text": format!(
@@ -559,7 +555,7 @@ pub fn sarif(report: &Report) -> Value {
                 "name": "omen",
                 "version": env!("CARGO_PKG_VERSION"),
                 "informationUri": "https://github.com/panbanda/omen",
-                "rules": rules,
+                "rules": rules.values().collect::<Vec<_>>(),
             }},
             "results": results,
             "properties": {
@@ -807,18 +803,19 @@ mod tests {
     }
 
     #[test]
-    fn sarif_has_a_rule_for_each_category_and_a_result_for_each_sink() {
+    fn sarif_has_a_rule_for_each_category_that_occurs_and_a_result_for_each_sink() {
         let report = report();
         let value = sarif(&report);
         assert_eq!(value["version"], "2.1.0");
         let run = &value["runs"][0];
-        assert_eq!(
-            run["tool"]["driver"]["rules"].as_array().unwrap().len(),
-            SinkCategory::ALL.len()
-        );
+        let rules = run["tool"]["driver"]["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0]["id"], "omen.security.code_evaluation");
+        assert_eq!(rules[0]["properties"]["cwe"], "CWE-95");
+        assert_eq!(rules[1]["id"], "omen.security.command_execution");
         let results = run["results"].as_array().unwrap();
         assert_eq!(results.len(), 2);
-        assert_eq!(results[0]["ruleId"], "command_execution");
+        assert_eq!(results[0]["ruleId"], "omen.security.command_execution");
         assert_eq!(results[0]["level"], "warning");
         assert_eq!(
             results[0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],

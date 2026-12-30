@@ -5,6 +5,7 @@ mod changed_files;
 #[cfg(test)]
 mod history_tests;
 mod log;
+mod range;
 mod remote;
 #[cfg(test)]
 pub(crate) mod test_repo;
@@ -23,6 +24,7 @@ pub use log::{
     is_since_all, parse_since_to_days, since_to_days, ChangeType, Commit, CommitStats, FileChange,
     FileChurnEntry,
 };
+pub use range::Range;
 pub(crate) use remote::without_user_information;
 pub use remote::{clone_remote, is_remote_repo, CloneOptions};
 
@@ -237,9 +239,13 @@ pub struct GitRepo {
 impl GitRepo {
     /// Open the git repository that has the given directory.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        let repo = gix::discover(path)
-            .map_err(|e| Error::git(format!("Failed to discover repository: {e}")))?;
+        Self::open_with_objects(path.as_ref(), None)
+    }
+
+    /// Like `open`, and read the objects from `objects`, whose alternate is the
+    /// object directory of the repository.
+    fn open_with_objects(path: &Path, objects: Option<&Path>) -> Result<Self> {
+        let repo = discover(path, objects)?;
         let root = repo
             .workdir()
             .ok_or_else(|| Error::git("Not a work tree"))?
@@ -389,6 +395,16 @@ impl GitRepo {
         log::get_merge_base(&self.repo, ref1, ref2)
     }
 
+    /// The default branch: the first of `main`, `master`, `origin/main`, and
+    /// `origin/master` that exists.
+    pub fn default_branch(&self) -> Result<String> {
+        ["main", "master", "origin/main", "origin/master"]
+            .into_iter()
+            .find(|branch| self.ref_exists(branch))
+            .map(str::to_string)
+            .ok_or_else(|| Error::git("Could not detect default branch (main/master)"))
+    }
+
     /// Check if a ref (branch, tag, etc.) exists.
     pub fn ref_exists(&self, refname: &str) -> bool {
         self.repo.rev_parse_single(refname.as_bytes()).is_ok()
@@ -409,6 +425,28 @@ impl GitRepo {
     pub fn commit_count(&self, from: &str, to: &str) -> Result<i32> {
         Ok(self.commits_between(from, to)?.len() as i32)
     }
+}
+
+/// The repository that has the directory. With `objects`, it reads the objects
+/// from that directory, whose alternate is the object directory of the
+/// repository.
+pub(crate) fn discover(directory: &Path, objects: Option<&Path>) -> Result<Repository> {
+    let repo = gix::discover(directory)
+        .map_err(|e| Error::git(format!("Failed to discover repository: {e}")))?;
+    let Some(objects) = objects else {
+        return Ok(repo);
+    };
+    let hash = repo.object_hash();
+    let mut shared = repo.into_sync();
+    let store = gix::odb::Store::at_opts(
+        objects.to_path_buf(),
+        hash,
+        &mut std::iter::empty(),
+        gix::odb::store::init::Options::default(),
+    )
+    .map_err(Error::Io)?;
+    shared.objects = std::sync::Arc::new(store);
+    Ok(shared.to_thread_local())
 }
 
 #[cfg(test)]

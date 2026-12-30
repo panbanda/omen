@@ -81,8 +81,14 @@ pub fn mark_kinds(language: Language) -> &'static [&'static str] {
         Language::CSharp => &["method_declaration", "class_declaration"],
         Language::Ruby => &["class", "method", "call"],
         Language::Php => &["class_declaration", "method_declaration"],
-        Language::C => &["function_definition", "compound_statement"],
-        Language::Cpp => &["function_definition"],
+        Language::C | Language::Cpp => &[
+            "function_definition",
+            "translation_unit",
+            "declaration_list",
+            "preproc_if",
+            "preproc_ifdef",
+            "preproc_else",
+        ],
         Language::Bash => &[],
     }
 }
@@ -200,14 +206,14 @@ pub fn marks<'tree>(node: Node<'tree>, context: &MarkContext<'_, 'tree>, out: &m
 }
 
 /// The last segment of a path such as `tokio::test`, `pytest.fixture`, or `NUnit.Framework.Test`.
-fn last_segment(path: &str) -> &str {
+pub(super) fn last_segment(path: &str) -> &str {
     path.rsplit([':', '.', '\\']).next().unwrap_or(path).trim()
 }
 
 // ----- Rust -----
 
 /// The last segment of the path of an attribute that makes a function a test.
-const RUST_TEST_ATTRIBUTES: [&str; 9] = [
+pub(crate) const RUST_TEST_ATTRIBUTES: [&str; 9] = [
     "test",
     "bench",
     "rstest",
@@ -220,7 +226,7 @@ const RUST_TEST_ATTRIBUTES: [&str; 9] = [
 ];
 
 /// The attributes that do not register a function with a test runner.
-const RUST_INERT_ATTRIBUTES: [&str; 31] = [
+pub(crate) const RUST_INERT_ATTRIBUTES: [&str; 31] = [
     "allow",
     "automatically_derived",
     "cfg",
@@ -394,7 +400,7 @@ impl CfgFrame {
 }
 
 /// The text names a path that ends in `::test`, outside a string.
-fn names_test_path(arguments: &str) -> bool {
+pub(super) fn names_test_path(arguments: &str) -> bool {
     let mut in_string = false;
     let mut escaped = false;
     let mut code = String::with_capacity(arguments.len());
@@ -456,7 +462,9 @@ fn is_rust_comment(node: Node<'_>) -> bool {
 /// One pass of a cursor reads the children. `Node::next_sibling` and `Node::prev_sibling` read
 /// the children of the parent from the first child, so a step from each attribute to its
 /// siblings takes time that grows with the square of the number of children.
-fn rust_attribute_runs<'tree>(parent: Node<'tree>) -> Vec<(Vec<Node<'tree>>, Node<'tree>)> {
+pub(super) fn rust_attribute_runs<'tree>(
+    parent: Node<'tree>,
+) -> Vec<(Vec<Node<'tree>>, Node<'tree>)> {
     let mut runs = Vec::new();
     let mut attributes = Vec::new();
     let mut run_end = 0;
@@ -769,6 +777,15 @@ const JAVA_TEST_ANNOTATIONS: [&str; 22] = [
     "DataProvider",
 ];
 
+/// The annotations of [`JAVA_TEST_ANNOTATIONS`] that make a method a test and not a hook.
+pub(super) const JAVA_TEST_METHODS: [&str; 5] = [
+    "Test",
+    "ParameterizedTest",
+    "RepeatedTest",
+    "TestFactory",
+    "TestTemplate",
+];
+
 fn java_marks(node: Node<'_>, context: &MarkContext<'_, '_>, out: &mut Vec<TestMark>) {
     let mut cursor = node.walk();
     let Some(modifiers) = node
@@ -816,6 +833,16 @@ const CSHARP_TEST_ATTRIBUTES: [&str; 17] = [
     "ClassCleanup",
     "AssemblyInitialize",
     "AssemblyCleanup",
+];
+/// The attributes of [`CSHARP_TEST_ATTRIBUTES`] that make a method a test and not a hook.
+pub(super) const CSHARP_TEST_METHODS: [&str; 7] = [
+    "Test",
+    "TestCase",
+    "TestCaseSource",
+    "Fact",
+    "Theory",
+    "TestMethod",
+    "DataTestMethod",
 ];
 const CSHARP_CLASS_ATTRIBUTES: [&str; 2] = ["TestFixture", "TestClass"];
 
@@ -1005,8 +1032,9 @@ fn php_marks(node: Node<'_>, context: &MarkContext<'_, '_>, out: &mut Vec<TestMa
 // ----- C and C++ -----
 
 /// The macros of GoogleTest, Catch2, Boost.Test, and Criterion that define a test function.
-const C_TEST_MACROS: [&str; 12] = [
+pub(super) const C_TEST_MACROS: [&str; 13] = [
     "TEST",
+    "IGNORE_TEST",
     "TEST_F",
     "TEST_P",
     "TYPED_TEST",
@@ -1021,25 +1049,30 @@ const C_TEST_MACROS: [&str; 12] = [
 ];
 
 fn c_marks(node: Node<'_>, context: &MarkContext<'_, '_>, out: &mut Vec<TestMark>) {
-    if node.kind() == "compound_statement" {
+    if node.kind() != "function_definition" {
         // The C grammar has no function without a result type. It gives the
         // use of the macro as a call statement, and then the body as a block
-        // of the file.
-        let at_top = context
-            .ancestors
-            .last()
-            .is_some_and(|parent| parent.kind() == "translation_unit");
-        // `Node::prev_sibling` searches from the root, so the test of the place comes first.
-        let macro_name = at_top
-            .then(|| node.prev_sibling())
-            .flatten()
-            .filter(|previous| previous.kind() == "expression_statement")
-            .and_then(|statement| statement.named_child(0))
-            .filter(|call| call.kind() == "call_expression")
-            .and_then(|call| call.child_by_field_name("function"))
-            .map_or("", |name| context.text(name));
-        if C_TEST_MACROS.contains(&macro_name) {
-            out.push(mark(node, MarkKind::Code));
+        // of the same parent. The C++ grammar does this too when an argument
+        // of the macro is a string. One pass over the children finds each pair.
+        let mut follows_macro = false;
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            match child.kind() {
+                "comment" => {}
+                "compound_statement" if follows_macro => {
+                    out.push(mark(child, MarkKind::Code));
+                    follows_macro = false;
+                }
+                "expression_statement" => {
+                    let macro_name = child
+                        .named_child(0)
+                        .filter(|call| call.kind() == "call_expression")
+                        .and_then(|call| call.child_by_field_name("function"))
+                        .map_or("", |name| context.text(name));
+                    follows_macro = C_TEST_MACROS.contains(&macro_name);
+                }
+                _ => follows_macro = false,
+            }
         }
         return;
     }

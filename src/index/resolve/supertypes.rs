@@ -67,10 +67,6 @@ pub(super) type OutsideTypes = HashMap<(usize, String), Option<Arc<Vec<Id>>>>;
 /// The types of each name in each scope of each file.
 pub(super) type ScopedTypes<'a> = HashMap<(usize, NamePath, &'a str), Arc<Vec<Id>>>;
 
-/// The type that a C++ name gives in a scope of a file. `None` when no type
-/// is in scope.
-pub(super) type CppTypes<'a> = HashMap<(usize, NamePath, &'a str), Option<Arc<Vec<Id>>>>;
-
 fn has_namespaces(family: Family) -> bool {
     matches!(family, Family::Java | Family::CSharp | Family::Php)
 }
@@ -377,6 +373,9 @@ impl<'a> Resolver<'a> {
                 .map_or((text, false), |rest| (rest, true)),
             _ => (text, false),
         };
+        if family == Family::C {
+            return self.cpp_supertype(owner, text, true);
+        }
         let (qualifier, name) = split_type(text);
         if !has_namespaces(family) {
             let in_scope = match &qualifier {
@@ -440,7 +439,7 @@ impl<'a> Resolver<'a> {
         self.scoped_types.get_or_init(|| {
             let mut types: HashMap<(usize, NamePath, &'a str), Vec<Id>> = HashMap::new();
             for (file, facts) in self.files.iter().enumerate() {
-                if !matches!(self.family(file), Family::Python | Family::Ecma | Family::C) {
+                if !matches!(self.family(file), Family::Python | Family::Ecma) {
                     continue;
                 }
                 for (position, symbol) in facts.symbols.iter().enumerate() {
@@ -474,20 +473,9 @@ impl<'a> Resolver<'a> {
             if !found.contains(&owner) {
                 return Some(Arc::clone(found));
             }
-            let mut others = found.to_vec();
-            if family == Family::C {
-                others.retain(|id| *id != owner);
-            } else {
-                let before = others.iter().copied().filter(|id| *id < owner).max();
-                others = before.into_iter().collect();
-            }
-            (!others.is_empty()).then(|| self.interned(others))
+            let before = found.iter().copied().filter(|id| *id < owner).max();
+            before.map(|before| self.interned(vec![before]))
         };
-        if family == Family::C {
-            return self
-                .cpp_type_in_scope(file, around, name)
-                .and_then(|found| others(&found));
-        }
         let in_file = self.named_in(name, file).next().is_some();
         let mut scope = Some(around).filter(|_| in_file);
         while let Some(path) = scope {
@@ -516,41 +504,6 @@ impl<'a> Resolver<'a> {
     /// A namespace can have the name of a type. It is not a supertype.
     fn can_be_supertype(&self, id: Id) -> bool {
         self.is_type(id) && self.symbol(id).kind != SymbolKind::Module
-    }
-
-    /// The types of the file and of the files that it includes that the name
-    /// gives in the C++ scope `around`, the innermost scope first.
-    fn cpp_type_in_scope(
-        &self,
-        file: usize,
-        around: &NamePath,
-        name: &'a str,
-    ) -> Option<Arc<Vec<Id>>> {
-        let key = (file, around.clone(), name);
-        if let Some(found) = self.cpp_types.read().get(&key) {
-            return found.clone();
-        }
-        let mut files = self.visible_files(file).to_vec();
-        files.push(file);
-        files.retain(|other| self.named_in(name, *other).next().is_some());
-        files.sort_unstable();
-        files.dedup();
-        let mut found = None;
-        let mut scope = Some(around).filter(|_| !files.is_empty());
-        while let Some(path) = scope {
-            let nearest: Vec<Id> = files
-                .iter()
-                .filter_map(|other| self.scoped_types().get(&(*other, path.clone(), name)))
-                .flat_map(|types| types.iter().copied())
-                .collect();
-            if !nearest.is_empty() {
-                found = Some(self.interned(nearest));
-                break;
-            }
-            scope = path.parent();
-        }
-        self.cpp_types.write().insert(key, found.clone());
-        found
     }
 
     /// The keys of `types` in key order, in one shared list for each list of types.

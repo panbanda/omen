@@ -317,8 +317,9 @@ pub fn run(
     recorded
 }
 
-/// The verdict of the gate when the scope has source code and omen can read
-/// none of it. With `--incremental`, the scope is the changed files.
+/// The verdict of the gate when the filters select no file that omen can read.
+/// With `--incremental`, also when the changed files are source code and omen
+/// can read none of them.
 fn unread_files(
     path: &std::path::Path,
     args: &MutationArgs,
@@ -332,7 +333,7 @@ fn unread_files(
     if args.incremental {
         let base = match &args.base_ref {
             Some(base) => base.clone(),
-            None => crate::analyzers::changes::detect_default_branch(path)?,
+            None => crate::git::GitRepo::open(path)?.default_branch()?,
         };
         let changed: Vec<PathBuf> = IncrementalMutation::new(&base)
             .get_changed_files(path)?
@@ -341,8 +342,8 @@ fn unread_files(
             .collect();
         scope = files.filter_by_paths(&changed);
     }
-    let block = NotAnalyzed::of_index(&scope, []);
-    if !block.has_unread_files() {
+    let block = NotAnalyzed::of_files(&scope, []);
+    if !files.is_empty() && !block.has_unread_files() {
         return Ok(None);
     }
     Ok(nothing_measured(gate, scope.len(), &block))

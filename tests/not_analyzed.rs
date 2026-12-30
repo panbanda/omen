@@ -55,6 +55,7 @@ const COMMANDS: &[(&[&str], bool)] = &[
     (&["complexity"], true),
     (&["satd"], true),
     (&["stubs"], true),
+    (&["weak-tests"], true),
     (&["deadcode"], true),
     (&["clones"], true),
     (&["cohesion"], true),
@@ -73,6 +74,7 @@ const COMMANDS: &[(&[&str], bool)] = &[
     (&["all"], true),
     (&["symbol", "whole"], true),
     (&["impact", "whole"], true),
+    (&["search", "query", "whole"], true),
     (&["churn"], false),
     (&["temporal"], false),
     (&["ownership"], false),
@@ -128,8 +130,10 @@ fn each_command_and_each_tool_names_the_files_that_it_did_not_analyze() {
 
         let (tool, arguments) = match command {
             ["all"] => continue,
+            ["weak-tests"] => ("weak_tests", json!({})),
             ["symbol", name] => ("get_symbol", json!({"name": name})),
             ["impact", name] => ("impact", json!({"symbol": name})),
+            ["search", "query", text] => ("search", json!({"query": text})),
             [name, ..] => (*name, json!({})),
             [] => unreachable!("each command has a name"),
         };
@@ -194,6 +198,74 @@ fn a_syntax_error_of_each_language_is_in_the_block() {
             );
         }
     }
+    for (file, _) in BROKEN {
+        let report = report(&run(root, &["search", "query", "a", "--files", file]));
+        assert_eq!(
+            block(&report)["syntax_errors"],
+            json!({"total": 1, "files": [file]}),
+            "search {file}"
+        );
+    }
+}
+
+/// The index of the search keeps the syntax errors, thus a search that reads no
+/// file has them also. The block obeys the files and the projects of the search.
+#[test]
+fn a_search_names_the_files_that_it_did_not_read_in_each_project() {
+    let directory = repository(&[
+        ("whole.py", "def whole():\n    return 1\n"),
+        ("broken.py", "def broken(:\n    return = 2\n"),
+        ("Main.kt", "fun main() {}\n"),
+        ("App.vue", "<script>\nfunction run() {}\n</script>\n"),
+    ]);
+    let other = repository(&[
+        ("Other.kt", "fun main() {}\n"),
+        ("also.py", "def also(:\n    return = 2\n"),
+    ]);
+    let root = directory.path();
+    let label = |root: &Path| root.file_name().unwrap().to_string_lossy().into_owned();
+    let project = other.path().to_str().expect("UTF-8");
+    let search = |arguments: &[&str]| {
+        let output = run(root, &[&["search", "query", "whole"], arguments].concat());
+        block(&report(&output)).clone()
+    };
+    let expected = json!({
+        "unsupported_languages": [
+            {"language": "Kotlin", "files": 1},
+            {"language": "Vue", "files": 1}
+        ],
+        "syntax_errors": {"total": 1, "files": ["broken.py"]}
+    });
+    assert_eq!(search(&[]), expected);
+    assert_eq!(search(&[]), expected, "the index is up to date");
+    assert!(search(&["--files", "whole.py"]).is_null());
+    assert_eq!(
+        search(&["--files", "broken.py,Main.kt"]),
+        json!({
+            "unsupported_languages": [{"language": "Kotlin", "files": 1}],
+            "syntax_errors": {"total": 1, "files": ["broken.py"]}
+        })
+    );
+    let mut names = vec![
+        format!("[{}] broken.py", label(root)),
+        format!("[{}] also.py", label(other.path())),
+    ];
+    names.sort();
+    assert_eq!(
+        search(&["--include-project", project]),
+        json!({
+            "unsupported_languages": [
+                {"language": "Kotlin", "files": 2},
+                {"language": "Vue", "files": 1}
+            ],
+            "syntax_errors": {"total": 2, "files": names}
+        })
+    );
+    for index in [&["search", "index"][..], &["search", "index", "--force"]] {
+        let messages = stderr(&run(root, index));
+        assert!(messages.contains("(Kotlin 1, Vue 1)"), "{messages}");
+        assert!(messages.contains("(broken.py)"), "{messages}");
+    }
 }
 
 /// Without such files there is no block and no line. A file that the
@@ -239,6 +311,7 @@ fn a_reference_gives_the_files_of_its_commit() {
 const GATES: &[&[&str]] = &[
     &["complexity", "--gate"],
     &["stubs", "--gate"],
+    &["weak-tests", "--gate"],
     &["score", "--gate"],
     &["mutation", "--dry-run", "--gate"],
 ];
@@ -257,10 +330,6 @@ fn a_gate_that_read_no_file_of_the_code_in_its_scope_fails() {
         );
         assert_eq!(failed.status.code(), Some(2), "{gate:?}");
         assert!(!stderr(&failed).contains("within thresholds"));
-        // Without a file there is no score, thus the command itself fails.
-        if gate[0] == "score" {
-            continue;
-        }
         let warned = run(root, &[gate, &["warn"][..]].concat());
         assert!(stderr(&warned).contains(nothing), "{gate:?}");
         assert_eq!(warned.status.code(), Some(0), "{gate:?}");
@@ -269,6 +338,55 @@ fn a_gate_that_read_no_file_of_the_code_in_its_scope_fails() {
     let failed = run(root, &security);
     assert!(stderr(&failed).contains(nothing), "{}", stderr(&failed));
     assert_eq!(failed.status.code(), Some(2));
+}
+
+/// A scope without source code passes in each mode. A score needs a file, thus
+/// `score` without a gate fails, and it names the files that omen did not read.
+#[test]
+fn a_gate_on_a_scope_without_source_code_passes() {
+    let directory = repository(&[("notes.md", "one\n")]);
+    let root = directory.path();
+    for gate in GATES {
+        for mode in ["error", "warn"] {
+            let passed = run(root, &[gate, &[mode][..]].concat());
+            let messages = stderr(&passed);
+            assert!(
+                messages.contains("no source file is in its scope"),
+                "{gate:?}: {messages}"
+            );
+            assert_eq!(passed.status.code(), Some(0), "{gate:?}: {messages}");
+        }
+    }
+    let score = run(root, &["score"]);
+    assert_eq!(score.status.code(), Some(1));
+    assert!(stderr(&score).contains("nothing to score"));
+    write(root, "Main.kt", "fun main() {}\n");
+    for arguments in [&["score"][..], &["score", "--gate", "warn"]] {
+        assert!(stderr(&run(root, arguments)).contains("(Kotlin 1)"));
+    }
+}
+
+/// A build file is not source code of the program, also when its extension is
+/// that of a language without support.
+#[test]
+fn a_change_of_a_build_file_passes_the_gate_and_has_no_block() {
+    let directory = repository(&[
+        ("a.py", "def whole():\n    return 1\n"),
+        ("build.gradle.kts", "plugins {}\n"),
+        ("Package.swift", "let one = 1\n"),
+        ("mix.exs", "one\n"),
+    ]);
+    let root = directory.path();
+    for file in ["build.gradle.kts", "Package.swift", "mix.exs"] {
+        write(root, file, "two\n");
+    }
+    for command in ["complexity", "stubs"] {
+        let arguments = [command, "--changed-since", "HEAD", "--gate", "error"];
+        let passed = run(root, &arguments);
+        assert_eq!(passed.status.code(), Some(0), "{}", stderr(&passed));
+        assert!(!stderr(&passed).contains("did not analyze"));
+        assert!(block(&report(&run(root, &[command]))).is_null());
+    }
 }
 
 /// The scope of the gate is the change. A change of the documentation passes,
@@ -287,7 +405,7 @@ fn a_gate_on_a_change_measures_the_files_of_the_change() {
             &[command, "--changed-since", "HEAD", "--gate", "error"],
         )
     };
-    for command in ["complexity", "stubs"] {
+    for command in ["complexity", "stubs", "weak-tests"] {
         write(root, "Main.kt", "fun main() {}\n");
         write(root, "notes.md", "two\n");
         let passed = gate(command);

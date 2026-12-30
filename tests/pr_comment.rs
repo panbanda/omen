@@ -9,7 +9,7 @@ use std::path::Path;
 use omen::changeset::markdown::{
     minimum_bytes, render as try_render, CommentOptions, CommentSection,
 };
-use omen::changeset::model::{ChangeSet, ChangeState, FindingKind};
+use omen::changeset::model::{ChangeSet, ChangeState, FindingKind, TestChangeKind};
 use omen::config::Config;
 use tempfile::TempDir;
 
@@ -864,4 +864,290 @@ fn test_comment_has_a_security_section_when_the_change_adds_a_sink_on_a_path() {
     assert!(text.contains("| Sinks added | 1 |"), "{text}");
     assert!(text.contains("| Paths added | 1 |"), "{text}");
     assert!(text.contains("```mermaid"), "{text}");
+}
+
+/// For each language: the file, the source at the base, and the source at the
+/// head. The base has a function `add` with three tests that call it. The
+/// head changes `add`, disables the second test, and removes the third test.
+fn sources_with_tests() -> Vec<(&'static str, String, String)> {
+    let source = |file: &'static str,
+                  frame: (&str, &str),
+                  add: (&str, &str),
+                  active: &str,
+                  second: (&str, &str),
+                  third: &str| {
+        let (start, end) = frame;
+        (
+            file,
+            format!("{start}{}{active}{}{third}{end}", add.0, second.0),
+            format!("{start}{}{active}{}{end}", add.1, second.1),
+        )
+    };
+    let ecma = |file: &'static str| {
+        source(
+            file,
+            ("", ""),
+            (
+                "function add(a, b) { return a + b; }\n",
+                "function add(a, b) { return b + a; }\n",
+            ),
+            "it(\"active\", () => { add(1, 2); });\n",
+            (
+                "it(\"second\", () => { add(2, 2); });\n",
+                "it.skip(\"second\", () => { add(2, 2); });\n",
+            ),
+            "it(\"third\", () => { add(3, 2); });\n",
+        )
+    };
+    vec![
+        source(
+            "rust/src/lib.rs",
+            ("", ""),
+            (
+                "pub fn add(a: u32, b: u32) -> u32 { a + b }\n",
+                "pub fn add(a: u32, b: u32) -> u32 { b + a }\n",
+            ),
+            "#[test]\nfn active() { add(1, 2); }\n",
+            (
+                "#[test]\nfn second() { add(2, 2); }\n",
+                "#[test]\n#[ignore]\nfn second() { add(2, 2); }\n",
+            ),
+            "#[test]\nfn third() { add(3, 2); }\n",
+        ),
+        source(
+            "python/test_app.py",
+            ("import pytest\n", ""),
+            (
+                "def add(a, b):\n    return a + b\n",
+                "def add(a, b):\n    return b + a\n",
+            ),
+            "def test_active():\n    add(1, 2)\n",
+            (
+                "def test_second():\n    add(2, 2)\n",
+                "@pytest.mark.skip(reason='x')\ndef test_second():\n    add(2, 2)\n",
+            ),
+            "def test_third():\n    add(3, 2)\n",
+        ),
+        ecma("js/a.test.js"),
+        ecma("jsx/a.test.jsx"),
+        ecma("ts/a.test.ts"),
+        ecma("tsx/a.test.tsx"),
+        source(
+            "go/a_test.go",
+            ("package a\n", ""),
+            (
+                "func add(a int, b int) int { return a + b }\n",
+                "func add(a int, b int) int { return b + a }\n",
+            ),
+            "func TestActive(t *testing.T) { add(1, 2) }\n",
+            (
+                "func TestSecond(t *testing.T) { add(2, 2) }\n",
+                "func TestSecond(t *testing.T) { t.Skip(\"x\"); add(2, 2) }\n",
+            ),
+            "func TestThird(t *testing.T) { add(3, 2) }\n",
+        ),
+        source(
+            "java/ATest.java",
+            ("class ATest {\n", "}\n"),
+            (
+                "static int add(int a, int b) { return a + b; }\n",
+                "static int add(int a, int b) { return b + a; }\n",
+            ),
+            "@Test void active() { add(1, 2); }\n",
+            (
+                "@Test void second() { add(2, 2); }\n",
+                "@Test @Disabled void second() { add(2, 2); }\n",
+            ),
+            "@Test void third() { add(3, 2); }\n",
+        ),
+        source(
+            "csharp/ATests.cs",
+            ("class ATests {\n", "}\n"),
+            (
+                "static int Add(int a, int b) { return a + b; }\n",
+                "static int Add(int a, int b) { return b + a; }\n",
+            ),
+            "[Fact] public void Active() { Add(1, 2); }\n",
+            (
+                "[Fact] public void Second() { Add(2, 2); }\n",
+                "[Fact(Skip = \"x\")] public void Second() { Add(2, 2); }\n",
+            ),
+            "[Fact] public void Third() { Add(3, 2); }\n",
+        ),
+        source(
+            "ruby/spec/a_spec.rb",
+            ("", ""),
+            (
+                "def add(a, b)\n  a + b\nend\ndescribe 'add' do\n",
+                "def add(a, b)\n  b + a\nend\ndescribe 'add' do\n",
+            ),
+            "it 'active' do\n  add(1, 2)\nend\n",
+            (
+                "it 'second' do\n  add(2, 2)\nend\n",
+                "xit 'second' do\n  add(2, 2)\nend\n",
+            ),
+            "it 'third' do\n  add(3, 2)\nend\nend\n",
+        ),
+        source(
+            "php/tests/ATest.php",
+            ("<?php\nclass ATest extends TestCase {\n", "}\n"),
+            (
+                "private function add($a, $b) { return $a + $b; }\n",
+                "private function add($a, $b) { return $b + $a; }\n",
+            ),
+            "public function testActive() { $this->add(1, 2); }\n",
+            (
+                "public function testSecond() { $this->add(2, 2); }\n",
+                "public function testSecond() { $this->markTestSkipped('x'); $this->add(2, 2); }\n",
+            ),
+            "public function testThird() { $this->add(3, 2); }\n",
+        ),
+        source(
+            "c/tests/test_a.c",
+            ("", ""),
+            (
+                "static int add(int a, int b) { return a + b; }\n",
+                "static int add(int a, int b) { return b + a; }\n",
+            ),
+            "void test_active(void) { add(1, 2); }\n",
+            (
+                "void test_second(void) { add(2, 2); }\n",
+                "void test_second(void) { TEST_IGNORE(); add(2, 2); }\n",
+            ),
+            "void test_third(void) { add(3, 2); }\n",
+        ),
+        source(
+            "cpp/tests/a_test.cpp",
+            ("", ""),
+            (
+                "static int add(int a, int b) { return a + b; }\n",
+                "static int add(int a, int b) { return b + a; }\n",
+            ),
+            "TEST(Add, Active) { add(1, 2); }\n",
+            (
+                "TEST(Add, Second) { add(2, 2); }\n",
+                "TEST(Add, Second) { GTEST_SKIP(); add(2, 2); }\n",
+            ),
+            "TEST(Add, Third) { add(3, 2); }\n",
+        ),
+        source(
+            "bash/tests/test_a.sh",
+            ("", ""),
+            (
+                "add() { echo $(( $1 + $2 )); }\n",
+                "add() { echo $(( $2 + $1 )); }\n",
+            ),
+            "testActive() { add 1 2; }\n",
+            (
+                "testSecond() { add 2 2; }\n",
+                "testSecond() { startSkipping; add 2 2; }\n",
+            ),
+            "testThird() { add 3 2; }\n",
+        ),
+    ]
+}
+
+#[test]
+fn test_disabled_and_removed_tests_are_counted_for_each_language() {
+    for (file, base, head) in sources_with_tests() {
+        // The Ruby group ends after its last test.
+        let head = if file.ends_with(".rb") {
+            format!("{head}end\n")
+        } else {
+            head
+        };
+        let directory = two_commits(&[(file, &base)], |path| write(path, file, &head));
+        let changes = changes(directory.path());
+        let add = changes
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name.eq_ignore_ascii_case("add"))
+            .unwrap_or_else(|| panic!("{file}: {:?}", changes.symbols));
+        assert_eq!(add.test_callers(), 2, "{file}: {:?}", add.direct_callers);
+        assert_eq!(add.disabled_test_callers(), 1, "{file}");
+        let found: Vec<(TestChangeKind, bool)> = changes
+            .test_changes
+            .iter()
+            .map(|test| (test.change, test.form.is_some()))
+            .collect();
+        assert_eq!(
+            changes.test_changes.len(),
+            2,
+            "{file}: {:?}",
+            changes.test_changes
+        );
+        assert!(found.contains(&(TestChangeKind::Disabled, true)), "{file}");
+        assert!(found.contains(&(TestChangeKind::Removed, false)), "{file}");
+        let summary = &changes.summary;
+        assert_eq!(
+            (
+                summary.tests_added,
+                summary.tests_removed,
+                summary.tests_disabled
+            ),
+            (0, 1, 1),
+            "{file}"
+        );
+        let comment = render(&changes, &CommentOptions::default(), &[]);
+        assert!(
+            comment.contains("| Tests | +0 added, -1 removed, 1 disabled |"),
+            "{comment}"
+        );
+        assert!(
+            comment.contains("### Tests removed or disabled"),
+            "{comment}"
+        );
+        assert!(comment.contains("| 1 (+1 disabled) |"), "{comment}");
+    }
+}
+
+#[test]
+fn test_moved_and_renamed_tests_are_not_removed() {
+    let test =
+        |name: &str, value: u32| format!("def {name}():\n    assert run({value}) == {value}\n\n");
+    let base = format!("{}{}", test("test_one", 1), test("test_two", 2));
+    let directory = two_commits(
+        &[("test_a.py", &base), ("test_b.py", "import a\n")],
+        |path| {
+            write(path, "test_a.py", &test("test_first", 1));
+            write(
+                path,
+                "test_b.py",
+                &format!("import a\n{}{}", test("test_two", 2), test("test_new", 3)),
+            );
+        },
+    );
+    let changes = changes(directory.path());
+    assert_eq!(changes.test_changes, []);
+    let summary = &changes.summary;
+    assert_eq!(
+        (
+            summary.tests_added,
+            summary.tests_removed,
+            summary.tests_disabled
+        ),
+        (1, 0, 0)
+    );
+}
+
+#[test]
+fn test_cli_and_mcp_give_the_test_changes() {
+    let (file, base, head) = sources_with_tests().remove(0);
+    let directory = two_commits(&[(file, &base)], |path| write(path, file, &head));
+    let expected = serde_json::json!([
+        {"name": "second", "file": file, "line": 6, "change": "disabled", "form": "#[ignore]"},
+        {"name": "third", "file": file, "line": 7, "change": "removed"}
+    ]);
+    let cli = fixture::cli_json(directory.path(), &["diff", "-t", "main"]);
+    let mcp = mcp_diff(directory.path(), serde_json::json!({"base": "main"}));
+    for value in [&cli, &mcp["result"]] {
+        assert_eq!(value["test_changes"], expected);
+        assert_eq!(value["summary"]["tests_removed"], 1);
+        assert_eq!(value["summary"]["tests_disabled"], 1);
+        let add = &value["symbols"][0];
+        assert_eq!(add["name"], "add");
+        assert_eq!(add["test_caller_count"], 2);
+        assert_eq!(add["disabled_test_caller_count"], 1);
+        assert_eq!(add["direct_callers"][1]["test_disabled"], true);
+    }
 }

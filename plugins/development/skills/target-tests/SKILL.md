@@ -43,6 +43,19 @@ omen -f json complexity
 
 A complex function has many code paths. Each path needs coverage.
 
+If the project can write a coverage report, run the tests with it and add the report:
+
+```bash
+omen -f json complexity --coverage lcov.info
+```
+
+Omen reads LCOV, LLVM-cov JSON, Istanbul JSON, coverage.py JSON, and a Go cover profile. Each function then has `executable_lines` and `covered_lines`. A complex function with few covered lines is a good target.
+
+- A function without these keys has no measure. Its file is in `coverage.not_in_report` or in `coverage.out_of_date`. Write "unknown", not 0%.
+- If a file is in `coverage.newer_than_report`, run the tests again.
+
+For the changes of a branch, use `omen -f json diff --target main --coverage lcov.info`. `uncovered_lines` of each symbol has the changed lines that no test ran.
+
 ### Step 4: Check the Ownership
 
 Run the ownership analysis:
@@ -52,6 +65,16 @@ omen -f json ownership
 ```
 
 Code with one owner needs tests as documentation. Other developers will maintain the code later.
+
+### Step 5: Find the Weak Tests
+
+Run the weak test analysis:
+
+```bash
+omen -f json weak-tests
+```
+
+A test with the kind `no_assertion` or `tautology` cannot fail on a wrong result. Add an assertion to it before you add a new test. A test with the kind `disabled` or `conditional_skip` gives no protection now. `summary.not_known` counts the tests for which Omen does not know the answer. They are not findings.
 
 ## Test Priority Matrix
 
@@ -87,7 +110,7 @@ Make a test targeting report in this format:
 ### `src/payment/processor.go:processPayment`
 - **Defect probability**: 0.82
 - **Cyclomatic complexity**: 18
-- **Current coverage**: Unknown/Low
+- **Current coverage**: 6 of 40 executable lines, or "unknown"
 - **Estimated tests needed**: 25-35 test cases
 - **Why**: High-risk financial logic, frequently modified
 

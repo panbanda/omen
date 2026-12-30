@@ -1,11 +1,14 @@
 //! The tools that run one analyzer on a path.
 
+use std::path::Path;
+
 use super::{
     Arguments, HandlerResult, Pagination, Param, ParamDefault, ToolOutput, ToolSpec, COMPACT,
     EXCLUDE_TESTS, MAX_COUNT, PATH,
 };
 use crate::mcp::error::{ErrorCode, ToolError};
 use crate::mcp::McpServer;
+use crate::test_coverage::Coverage;
 
 /// The largest history window: 100 years.
 const MAX_DAYS: u64 = 36_500;
@@ -32,19 +35,74 @@ fn window_days(arguments: &Arguments, default_days: u32) -> Result<u32, ToolErro
     })
 }
 
+const COVERAGE_OF_FUNCTIONS: &str =
+    "The path of the coverage report of a test run: LCOV, llvm-cov \
+    JSON, Istanbul JSON, coverage.py JSON, or a Go cover profile. Each function then has \
+    `executable_lines` and `covered_lines`. `coverage` names the files that the report does not \
+    measure, and their functions have no number. The tool does not run the tests.";
+
+const COVERAGE_OF_CHANGES: &str = "The path of the coverage report of a test run: LCOV, llvm-cov \
+    JSON, Istanbul JSON, coverage.py JSON, or a Go cover profile. Each symbol then has \
+    `executable_changed_lines` and `uncovered_lines`. `coverage` names the changed files that the \
+    report does not measure, and their symbols have no number. The tool does not run the tests.";
+
+/// The coverage report that the `coverage` argument names, for the files of the scope.
+fn coverage_of(
+    server: &McpServer,
+    arguments: &Arguments<'_>,
+    scope: &crate::mcp::Scope,
+) -> Result<Option<Coverage>, ToolError> {
+    let Some(requested) = arguments.string("coverage") else {
+        return Ok(None);
+    };
+    let report =
+        server.resolve_confined_path("coverage", Path::new(requested), Some(&server.root_path))?;
+    Coverage::read(&report, &scope.path, scope.file_set.files())
+        .map(Some)
+        .map_err(|error| {
+            ToolError::new(ErrorCode::InvalidArgument, error.to_string())
+                .with_param("coverage")
+                .with_expected("a coverage report of the tests of this repository")
+                .with_received(&serde_json::Value::String(requested.to_string()))
+                .with_next("Run the tests with a tool that writes one of the supported formats.")
+        })
+}
+
 pub(super) static COMPLEXITY: ToolSpec = ToolSpec {
     name: "complexity",
     description: "Gives the cyclomatic complexity and the cognitive complexity of each function. \
         The limit applies to the functions. The function with the highest cyclomatic \
         complexity is first, and a file without a function on the page is not in the result.",
-    params: &[PATH, EXCLUDE_TESTS],
+    params: &[
+        PATH,
+        EXCLUDE_TESTS,
+        Param::string("coverage", COVERAGE_OF_FUNCTIONS),
+    ],
     paginated: Pagination::Ranked {
         parent: "files",
         child: "functions",
         rank: &crate::output::COMPLEXITY_RANK,
     },
     handler: |server, arguments| {
-        server.analyze(arguments, crate::analyzers::complexity::Analyzer::default())
+        let coverage = match arguments.string("coverage") {
+            Some(_) => {
+                let scope = server.scope(arguments)?;
+                coverage_of(server, arguments, &scope)?.map(|coverage| (coverage, scope.path))
+            }
+            None => None,
+        };
+        let mut output =
+            server.analyze(arguments, crate::analyzers::complexity::Analyzer::default())?;
+        if let (Some((coverage, directory)), ToolOutput::Data(data)) = (coverage, &mut output) {
+            let disk = crate::core::FilesystemSource::new(&directory);
+            crate::commands::coverage::measure_functions(
+                &mut data.result,
+                &coverage,
+                &disk,
+                Some(&directory),
+            )?;
+        }
+        Ok(output)
     },
 };
 
@@ -80,6 +138,22 @@ pub(super) static STUBS: ToolSpec = ToolSpec {
     params: &[PATH, EXCLUDE_TESTS],
     paginated: Pagination::Field("stubs"),
     handler: |server, arguments| server.analyze(arguments, crate::analyzers::stubs::Analyzer),
+};
+
+pub(super) static WEAK_TESTS: ToolSpec = ToolSpec {
+    name: "weak_tests",
+    description: "Finds tests that cannot fail on a wrong result: no assertion, an assertion \
+        that always holds, a return without a message when the environment has no fixture, and \
+        a test that the source disables. `summary.not_known` counts the tests for which omen \
+        does not know the answer. They are not findings. This tool does not apply a gate.",
+    params: &[PATH],
+    paginated: Pagination::Field("weak_tests"),
+    handler: |server, arguments| {
+        server.analyze(
+            arguments,
+            crate::analyzers::weak_tests::Analyzer::from_config(&server.config),
+        )
+    },
 };
 
 pub(super) static CHURN: ToolSpec = ToolSpec {
@@ -215,6 +289,14 @@ pub(super) static DIFF: ToolSpec = ToolSpec {
             "The target ref when `base` is absent. \
              The tool always compares the current branch, thus it ignores `head` when you give `base`.",
         ),
+        Param::boolean(
+            "worktree",
+            "Compare the target with the files on disk and not with HEAD: the staged changes, the \
+             changes without a stage, and the files that git does not track and does not ignore. \
+             Use it to check an edit before the commit.",
+        )
+        .with_default(ParamDefault::Boolean(false)),
+        Param::string("coverage", COVERAGE_OF_CHANGES),
         Param::integer(
             "max_callers",
             0,
@@ -236,8 +318,11 @@ fn diff(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
     let max_callers = arguments
         .count("max_callers")
         .unwrap_or(crate::commands::diff::DEFAULT_MAX_CALLERS);
+    let worktree = arguments.boolean("worktree").unwrap_or(false);
+    let coverage = coverage_of(server, arguments, &scope)?;
+    let range = crate::git::Range::new(&scope.path, target, worktree)?;
     let mut report =
-        crate::commands::diff::analyze(&scope.path, target, &server.config, max_callers)?;
+        crate::commands::diff::analyze(&range, &server.config, coverage.as_ref(), max_callers)?;
     // The envelope has the block.
     let not_analyzed = report.not_analyzed.take().unwrap_or_default();
 
@@ -265,15 +350,57 @@ fn diff(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
     Ok(ToolOutput::Data(data))
 }
 
+/// The default number of critical defects that each file of `tdg` lists.
+const DEFAULT_MAX_DEFECTS: u64 = 10;
+
 pub(super) static TDG: ToolSpec = ToolSpec {
     name: "tdg",
-    description: "Gives the Technical Debt Gradient of each file and finds critical defects.",
-    params: &[PATH, EXCLUDE_TESTS],
+    description: "Gives the Technical Debt Gradient of each file. A file with a critical defect \
+        has the score 0, and `total_reason` says so. `critical_defects` has the line, the kind, \
+        and the text of each defect, and `critical_defects_count` is the complete count.",
+    params: &[
+        PATH,
+        EXCLUDE_TESTS,
+        Param::integer(
+            "max_defects",
+            0,
+            MAX_COUNT,
+            "The maximum number of critical defects that each file lists. The value 0 removes the \
+             limit. `critical_defects_omitted` gives the number of defects that the limit removes.",
+        )
+        .with_default(ParamDefault::Integer(DEFAULT_MAX_DEFECTS)),
+    ],
     paginated: Pagination::Field("files"),
-    handler: |server, arguments| {
-        server.analyze(arguments, crate::analyzers::tdg::Analyzer::default())
-    },
+    handler: tdg,
 };
+
+fn tdg(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
+    let output = server.analyze(arguments, crate::analyzers::tdg::Analyzer::default())?;
+    let ToolOutput::Data(mut data) = output else {
+        return Ok(output);
+    };
+    let max_defects = arguments.count("max_defects").unwrap_or(0);
+    let limit = arguments.count("limit").unwrap_or(0);
+    let mut returned = 0;
+    let mut omitted = 0;
+    let files = data.result["files"].as_array_mut().into_iter().flatten();
+    // Only the files of the page are in the result.
+    for file in files
+        .skip(arguments.count("offset").unwrap_or(0))
+        .take(if limit == 0 { usize::MAX } else { limit })
+    {
+        omitted += crate::output::truncate_field(file, "critical_defects", max_defects, 0);
+        returned += file["critical_defects"].as_array().map_or(0, Vec::len);
+    }
+    if omitted > 0 {
+        data.truncated.push(crate::mcp::envelope::Truncation {
+            path: "/files/*/critical_defects".to_string(),
+            total: returned + omitted,
+            returned,
+        });
+    }
+    Ok(ToolOutput::Data(data))
+}
 
 pub(super) static GRAPH: ToolSpec = ToolSpec {
     name: "graph",
@@ -308,18 +435,29 @@ pub(super) static HOTSPOT: ToolSpec = ToolSpec {
 
 pub(super) static TEMPORAL: ToolSpec = ToolSpec {
     name: "temporal",
-    description: "Finds the files that change together in the git history.",
+    description: "Finds the files that change together in the git history. `dependency` tells if \
+        omen resolves an edge between the two files: `import`, `call`, `module`, `none`, or \
+        `unknown` when omen cannot tell. A pair with `none` and without a test file is a hidden \
+        coupling, and `hidden_couplings` of the summary counts these pairs.",
     params: &[
         PATH,
         EXCLUDE_TESTS,
         Param::string("since", SINCE_DESCRIPTION).with_default(ParamDefault::String("30d")),
+        Param::boolean(
+            "hidden_only",
+            "If true, the result lists only the hidden couplings. The summary is for all the \
+             couplings.",
+        )
+        .with_default(ParamDefault::Boolean(false)),
     ],
     paginated: Pagination::Field("couplings"),
     handler: |server, arguments| {
         let days = window_days(arguments, crate::analyzers::temporal::DEFAULT_DAYS)?;
         server.analyze(
             arguments,
-            crate::analyzers::temporal::Analyzer::new().with_days(days),
+            crate::analyzers::temporal::Analyzer::new()
+                .with_days(days)
+                .with_hidden_only(arguments.boolean("hidden_only").unwrap_or(false)),
         )
     },
 };

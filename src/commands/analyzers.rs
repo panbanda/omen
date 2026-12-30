@@ -327,11 +327,18 @@ pub fn run_defect(
     .map(drop)
 }
 
+pub struct TemporalRequest {
+    pub scope: Scope,
+    pub window: WindowRequest,
+    /// List only the hidden couplings.
+    pub hidden_only: bool,
+}
+
 pub fn run_temporal(
     path: &PathBuf,
     config: &Config,
     format: Format,
-    request: &WindowedRequest,
+    request: &TemporalRequest,
     out: &mut dyn Write,
 ) -> Result<()> {
     let days = churn_window(
@@ -343,7 +350,9 @@ pub fn run_temporal(
         config,
         format,
         Some(&request.scope),
-        analyzers::temporal::Analyzer::new().with_days(days),
+        analyzers::temporal::Analyzer::new()
+            .with_days(days)
+            .with_hidden_only(request.hidden_only),
         out,
     )
     .map(drop)

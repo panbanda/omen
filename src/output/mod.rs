@@ -2,7 +2,7 @@
 
 mod sarif;
 
-pub use sarif::uri_of;
+pub use sarif::{rule as sarif_rule, uri_of, SECURITY_RULE};
 
 use std::io::Write;
 

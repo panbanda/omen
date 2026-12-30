@@ -37,7 +37,7 @@ If the change is already on a branch, get the blast radius of each changed symbo
 omen -f json diff --target main --top 20
 ```
 
-Each entry of `symbols` has `direct_callers`, `direct_caller_count`, `test_caller_count`, and `transitive_callers`. The symbols with the most effect come first. Give a `key` from `symbols` to the `impact` command to get the full list of callers. If the `state` of the entry is `removed`, add `--ref <base>` (for example `--ref main`), because the symbol is only in the base.
+If the change has no commit, add `--worktree`. Each entry of `symbols` has `direct_callers`, `direct_caller_count`, `test_caller_count`, and `transitive_callers`. The symbols with the most effect come first. Give a `key` from `symbols` to the `impact` command to get the full list of callers. If the `state` of the entry is `removed`, add `--ref <base>` (for example `--ref main`), because the symbol is only in the base.
 
 ### Step 2: Map the File-Level Dependencies
 
@@ -59,7 +59,7 @@ Run the temporal coupling analysis:
 omen -f json temporal
 ```
 
-A file with high temporal coupling to the target often must change together with the target. This is true also if there are no explicit imports.
+A file with high temporal coupling to the target often must change together with the target. This is true also if the `dependency` of the pair is `none`, which means that omen resolves no edge between the files. `impact` does not show such a file.
 
 ### Step 4: Identify the Stakeholders
 

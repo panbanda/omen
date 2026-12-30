@@ -774,3 +774,29 @@ fn test_php_function_value_writes_a_variable_that_it_captures_by_reference() {
         "$x = new B();\n$f = function ($a) use ($x) {\n$x = new A();\n$x->run();\n};\n$x->run();\n";
     assert_eq!(php(copy), ["$x.run -> A.run", "$x.run -> B.run"]);
 }
+
+/// The first use of a name in each file fills a cache. A thread that fills a
+/// cache must not start a different resolution, which can wait for the cache.
+#[test]
+fn test_threads_that_resolve_many_files_do_not_wait_for_each_other() {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let body = "def use(c):\n    x = A()\n    x.run()\n    x = B()\n    x.run()\n";
+        let source = format!("{PYTHON}{body}");
+        let names: Vec<String> = (0..64).map(|file| format!("m{file}.py")).collect();
+        let files: Vec<(&str, &str)> = names
+            .iter()
+            .map(|name| (name.as_str(), source.as_str()))
+            .collect();
+        for _ in 0..300 {
+            let _ = sender.send(edges(&files, "m0.py").len());
+        }
+    });
+    let limit = std::time::Duration::from_secs(120);
+    let mut counts = Vec::new();
+    while counts.len() < 300 {
+        let count = receiver.recv_timeout(limit);
+        counts.push(count.expect("the resolution ends"));
+    }
+    assert!(counts.iter().all(|count| *count == counts[0]), "{counts:?}");
+}

@@ -105,6 +105,10 @@ expression: "responses[0]"
         "inputSchema": {
           "additionalProperties": false,
           "properties": {
+            "coverage": {
+              "description": "The path of the coverage report of a test run: LCOV, llvm-cov JSON, Istanbul JSON, coverage.py JSON, or a Go cover profile. Each function then has `executable_lines` and `covered_lines`. `coverage` names the files that the report does not measure, and their functions have no number. The tool does not run the tests.",
+              "type": "string"
+            },
             "exclude_tests": {
               "default": false,
               "description": "If true, the result does not list the rows that are test code, and `tests_excluded` gives their number. Each row has `is_test`. The summary is for all the code.",
@@ -231,6 +235,34 @@ expression: "responses[0]"
           "type": "object"
         },
         "name": "stubs"
+      },
+      {
+        "description": "Finds tests that cannot fail on a wrong result: no assertion, an assertion that always holds, a return without a message when the environment has no fixture, and a test that the source disables. `summary.not_known` counts the tests for which omen does not know the answer. They are not findings. This tool does not apply a gate.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "limit": {
+              "default": 50,
+              "description": "The maximum number of items in the result. The value 0 removes the limit.",
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "offset": {
+              "default": 0,
+              "description": "The number of items to skip. Use `next_offset` from the last result.",
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "path": {
+              "description": "The file or directory to analyze. The default is the repository root.",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "name": "weak_tests"
       },
       {
         "description": "Finds the files that change most frequently in the git history.",
@@ -397,6 +429,10 @@ expression: "responses[0]"
               "description": "The target ref, such as a branch or a commit.",
               "type": "string"
             },
+            "coverage": {
+              "description": "The path of the coverage report of a test run: LCOV, llvm-cov JSON, Istanbul JSON, coverage.py JSON, or a Go cover profile. Each symbol then has `executable_changed_lines` and `uncovered_lines`. `coverage` names the changed files that the report does not measure, and their symbols have no number. The tool does not run the tests.",
+              "type": "string"
+            },
             "head": {
               "description": "The target ref when `base` is absent. The tool always compares the current branch, thus it ignores `head` when you give `base`.",
               "type": "string"
@@ -425,6 +461,11 @@ expression: "responses[0]"
             "path": {
               "description": "The file or directory to analyze. The default is the repository root.",
               "type": "string"
+            },
+            "worktree": {
+              "default": false,
+              "description": "Compare the target with the files on disk and not with HEAD: the staged changes, the changes without a stage, and the files that git does not track and does not ignore. Use it to check an edit before the commit.",
+              "type": "boolean"
             }
           },
           "type": "object"
@@ -432,7 +473,7 @@ expression: "responses[0]"
         "name": "diff"
       },
       {
-        "description": "Gives the Technical Debt Gradient of each file and finds critical defects.",
+        "description": "Gives the Technical Debt Gradient of each file. A file with a critical defect has the score 0, and `total_reason` says so. `critical_defects` has the line, the kind, and the text of each defect, and `critical_defects_count` is the complete count.",
         "inputSchema": {
           "additionalProperties": false,
           "properties": {
@@ -444,6 +485,13 @@ expression: "responses[0]"
             "limit": {
               "default": 50,
               "description": "The maximum number of items in the result. The value 0 removes the limit.",
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "max_defects": {
+              "default": 10,
+              "description": "The maximum number of critical defects that each file lists. The value 0 removes the limit. `critical_defects_omitted` gives the number of defects that the limit removes.",
               "maximum": 4294967295,
               "minimum": 0,
               "type": "integer"
@@ -535,13 +583,18 @@ expression: "responses[0]"
         "name": "hotspot"
       },
       {
-        "description": "Finds the files that change together in the git history.",
+        "description": "Finds the files that change together in the git history. `dependency` tells if omen resolves an edge between the two files: `import`, `call`, `module`, `none`, or `unknown` when omen cannot tell. A pair with `none` and without a test file is a hidden coupling, and `hidden_couplings` of the summary counts these pairs.",
         "inputSchema": {
           "additionalProperties": false,
           "properties": {
             "exclude_tests": {
               "default": false,
               "description": "If true, the result does not list the rows that are test code, and `tests_excluded` gives their number. Each row has `is_test`. The summary is for all the code.",
+              "type": "boolean"
+            },
+            "hidden_only": {
+              "default": false,
+              "description": "If true, the result lists only the hidden couplings. The summary is for all the couplings.",
               "type": "boolean"
             },
             "limit": {

@@ -8,12 +8,12 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::build::{renamed_key, renames_between};
+use super::build::{renamed_key, renames_of};
 use super::markdown::{cell, code, CommentSection};
 use super::model::{ChangeSet, ChangeState};
 use crate::config::Config;
 use crate::core::{ContentSource, FileSet, Result, TreeSource};
-use crate::git::GitRepo;
+use crate::git::Range;
 use crate::index::build::CodeIndex;
 use crate::index::security::analysis::{analyze_with_index, Analysis, Options};
 use crate::index::security::entry::{EntryPoint, Route};
@@ -60,6 +60,43 @@ impl SecurityChanges {
             && self.paths_added.is_empty()
             && self.paths_removed.is_empty()
             && self.changed_on_path.is_empty()
+    }
+
+    /// The added sinks without the sinks that moved with their function.
+    /// `moved_from` gives the key at the base of a function that moved or that
+    /// has a new name, by its key at the head.
+    pub fn sinks_added_without_moves(&self, moved_from: &BTreeMap<&str, &str>) -> Vec<Sink> {
+        let identify = |sink: &Sink| {
+            let enclosing = sink.enclosing.as_deref();
+            (
+                enclosing
+                    .map(|key| *moved_from.get(key).unwrap_or(&key))
+                    .map(str::to_string),
+                sink.category.name(),
+                sink.target.clone(),
+            )
+        };
+        let mut removed: BTreeMap<_, usize> = BTreeMap::new();
+        for sink in &self.sinks_removed {
+            *removed.entry(identify(sink)).or_default() += 1;
+        }
+        self.sinks_added
+            .iter()
+            .filter(|sink| {
+                let moved = sink
+                    .enclosing
+                    .as_deref()
+                    .is_some_and(|key| moved_from.contains_key(key));
+                match removed.get_mut(&identify(sink)).filter(|_| moved) {
+                    Some(count) if *count > 0 => {
+                        *count -= 1;
+                        false
+                    }
+                    _ => true,
+                }
+            })
+            .cloned()
+            .collect()
     }
 }
 
@@ -259,21 +296,33 @@ pub fn diff_with_renames(
     }
 }
 
-/// Analyzes the directory at one commit. A commit without the directory has no files.
-fn analyze_revision(
-    directory: &Path,
-    revision: &str,
-    config: &Config,
-    options: &Options,
-) -> Result<Analysis> {
-    let source = TreeSource::new_or_empty(directory, revision)?;
-    let file_set = FileSet::from_tree_source(&source, config)?;
+/// Analyzes the files of a directory at one side.
+fn analyze_side(source: &TreeSource, config: &Config, options: &Options) -> Result<Analysis> {
+    let file_set = FileSet::from_tree_source(source, config)?;
     let files: Vec<PathBuf> = file_set.index_files();
     let read = |path: &Path| source.read(path);
     let index = CodeIndex::build(Path::new(""), &files, &read, &|directory| {
         source.list_directory(directory).unwrap_or_default()
     });
     analyze_with_index(&index, Path::new(""), &files, &read, options)
+}
+
+/// The files that `compute_with` compares: the files that `HEAD` adds or
+/// changes against the merge base with `target`. When omen can read no file of
+/// `HEAD`, these are all its files, because no change can then be measured.
+pub fn compared_files(directory: &Path, target: Option<&str>, config: &Config) -> Result<FileSet> {
+    let range = Range::new(directory, target, false)?;
+    let source = range.head_source()?;
+    let files = FileSet::from_tree_source(&source, config)?;
+    if files.index_files().is_empty() {
+        return Ok(files);
+    }
+    let changed: Vec<_> = range
+        .file_changes()?
+        .into_iter()
+        .map(|change| change.path)
+        .collect();
+    Ok(files.filter_by_paths(&changed))
 }
 
 /// Computes the security block of `HEAD` against the merge base with `target`,
@@ -285,17 +334,18 @@ pub fn compute_with(
     config: &Config,
     changed: &BTreeSet<String>,
 ) -> Result<SecurityChanges> {
-    let target = match target {
-        Some(target) => target.to_string(),
-        None => crate::analyzers::changes::detect_default_branch(directory)?,
-    };
-    let repo = GitRepo::open(directory)?;
-    let base_sha = repo.merge_base(&target, "HEAD")?;
-    let head_sha = repo.head_sha()?;
+    compute_changed(&Range::new(directory, target, false)?, config, changed)
+}
+
+fn compute_changed(
+    range: &Range,
+    config: &Config,
+    changed: &BTreeSet<String>,
+) -> Result<SecurityChanges> {
     let options = crate::analyzers::security::options_of(&config.security)?;
-    let base = analyze_revision(directory, &base_sha, config, &options)?;
-    let head = analyze_revision(directory, &head_sha, config, &options)?;
-    let renames = renames_between(directory, &base_sha, &head_sha)?;
+    let base = analyze_side(&range.base_source()?, config, &options)?;
+    let head = analyze_side(&range.head_source()?, config, &options)?;
+    let renames = renames_of(range)?;
     Ok(diff_with_renames(&base, &head, changed, &renames))
 }
 
@@ -307,13 +357,22 @@ pub fn compute(
     config: &Config,
     changes: &ChangeSet,
 ) -> Result<SecurityChanges> {
+    compute_range(&Range::new(directory, target, false)?, config, changes)
+}
+
+/// Computes the security block for the change set of a range.
+pub fn compute_range(
+    range: &Range,
+    config: &Config,
+    changes: &ChangeSet,
+) -> Result<SecurityChanges> {
     let changed: BTreeSet<String> = changes
         .symbols
         .iter()
         .filter(|symbol| matches!(symbol.state, ChangeState::Added | ChangeState::Changed))
         .map(|symbol| symbol.key.clone())
         .collect();
-    compute_with(directory, target, config, &changed)
+    compute_changed(range, config, &changed)
 }
 
 /// The section "Security" of the pull-request comment.

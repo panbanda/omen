@@ -70,6 +70,11 @@ pub fn row_lists(analyzer: &str) -> &'static [RowList] {
             places: &[("file", Some("line"))],
             children: None,
         }],
+        "weak-tests" => &[RowList {
+            list: "weak_tests",
+            places: &[("file", Some("line"))],
+            children: None,
+        }],
         "deadcode" => &[RowList {
             list: "items",
             places: &[],

@@ -68,7 +68,9 @@ impl<'a> Exports<'a, Id> for Resolver<'a> {
             let in_a_module = link
                 .parent
                 .is_some_and(|parent| facts.symbols[parent].kind == SymbolKind::Module);
-            if in_a_module {
+            // The path of a Rust test function always names its module.
+            let is_rust_test = symbol.is_test() && self.family(file) == Family::Rust;
+            if in_a_module && !is_rust_test {
                 in_module.entry(symbol.name.as_str()).or_default().push(id);
             }
         }

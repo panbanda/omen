@@ -6,10 +6,10 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::Result;
+use crate::core::{NotAnalyzed, Result};
 
 use super::cache::{CachedSymbol, EmbeddingCache};
-use super::tfidf::{DocMeta, MatchBasis, TfidfEngine};
+use super::tfidf::{Corpus, DocMeta, MatchBasis, TfidfEngine};
 
 /// The definitions in which a search looks.
 #[derive(
@@ -119,9 +119,8 @@ impl<'a> SearchEngine<'a> {
         filters: &SearchFilters,
         accepts_file: impl Fn(&str) -> bool,
     ) -> Result<Found> {
-        find(query, filters, accepts_file, |kind, basis| {
-            let docs = documents(self.cache, kind, None)?;
-            Ok(Arc::new(TfidfEngine::fit_by(basis, &docs)))
+        find(query, filters, accepts_file, |kind| {
+            Ok(Arc::new(Corpus::new(documents(self.cache, kind, None)?)))
         })
     }
 }
@@ -157,13 +156,13 @@ pub struct Matches {
 /// query does it compare the parts of the identifiers. A search for functions
 /// then also gives the types that agree, in a list of their own, thus a type
 /// never changes the rank of a function. The filters do not start the second
-/// search: a definition that they remove was found. `engine_of` gives the
-/// engine for a kind and a basis.
+/// search: a definition that they remove was found. `corpus_of` gives the
+/// documents of a kind.
 pub fn find(
     query: &str,
     filters: &SearchFilters,
     accepts_file: impl Fn(&str) -> bool,
-    mut engine_of: impl FnMut(SearchKind, MatchBasis) -> Result<Arc<TfidfEngine>>,
+    mut corpus_of: impl FnMut(SearchKind) -> Result<Arc<Corpus>>,
 ) -> Result<Found> {
     let mut tests_excluded = 0;
     let mut accepted = |engine: &TfidfEngine| {
@@ -177,39 +176,28 @@ pub fn find(
         }
         results
     };
-    let (engine, matched) = matching_engine(query, |basis| engine_of(filters.kind, basis))?;
-    let results = accepted(&engine);
+    let mut matches = |corpus: &Corpus| {
+        corpus.matching(query).map(|(engine, matched)| Matches {
+            matched,
+            results: accepted(engine),
+        })
+    };
+    let corpus = corpus_of(filters.kind)?;
+    let found = matches(&corpus);
+    let matched = found.as_ref().map(|found| found.matched);
+    let results = found.map_or_else(Vec::new, |found| found.results);
     let mut types = None;
     if filters.kind == SearchKind::Function && matched != Some(MatchBasis::Words) {
-        let (engine, matched) = matching_engine(query, |basis| engine_of(SearchKind::Type, basis))?;
-        if let Some(matched) = matched {
-            let results = accepted(&engine);
-            types = (!results.is_empty()).then_some(Matches { matched, results });
-        }
+        let corpus = corpus_of(SearchKind::Type)?;
+        types = matches(&corpus).filter(|types| !types.results.is_empty());
     }
     Ok(Found {
-        total_symbols: engine.len(),
+        total_symbols: corpus.len(),
         matched,
         results,
         types,
         tests_excluded: filters.exclude_tests.then_some(tests_excluded),
     })
-}
-
-/// The first engine that has a term of the query, with its basis.
-fn matching_engine(
-    query: &str,
-    mut engine_of: impl FnMut(MatchBasis) -> Result<Arc<TfidfEngine>>,
-) -> Result<(Arc<TfidfEngine>, Option<MatchBasis>)> {
-    let words = engine_of(MatchBasis::Words)?;
-    if words.has_term_of(query) {
-        return Ok((words, Some(MatchBasis::Words)));
-    }
-    let parts = engine_of(MatchBasis::IdentifierParts)?;
-    let matched = parts
-        .has_term_of(query)
-        .then_some(MatchBasis::IdentifierParts);
-    Ok((parts, matched))
 }
 
 /// The definitions that agree best with the query, the best first.
@@ -370,6 +358,9 @@ pub struct SearchOutput {
     /// without `exclude_tests`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tests_excluded: Option<usize>,
+    /// The files in which the search did not look, or not in all their code.
+    #[serde(default, skip_serializing_if = "NotAnalyzed::is_empty")]
+    pub not_analyzed: NotAnalyzed,
 }
 
 impl SearchOutput {
@@ -396,6 +387,7 @@ impl SearchOutput {
             types,
             types_match,
             tests_excluded: found.tests_excluded,
+            not_analyzed: NotAnalyzed::default(),
         }
     }
 }
@@ -431,6 +423,7 @@ mod tests {
     #[test]
     fn test_search_output_serialization() {
         let output = SearchOutput {
+            not_analyzed: Default::default(),
             query: "test query".to_string(),
             root: "/work/app".to_string(),
             total_symbols: 100,

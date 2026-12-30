@@ -11,8 +11,6 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use rayon::prelude::*;
-
 use super::local_blocks::LocalBlocks;
 use super::{is_callable, Basis, BindingTypes, Id, Outcome, Resolver};
 use crate::core::Language;
@@ -184,13 +182,9 @@ impl Group {
 
 impl<'a> Resolver<'a> {
     fn bindings(&self, file: usize) -> &FileBindings {
-        let bindings = self.bindings.get_or_init(|| {
-            (0..self.files.len())
-                .into_par_iter()
-                .map(|file| self.bindings_of(file))
-                .collect()
-        });
-        &bindings[file]
+        // Rayon can run another lookup while waiting for parallel work.
+        // Initialize just this file, without yielding inside the lock.
+        self.bindings[file].get_or_init(|| self.bindings_of(file))
     }
 
     /// The position of the local name that a statement binds or writes.

@@ -10,7 +10,7 @@
 //! - Hotspot (churn x complexity from git history)
 //! - Temporal coupling (files that change together)
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use rayon::prelude::*;
@@ -188,7 +188,8 @@ impl Analyzer {
 
         // Check for critical defects
         if let (Some(parsed), Some(index)) = (&parsed, &index) {
-            score.critical_defects_count = count_critical_defects(parsed, index);
+            score.critical_defects = critical_defects(parsed, index);
+            score.critical_defects_count = score.critical_defects.len() as i32;
             score.has_critical_defects = score.critical_defects_count > 0;
         }
 
@@ -369,7 +370,7 @@ impl Analyzer {
         let analysis = if let Some(ref precomputed) = self.precomputed_temporal {
             Some(precomputed.clone())
         } else {
-            let temporal_analyzer = temporal::Analyzer::new();
+            let temporal_analyzer = temporal::Analyzer::new().without_dependencies();
             temporal_analyzer.analyze(ctx).ok()
         };
 
@@ -474,36 +475,75 @@ impl AnalyzerTrait for Analyzer {
     }
 }
 
-/// The number of critical defects of the file. The test code of the file, which
-/// the shared rule of `index::test_code` gives, has no critical defect.
-fn count_critical_defects(parsed: &ParseResult, index: &CodeIndex) -> i32 {
+/// The critical defects of the file, in the order of their lines. The test code
+/// of the file, which the shared rule of `index::test_code` gives, has no
+/// critical defect.
+fn critical_defects(parsed: &ParseResult, index: &CodeIndex) -> Vec<CriticalDefect> {
     let in_test = |byte| {
         index
             .files
             .first()
             .is_some_and(|facts| facts.is_test_at(byte))
     };
-    count_defect_nodes(parsed, in_test) + critical_sinks(parsed, index)
+    let mut found = defect_nodes(parsed, in_test);
+    found.extend(critical_sinks(parsed, index));
+    found.sort_unstable();
+    let lines: Vec<&[u8]> = parsed.source.split(|byte| *byte == b'\n').collect();
+    found
+        .into_iter()
+        .map(|place| CriticalDefect {
+            line: place.row as u32 + 1,
+            kind: place.kind.to_string(),
+            text: lines
+                .get(place.row)
+                .map(|line| defect_text(&String::from_utf8_lossy(line)))
+                .unwrap_or_default(),
+        })
+        .collect()
 }
 
-/// Walk the AST to count critical defect nodes.
+/// The largest number of characters in the text of a defect.
+const DEFECT_TEXT_CHARACTERS: usize = 200;
+
+/// The line without the white space around it. A longer line ends with `...`.
+fn defect_text(line: &str) -> String {
+    let line = line.trim();
+    match line.char_indices().nth(DEFECT_TEXT_CHARACTERS) {
+        Some((end, _)) => format!("{}...", &line[..end]),
+        None => line.to_string(),
+    }
+}
+
+/// The place of a critical defect. The row starts at 0.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct DefectPlace {
+    row: usize,
+    column: usize,
+    kind: &'static str,
+}
+
+/// Walk the AST to find critical defect nodes.
 ///
 /// Each language defines dangerous patterns (e.g. `.unwrap()` in Rust,
 /// `panic()` in Go). Only actual calls/invocations are matched --
 /// string literals, comments, and attributes are structurally distinct
 /// node types in the AST and are never matched.
-fn count_defect_nodes(parsed: &ParseResult, in_test: impl Fn(usize) -> bool) -> i32 {
-    let mut count = 0;
+fn defect_nodes(parsed: &ParseResult, in_test: impl Fn(usize) -> bool) -> Vec<DefectPlace> {
+    let mut found = Vec::new();
     walk_preorder(parsed.root_node(), |node| {
-        if match_defect_node(&node, &parsed.source, parsed.language) && !in_test(node.start_byte())
-        {
-            count += 1;
+        let defect = match_defect_node(&node, &parsed.source, parsed.language);
+        if let Some((kind, at)) = defect.filter(|_| !in_test(node.start_byte())) {
+            found.push(DefectPlace {
+                row: at.row,
+                column: at.column,
+                kind,
+            });
             // Don't go into children of a matched node to avoid double-counting
             return Walk::SkipChildren;
         }
         Walk::Children
     });
-    count
+    found
 }
 
 /// The number of different modules that the file imports. The declaration of a
@@ -575,41 +615,40 @@ fn is_docstring(node: tree_sitter::Node<'_>) -> bool {
         })
 }
 
-/// Check if a single AST node matches a critical defect pattern for the given language.
-fn match_defect_node(node: &tree_sitter::Node, source: &[u8], language: Language) -> bool {
+/// The kind of a critical defect, and the position that names it.
+type Defect = Option<(&'static str, tree_sitter::Point)>;
+
+/// The critical defect that a single AST node is, for the given language.
+fn match_defect_node(node: &tree_sitter::Node, source: &[u8], language: Language) -> Defect {
     match language {
         Language::Rust => match_rust_defect(node, source),
-        Language::Go => match_call_to(node, source, "identifier", &["panic"]),
-        Language::Java => match_java_defect(node, source),
-        _ => false,
+        Language::Go => match_call_to(node, source, "identifier", &["panic"])
+            .then(|| ("panic", node.start_position())),
+        Language::Java => {
+            match_java_defect(node, source).then(|| ("system_exit", node.start_position()))
+        }
+        _ => None,
     }
 }
 
-/// Rust: `.unwrap()` (zero-arg method call) and `panic!` macro.
-fn match_rust_defect(node: &tree_sitter::Node, source: &[u8]) -> bool {
+/// Rust: `.unwrap()` (zero-arg method call) and `panic!` macro. The position of
+/// an `.unwrap()` is that of its name, because a chain can have many lines.
+fn match_rust_defect(node: &tree_sitter::Node, source: &[u8]) -> Defect {
     if node.kind() == "call_expression" {
-        if let Some(func) = node.child_by_field_name("function") {
-            if func.kind() == "field_expression" {
-                if let Some(field) = func.child_by_field_name("field") {
-                    if field.utf8_text(source).ok() == Some("unwrap") {
-                        if let Some(args) = node.child_by_field_name("arguments") {
-                            if args.named_child_count() == 0 {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let field = node
+            .child_by_field_name("function")
+            .filter(|function| function.kind() == "field_expression")?
+            .child_by_field_name("field")
+            .filter(|field| field.utf8_text(source).ok() == Some("unwrap"))?;
+        let arguments = node.child_by_field_name("arguments")?;
+        return (arguments.named_child_count() == 0).then(|| ("unwrap", field.start_position()));
     }
     if node.kind() == "macro_invocation" {
-        if let Some(mac) = node.child_by_field_name("macro") {
-            if mac.utf8_text(source).ok() == Some("panic") {
-                return true;
-            }
-        }
+        let name = node.child_by_field_name("macro")?;
+        return (name.utf8_text(source).ok() == Some("panic"))
+            .then(|| ("panic", node.start_position()));
     }
-    false
+    None
 }
 
 /// Match a `call_expression` whose function is a specific identifier.
@@ -651,11 +690,11 @@ fn match_java_defect(node: &tree_sitter::Node, source: &[u8]) -> bool {
     false
 }
 
-/// The number of sinks of the security categories that are critical defects. The sink
+/// The sinks of the security categories that are critical defects. The sink
 /// table of `index::security` gives the sinks. A command with literal arguments is not
 /// a defect, and a sink in test code is not a defect. An `unsafe` block is a fact of
 /// `security`, and it is not a defect.
-fn critical_sinks(parsed: &ParseResult, index: &CodeIndex) -> i32 {
+fn critical_sinks(parsed: &ParseResult, index: &CodeIndex) -> Vec<DefectPlace> {
     crate::index::security::find_sinks(std::slice::from_ref(parsed), &index.files)
         .iter()
         .filter(|sink| sink.category.is_critical_defect() && !sink.flags.in_test)
@@ -664,7 +703,12 @@ fn critical_sinks(parsed: &ParseResult, index: &CodeIndex) -> i32 {
                 && sink.flags.constant_argument)
         })
         .filter(|sink| sink.callee_text != "unsafe")
-        .count() as i32
+        .map(|sink| DefectPlace {
+            row: (sink.range.start_line as usize).saturating_sub(1),
+            column: sink.range.start_column as usize,
+            kind: sink.category.name(),
+        })
+        .collect()
 }
 
 // Types
@@ -786,6 +830,18 @@ pub struct PenaltyAttribution {
     pub issue: String,
 }
 
+/// A pattern that makes the score of its file 0.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CriticalDefect {
+    /// The line of the pattern, from 1.
+    pub line: u32,
+    /// `unwrap`, `panic`, `system_exit`, or the category of the sink that
+    /// `security` gives, for example `code_evaluation`.
+    pub kind: String,
+    /// The source line without the white space around it.
+    pub text: String,
+}
+
 /// TDG score for a single file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Score {
@@ -823,6 +879,14 @@ pub struct Score {
     pub file: String,
     pub critical_defects_count: i32,
     pub has_critical_defects: bool,
+    /// Each critical defect, in the order of the lines. The list is absent
+    /// when the file has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub critical_defects: Vec<CriticalDefect>,
+    /// Why `total` is 0 when the components are not 0. The text is absent when
+    /// `total` is the sum of the components.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_reason: Option<String>,
 
     // Penalty tracking
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -856,6 +920,8 @@ impl Score {
             file: String::new(),
             critical_defects_count: 0,
             has_critical_defects: false,
+            critical_defects: Vec::new(),
+            total_reason: None,
             penalties_applied: Vec::new(),
         }
     }
@@ -885,9 +951,34 @@ impl Score {
         if self.has_critical_defects {
             self.total = 0.0;
             self.grade = Grade::F;
+            self.total_reason = Some(self.defect_reason());
         } else {
             self.grade = Grade::from_score(self.total);
+            self.total_reason = None;
         }
+    }
+
+    /// The sentence that tells why the total is 0.
+    fn defect_reason(&self) -> String {
+        let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
+        for defect in &self.critical_defects {
+            *kinds.entry(&defect.kind).or_default() += 1;
+        }
+        let kinds: Vec<String> = kinds
+            .into_iter()
+            .map(|(kind, count)| format!("{count} {kind}"))
+            .collect();
+        let count = self.critical_defects_count;
+        let noun = if count == 1 { "defect" } else { "defects" };
+        let detail = if kinds.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", kinds.join(", "))
+        };
+        format!(
+            "The score is 0 because the file has {count} critical {noun}{detail}, \
+             not because of its components."
+        )
     }
 }
 
@@ -960,7 +1051,7 @@ mod tests {
         use crate::parser::deep;
         let counts = deep::on_small_stack(|| {
             for (_, parsed) in deep::parsed_deep_sources() {
-                count_defect_nodes(parsed, |_| false);
+                defect_nodes(parsed, |_| false);
                 comment_line_count(parsed);
             }
             let code = format!(
@@ -975,9 +1066,160 @@ mod tests {
                     Path::new("a.rs"),
                 )
                 .unwrap();
-            count_defect_nodes(&parsed, |_| false)
+            defect_nodes(&parsed, |_| false).len()
         });
         assert_eq!(counts, 1);
+    }
+
+    /// The line, the kind, and the text of each critical defect.
+    fn defect_rows(source: &str, file: &str) -> Vec<(u32, String, String)> {
+        let score = Analyzer::new().analyze_source(source, file).unwrap();
+        assert_eq!(
+            score.critical_defects_count as usize,
+            score.critical_defects.len(),
+            "{file}"
+        );
+        score
+            .critical_defects
+            .into_iter()
+            .map(|defect| (defect.line, defect.kind, defect.text))
+            .collect()
+    }
+
+    #[test]
+    fn test_each_critical_defect_has_its_line_its_kind_and_its_text_in_each_language() {
+        let cases = [
+            (
+                "a.rs",
+                "fn f(x: Option<u8>) -> u8 {\n    x\n        .unwrap()\n}\n\nfn g() {\n    panic!(\"no\");\n}\n",
+                vec![(3, "unwrap", ".unwrap()"), (7, "panic", "panic!(\"no\");")],
+            ),
+            (
+                "a.go",
+                "package p\n\nfunc f() {\n\tpanic(\"no\")\n}\n",
+                vec![(4, "panic", "panic(\"no\")")],
+            ),
+            (
+                "A.java",
+                "class A {\n    void f() {\n        System.exit(1);\n    }\n}\n",
+                vec![(3, "system_exit", "System.exit(1);")],
+            ),
+            (
+                "a.py",
+                "def f(x):\n    return eval(x)\n",
+                vec![(2, "code_evaluation", "return eval(x)")],
+            ),
+            (
+                "a.js",
+                "export function f(x) {\n  return eval(x);\n}\n",
+                vec![(2, "code_evaluation", "return eval(x);")],
+            ),
+            (
+                "a.jsx",
+                "export function f(x) {\n  return eval(x);\n}\n",
+                vec![(2, "code_evaluation", "return eval(x);")],
+            ),
+            (
+                "a.ts",
+                "export function f(x: string) {\n  return eval(x);\n}\n",
+                vec![(2, "code_evaluation", "return eval(x);")],
+            ),
+            (
+                "a.tsx",
+                "export function f(x: string) {\n  return eval(x);\n}\n",
+                vec![(2, "code_evaluation", "return eval(x);")],
+            ),
+            (
+                "a.rb",
+                "def f(x)\n  eval(x)\nend\n",
+                vec![(2, "code_evaluation", "eval(x)")],
+            ),
+            (
+                "a.php",
+                "<?php\nfunction f($x) {\n    return eval($x);\n}\n",
+                vec![(3, "code_evaluation", "return eval($x);")],
+            ),
+            (
+                "a.c",
+                "#include <stdio.h>\nvoid f(char *b) {\n    gets(b);\n}\n",
+                vec![(3, "memory_unsafe", "gets(b);")],
+            ),
+            (
+                "a.cpp",
+                "#include <cstdlib>\nvoid f(const char *b) {\n    system(b);\n}\n",
+                vec![(3, "command_execution", "system(b);")],
+            ),
+            (
+                "A.cs",
+                "using System.Diagnostics;\nclass A {\n    void F(string x) {\n        Process.Start(x);\n    }\n}\n",
+                vec![(4, "command_execution", "Process.Start(x);")],
+            ),
+            (
+                "a.sh",
+                "f() {\n  eval \"$1\"\n}\n",
+                vec![(2, "code_evaluation", "eval \"$1\"")],
+            ),
+        ];
+        for (file, source, expected) in cases {
+            let expected: Vec<(u32, String, String)> = expected
+                .into_iter()
+                .map(|(line, kind, text)| (line, kind.to_string(), text.to_string()))
+                .collect();
+            assert_eq!(defect_rows(source, file), expected, "{file}");
+        }
+    }
+
+    #[test]
+    fn test_the_defects_are_in_the_order_of_the_lines() {
+        let source = "use std::process::Command;\n\nfn f(name: &str) {\n    Command::new(name).spawn().unwrap();\n    panic!(\"no\");\n}\n";
+        let rows = defect_rows(source, "a.rs");
+        let kinds: Vec<(u32, &str)> = rows.iter().map(|row| (row.0, row.1.as_str())).collect();
+        assert_eq!(
+            kinds,
+            [(4, "command_execution"), (4, "unwrap"), (5, "panic")]
+        );
+    }
+
+    #[test]
+    fn test_a_long_line_of_a_defect_is_cut_and_says_so() {
+        let source = format!("fn f() {{ g(\"{}\").unwrap(); }}\n", "\u{e9}".repeat(300));
+        let rows = defect_rows(&source, "a.rs");
+        assert_eq!(rows[0].2.chars().count(), DEFECT_TEXT_CHARACTERS + 3);
+        assert!(rows[0].2.ends_with("..."));
+    }
+
+    #[test]
+    fn test_the_score_says_why_it_is_zero() {
+        let reason = |source: &str| {
+            Analyzer::new()
+                .analyze_source(source, "a.rs")
+                .unwrap()
+                .total_reason
+        };
+        assert_eq!(
+            reason("fn f() { a().unwrap(); b().unwrap(); panic!(); }\n").as_deref(),
+            Some(
+                "The score is 0 because the file has 3 critical defects (1 panic, 2 unwrap), \
+                 not because of its components."
+            )
+        );
+        assert_eq!(
+            reason("fn f() { a().unwrap(); }\n").as_deref(),
+            Some(
+                "The score is 0 because the file has 1 critical defect (1 unwrap), \
+                 not because of its components."
+            )
+        );
+        assert_eq!(reason("fn f() {}\n"), None);
+        let clean = serde_json::to_value(
+            Analyzer::new()
+                .analyze_source("fn f() {}\n", "a.rs")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(clean.get("critical_defects").is_none());
+        assert!(clean.get("total_reason").is_none());
+        assert_eq!(clean["critical_defects_count"], 0);
     }
 
     #[test]
@@ -1825,13 +2067,18 @@ fn risky() {
                 coupling_strength: 0.7,
                 commits_a: 10,
                 commits_b: 7,
+                dependency: None,
+                is_hidden: false,
             }],
+            not_shown: None,
             summary: tp::Summary {
                 total_couplings: 1,
                 strong_couplings: 1,
                 avg_coupling_strength: 0.7,
                 max_coupling_strength: 0.7,
                 total_files_analyzed: 2,
+                hidden_couplings: None,
+                unknown_dependencies: None,
             },
         };
 

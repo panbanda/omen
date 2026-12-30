@@ -52,6 +52,10 @@ pub struct CallerRef {
     pub file: String,
     pub line: u32,
     pub is_test: bool,
+    /// The source disables the test without a condition. The runner does not
+    /// run it, thus the call checks nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub test_disabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +79,22 @@ pub struct SymbolChange {
     /// True when the symbol is test code. The rule is the rule of `CallerRef::is_test`.
     #[serde(default)]
     pub is_test: bool,
+    /// For an added function that the change moved or renamed: the key at the base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_from: Option<String>,
+    /// Absent without a coverage report, and when the report does not measure
+    /// the file as it is now.
+    #[serde(flatten)]
+    pub coverage: Option<SymbolCoverage>,
+}
+
+/// The lines of a symbol that the change added or changed, and that a coverage
+/// report has as executable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolCoverage {
+    pub executable_changed_lines: usize,
+    /// The numbers of the lines that no test ran.
+    pub uncovered_lines: Vec<u32>,
 }
 
 impl SymbolChange {
@@ -99,6 +119,14 @@ impl SymbolChange {
         self.direct_callers
             .iter()
             .filter(|caller| caller.is_test)
+            .count()
+    }
+
+    /// The test callers that the source disables. `test_callers` counts them too.
+    pub fn disabled_test_callers(&self) -> usize {
+        self.direct_callers
+            .iter()
+            .filter(|caller| caller.test_disabled)
             .count()
     }
 
@@ -152,15 +180,49 @@ pub struct FileChange {
 pub enum FindingKind {
     Stub,
     Satd,
+    /// A function above a limit of `[complexity]` that is new, or that also grew.
+    Complexity,
 }
 
-/// A stub or a debt comment that the head has and the base does not have.
+/// A stub, a debt comment, or a function above a limit of the complexity that
+/// the head has and the base does not have.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewFinding {
     pub kind: FindingKind,
+    /// The category that `stubs` or `satd` gives the finding, for example
+    /// `empty_body` or `design`.
+    #[serde(default)]
+    pub category: String,
+    /// The severity, from `low` to `critical`.
+    #[serde(default)]
+    pub severity: String,
     pub file: String,
     pub line: u32,
     pub detail: String,
+}
+
+/// What a branch does to a test that the base runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestChangeKind {
+    /// The head does not have the test, and it has no test with the same body.
+    Removed,
+    /// The head has the test, and its source disables the test without a condition.
+    Disabled,
+}
+
+/// A test that the branch removes or disables.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestChange {
+    /// The name of the test in its file. A test without a symbol has its titles.
+    pub name: String,
+    pub file: String,
+    /// The line at the head. For a removed test, the line at the base.
+    pub line: u32,
+    pub change: TestChangeKind,
+    /// The part of the source that disables the test, such as `#[ignore]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,7 +239,25 @@ pub struct Summary {
     pub cyclomatic_after: u32,
     pub new_stubs: usize,
     pub new_satd: usize,
+    /// The functions above a limit of `[complexity]` that are new, or that also grew.
+    #[serde(default)]
+    pub new_complexity: usize,
     pub hotspots_touched: usize,
+    /// The tests that only the head has. A test that moved is not here.
+    #[serde(default)]
+    pub tests_added: usize,
+    #[serde(default)]
+    pub tests_removed: usize,
+    /// The tests that the base runs and that the source of the head disables.
+    #[serde(default)]
+    pub tests_disabled: usize,
+    /// The executable lines that the change added or changed. Absent without a
+    /// coverage report, and when no such line is executable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_changed_lines: Option<usize>,
+    /// The part of `executable_changed_lines` that no test ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncovered_changed_lines: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,9 +266,15 @@ pub struct ChangeSet {
     pub target: String,
     pub base: String,
     pub head: String,
+    /// The head is the working tree, which starts from the commit `head`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worktree: bool,
     pub summary: Summary,
     pub symbols: Vec<SymbolChange>,
     pub files: Vec<FileChange>,
+    /// The tests that the branch removes or disables, in the order of the file and the line.
+    #[serde(default)]
+    pub test_changes: Vec<TestChange>,
     /// Facts about the limits of this change set that the reader must know.
     #[serde(default)]
     pub notes: Vec<String>,
@@ -201,6 +287,12 @@ pub struct ChangeSet {
     /// The function `compute` leaves it empty. `changeset::security::compute` gives it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub security: Option<super::security::SecurityChanges>,
+    /// The files that the coverage report does not measure. Absent without a report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<crate::test_coverage::ReportState>,
+    /// The changed files of the head that the index has.
+    #[serde(skip)]
+    pub files_read: usize,
 }
 
 #[cfg(test)]
@@ -228,6 +320,8 @@ mod tests {
             transitive_callers,
             weakest_basis: None,
             is_test,
+            moved_from: None,
+            coverage: None,
         }
     }
 

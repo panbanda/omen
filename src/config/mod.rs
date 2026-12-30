@@ -70,12 +70,16 @@ pub struct Config {
     pub exclude_tests: bool,
     /// Changes/JIT analyzer configuration.
     pub changes: ChangesConfig,
+    /// The gate of `omen diff`.
+    pub diff: DiffConfig,
     /// Stubs configuration.
     pub stubs: StubsConfig,
     /// Mutation testing configuration.
     pub mutation: MutationConfig,
     /// Security findings: the options of the gate and the rows of the user.
     pub security: SecurityConfig,
+    /// Weak test detection.
+    pub weak_tests: WeakTestsConfig,
 }
 
 impl Default for Config {
@@ -94,9 +98,11 @@ impl Default for Config {
             include_generated: false,
             exclude_tests: true,
             changes: ChangesConfig::default(),
+            diff: DiffConfig::default(),
             stubs: StubsConfig::default(),
             mutation: MutationConfig::default(),
             security: SecurityConfig::default(),
+            weak_tests: WeakTestsConfig::default(),
         }
     }
 }
@@ -385,6 +391,19 @@ pub struct StubsConfig {
     pub gate: GateMode,
 }
 
+/// The options of `omen weak-tests`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WeakTestsConfig {
+    /// Gate mode of `weak-tests`.
+    pub gate: GateMode,
+    /// The kinds that the gate counts. An empty list means each kind.
+    pub gate_kinds: Vec<crate::analyzers::weak_tests::Kind>,
+    /// More names of functions and macros that check something, for example
+    /// the assertion helpers of a company. A name has no path.
+    pub assertions: Vec<String>,
+}
+
 /// Mutation testing configuration.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -443,6 +462,33 @@ impl Default for ChangesConfig {
             since: HistoryWindow::built_in("30d"),
         }
     }
+}
+
+/// The gate of `omen diff`, which counts only the problems that the change adds.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DiffConfig {
+    /// Gate mode of `omen diff`. The `--gate` flag overrides it.
+    pub gate: GateMode,
+    /// The kinds of problems that the gate counts. An empty list means each
+    /// kind. The `--gate-kind` flag overrides it.
+    pub gate_kinds: Vec<GateKind>,
+}
+
+/// A kind of problem that the gate of `omen diff` counts.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, clap::ValueEnum,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum GateKind {
+    /// A function above a limit of `[complexity]` that is new, or that also grew
+    Complexity,
+    /// A new stub
+    Stubs,
+    /// A new debt comment
+    Satd,
+    /// A new sink, as `security --gate` counts it
+    Security,
 }
 
 /// What a gated command does when it finds a violation.

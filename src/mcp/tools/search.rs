@@ -110,21 +110,30 @@ fn search(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
 
     // One search at a time updates an index.
     let mut engines = server.search_engines.lock();
+    crate::mcp::stdio::progress("Checking search indexes");
     let mut projects = Projects::open(&server.root_path, &include_projects)?;
     let files = projects
         .file_filter(arguments.strings("files").as_deref())
         .map_err(|unknown| unknown_project_label(&unknown, projects.labels()))?;
     projects.update(&server.config, &mut |notice| {
+        if let Notice::Update { work, .. } = &notice {
+            crate::mcp::stdio::progress(&format!(
+                "Updating search index ({} files to read, {} to remove)",
+                work.changed, work.removed
+            ));
+        }
         if matches!(notice, Notice::InMemory { .. }) {
             eprintln!("{notice}");
         }
     })?;
+    crate::mcp::stdio::progress("Ranking search results");
     let found = find(
         text,
         &filters,
         |file| files.accepts(file),
-        |kind, basis| engines.load(&projects, kind, basis),
+        |kind| engines.corpus(&projects, kind),
     )?;
+    let not_analyzed = projects.not_analyzed(&files)?;
     drop(engines);
 
     let accepted = [
@@ -153,6 +162,7 @@ fn search(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
     }
     Ok(ToolOutput::Data(ToolData {
         truncated,
+        not_analyzed: Box::new(not_analyzed),
         ..ToolData::new(result)
     }))
 }

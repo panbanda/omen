@@ -686,6 +686,16 @@ pub struct AnalysisSummary {
 }
 
 impl Severity {
+    /// The name of the severity in the output.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Critical => "critical",
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+        }
+    }
+
     /// The place of the severity in a list: 0 is the most severe.
     fn rank(self) -> u8 {
         match self {

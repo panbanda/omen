@@ -106,6 +106,29 @@ providers = []
 # '''
 custom_providers = []
 
+# Weak tests: `omen weak-tests`
+[weak_tests]
+# Gate mode of `weak-tests`: "off", "warn", or "error".
+# The `--gate` flag overrides the value.
+gate = "off"
+# The kinds that the gate counts. An empty list means each kind.
+# Kinds: no_assertion, tautology, conditional_skip, disabled
+gate_kinds = []
+# More names of functions and macros that check something, for example the
+# assertion helpers of a company. Give the name without its path.
+assertions = []
+# The gate of `omen diff`. It counts only the problems that the change adds.
+[diff]
+gate = "off"
+# The kinds of problems that the gate counts. An empty list means each kind.
+# Kinds:
+# - complexity: a function above a limit of [complexity] that is new, or that
+#   also grew
+# - stubs: a new stub
+# - satd: a new debt comment
+# - security: a new sink, with gate_categories and gate_basis of [security]
+gate_kinds = []
+
 # Security findings: `omen security`
 [security]
 # Gate mode of `omen security`: "off", "warn", or "error".

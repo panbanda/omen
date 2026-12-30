@@ -10,8 +10,8 @@ use crate::analyzers::security::{
     basis_of, category_of, mermaid, sarif, Analyzer as SecurityAnalyzer, Report, Section,
 };
 use crate::cli::SecuritySection;
-use crate::config::{Config, GateMode};
-use crate::core::{Error, Result};
+use crate::config::{Config, GateMode, SecurityConfig};
+use crate::core::{Error, NotAnalyzed, Result};
 use crate::index::model::ResolutionBasis;
 use crate::index::security::{Sink, SinkCategory};
 use crate::output::{format_with_limits, Format};
@@ -36,7 +36,7 @@ pub struct SecurityRequest {
 }
 
 /// Writes the report. Then it applies the gate to the sinks that the change adds. The
-/// verdict goes to standard error.
+/// filters of the scope apply to the report only. The verdict goes to standard error.
 pub fn run(
     path: &PathBuf,
     config: &Config,
@@ -130,10 +130,6 @@ pub fn run(
     if gate == GateMode::Off {
         return Ok(());
     }
-    let files_read = inputs.selected().index_files().len();
-    if let Some(verdict) = nothing_measured(gate, files_read, &not_analyzed) {
-        return verdict;
-    }
     let categories = if request.gate_categories.is_empty() {
         config.security.gate_categories.clone()
     } else {
@@ -156,6 +152,14 @@ pub fn run(
         .cloned()
         .collect();
     if violations.is_empty() {
+        // The gate compares the branch with its base. The filters select the
+        // rows of the report, and they do not change what the gate reads.
+        let files =
+            crate::changeset::security::compared_files(path, request.target.as_deref(), config)?;
+        let not_read = NotAnalyzed::of_index(&files, []);
+        if let Some(verdict) = nothing_measured(gate, files.index_files().len(), &not_read) {
+            return verdict;
+        }
         eprintln!(
             "The change adds no sink that the gate counts ({} sink(s) added in total).",
             changes.sinks_added.len()
@@ -167,14 +171,7 @@ pub fn run(
         violations.len()
     );
     for sink in &violations {
-        eprintln!(
-            "  {}:{} [{}] {} (basis {})",
-            sink.file,
-            sink.range.start_line,
-            sink.category.name(),
-            sink.callee_text,
-            sink.basis.name()
-        );
+        eprintln!("  {}", describe(sink));
     }
     gate_dispatch(
         gate,
@@ -182,5 +179,24 @@ pub fn run(
             format!("{} new sink(s)", violations.len()),
             violations.len() as f64,
         ),
+    )
+}
+
+/// The sinks that the gate counts with the keys `gate_categories` and
+/// `gate_basis` of the table `[security]`.
+pub(super) fn counted<'a>(sinks: &'a [Sink], config: &SecurityConfig) -> Result<Vec<&'a Sink>> {
+    let basis = basis_of(&config.gate_basis)?;
+    Ok(Report::gated(sinks, &config.gate_categories, basis))
+}
+
+/// One line for a sink that the gate counts.
+pub(super) fn describe(sink: &Sink) -> String {
+    format!(
+        "{}:{} [{}] {} (basis {})",
+        sink.file,
+        sink.range.start_line,
+        sink.category.name(),
+        sink.callee_text,
+        sink.basis.name()
     )
 }

@@ -257,7 +257,7 @@ pub enum Category {
 }
 
 impl Category {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Category::NotImplemented => "not_implemented",
             Category::Elision => "elision",

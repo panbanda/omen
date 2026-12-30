@@ -8,6 +8,8 @@
 
 mod bindings;
 mod condensed;
+mod conversions;
+mod cpp_scopes;
 mod exports;
 pub mod external;
 #[cfg(test)]
@@ -407,7 +409,7 @@ struct Resolver<'a> {
     /// The results of `has_external_base`.
     external_bases: RwLock<HashMap<Id, bool>>,
     /// For each file, the local names with two or more bindings.
-    bindings: OnceLock<Vec<bindings::FileBindings>>,
+    bindings: Vec<OnceLock<bindings::FileBindings>>,
     /// The results of `types_of_binding`.
     binding_types: RwLock<HashMap<BindingQuery, BindingTypes>>,
     /// The PHP types by their full name in lower case.
@@ -466,7 +468,17 @@ struct Resolver<'a> {
     placed_types: OnceLock<supertypes::PlacedTypes<'a>>,
     supertypes_by_nesting: OnceLock<supertypes::SupertypeLists>,
     scoped_types: OnceLock<supertypes::ScopedTypes<'a>>,
-    cpp_types: RwLock<supertypes::CppTypes<'a>>,
+    /// For two Java or C# types, the result of `is_not_subtype`.
+    not_subtypes: RwLock<HashMap<(Id, Id), bool>>,
+    /// The names of the C# types with a user-defined implicit conversion.
+    converted_types: OnceLock<HashSet<&'a str>>,
+    cpp_scopes: OnceLock<cpp_scopes::CppScopes<'a>>,
+    cpp_types: RwLock<cpp_scopes::TypesInSight<'a>>,
+    cpp_inherited_types: RwLock<cpp_scopes::InheritedTypes<'a>>,
+    /// For each C++ file, the results of `cpp_directives`.
+    cpp_directives: RwLock<HashMap<usize, Arc<cpp_scopes::Directives>>>,
+    /// For each C++ file, the results of `has_unknown_include`.
+    cpp_unknown_includes: RwLock<HashMap<usize, bool>>,
     /// The results of `types_outside_shared`, by the file and the name.
     outside_types: RwLock<supertypes::OutsideTypes>,
     imported_types: RwLock<HashMap<supertypes::ImportedName, Arc<Vec<Id>>>>,
@@ -486,7 +498,7 @@ struct Resolver<'a> {
     /// is in C#.
     extends_external_cache: RwLock<HashMap<(&'a str, bool), bool>>,
     /// For each file, the results of `wildcard_types`.
-    wildcard_types_cache: RwLock<HashMap<usize, Arc<WildcardTypes>>>,
+    wildcard_types_cache: RwLock<HashMap<usize, Arc<Vec<Id>>>>,
     /// The export table of each file that a query asked for.
     export_tables: std::sync::OnceLock<crate::index::export_tables::Tables<'a, Id>>,
     /// For each file, the files of its package. Files of one package share
@@ -577,15 +589,6 @@ type TypesOfNames<'a> = HashMap<(Family, &'a str), Arc<Vec<Id>>>;
 
 /// The files of each module, by the family and the segments of the name.
 type FilesOfModules<'a> = HashMap<(Family, Vec<&'a str>), Vec<usize>>;
-
-/// The types whose members a file can name without a qualifier.
-#[derive(Default)]
-struct WildcardTypes {
-    /// The namespaces of `using namespace name;`.
-    namespaces: Vec<Id>,
-    /// The types of `using static Type` and `import static Type.*`.
-    types: Vec<Id>,
-}
 
 /// Positions by a key, as the positions of the references of one file by start byte. The
 /// two lists are in the order of the key and then of the position, so the positions of one
@@ -894,7 +897,13 @@ impl<'a> Resolver<'a> {
             placed_types: OnceLock::new(),
             supertypes_by_nesting: OnceLock::new(),
             scoped_types: OnceLock::new(),
+            not_subtypes: RwLock::default(),
+            converted_types: OnceLock::new(),
+            cpp_scopes: OnceLock::new(),
             cpp_types: RwLock::default(),
+            cpp_inherited_types: RwLock::default(),
+            cpp_directives: RwLock::default(),
+            cpp_unknown_includes: RwLock::default(),
             outside_types: RwLock::default(),
             imported_types: RwLock::new(HashMap::new()),
             interned_types: RwLock::new(HashSet::new()),
@@ -917,7 +926,7 @@ impl<'a> Resolver<'a> {
             php_namespaces: OnceLock::new(),
             alias_targets: RwLock::new(HashMap::new()),
             php_spellings: OnceLock::new(),
-            bindings: OnceLock::new(),
+            bindings: files.iter().map(|_| OnceLock::new()).collect(),
             binding_types: RwLock::new(HashMap::new()),
             rust_traits: OnceLock::new(),
             partials: OnceLock::new(),
@@ -3161,7 +3170,7 @@ impl<'a> Resolver<'a> {
         if dynamic || types.len() > 1 {
             return Outcome::offered(Basis::NameOnly, self.methods_by_name(name, file));
         }
-        let members = self.members(types[0], name, arity);
+        let members = self.defined_members(types[0], name, arity, file);
         // A member without a body in each candidate is abstract. A subtype
         // gives the definition, and the syntax does not tell which subtype.
         // Ruby, Python, and Bash have no declaration without a definition: a
@@ -3719,6 +3728,47 @@ impl<'a> Resolver<'a> {
         self.on_types(&types, name, arity, Basis::QualifiedPath, file)
     }
 
+    /// The callee of `Item::name()` when the Rust import names an item that is
+    /// not a module and that the index does not have, as a type that a macro
+    /// makes. The result is `None` for a module. A function of the module file
+    /// is not a function of the item.
+    fn unknown_rust_item(
+        &self,
+        file: usize,
+        binding: &ImportBinding,
+        name: &str,
+        arity: usize,
+    ) -> Option<Outcome> {
+        let is_module = || {
+            self.files[file]
+                .path_targets
+                .contains_key(&binding.module_path)
+                || self.inline_module_items(binding, name).is_some()
+        };
+        if self.family(file) != Family::Rust || is_module() {
+            return None;
+        }
+        // An `impl` block of the module file names the type.
+        let item = binding.imported_name.as_deref()?;
+        let of_item = |id: &Id| {
+            let symbol = self.symbol(*id);
+            is_callable(symbol)
+                && symbol.container.as_deref() == Some(item)
+                && self.at_place(id.0, name, Place::Outside).contains(&id.1)
+        };
+        let found: Vec<Id> = self
+            .target_files(binding)
+            .into_iter()
+            .flat_map(|target| self.named_in(name, target))
+            .filter(of_item)
+            .collect();
+        let found = self.preferred(found, arity);
+        Some(
+            Outcome::of(Basis::QualifiedPath, found)
+                .unwrap_or_else(|| Outcome::none(Status::Unresolved)),
+        )
+    }
+
     fn with_qualifier(
         &self,
         file: usize,
@@ -3751,7 +3801,9 @@ impl<'a> Resolver<'a> {
         let path = segments(qualifier);
         // The path of `::a::b` is complete.
         if let (true, Some((last, before))) = (site.global, path.split_last()) {
-            let found = self.functions_of_namespace(&path, name, reference.arity);
+            let names = path.iter();
+            let full = names.fold(NamePath::default(), |full, name| full.child(name));
+            let found = self.functions_of_namespace(&full, name);
             let found = self.definitions(found, file, reference.arity);
             if let Some(outcome) = Outcome::of(Basis::QualifiedPath, found) {
                 return outcome;
@@ -3766,6 +3818,12 @@ impl<'a> Resolver<'a> {
                 types.extend(all.iter().copied().filter(complete));
             }
             return self.on_types(&types, name, reference.arity, Basis::QualifiedPath, file);
+        }
+        if self.family(file) == Family::C {
+            let found = self.cpp_namespace_call(file, reference, chain, &path, start);
+            if let Some(outcome) = found {
+                return outcome;
+            }
         }
         let facts = &self.files[file];
         // The nearest and then the first import whose local name is the
@@ -3800,6 +3858,9 @@ impl<'a> Resolver<'a> {
                 .collect();
             if !aliased.is_empty() {
                 return self.on_types(&aliased, name, reference.arity, Basis::QualifiedPath, file);
+            }
+            if let Some(outcome) = self.unknown_rust_item(file, binding, name, reference.arity) {
+                return outcome;
             }
             // The qualifier `a.b` is the module that `import a.b` loads.
             let targets = if binding.module_path == qualifier {
@@ -3904,26 +3965,10 @@ impl<'a> Resolver<'a> {
 
     /// The types whose members a file can name without a qualifier, each one
     /// time and in the order of the source.
-    fn wildcard_types(&self, file: usize) -> Arc<WildcardTypes> {
+    fn wildcard_types(&self, file: usize) -> Arc<Vec<Id>> {
         if let Some(found) = self.wildcard_types_cache.read().get(&file) {
             return Arc::clone(found);
         }
-        // The members of a namespace are the members of each part of the
-        // namespace, thus one part gives them all.
-        let mut seen = HashSet::new();
-        let namespaces = self
-            .locals_named(file, "*")
-            .filter_map(|local| local.name.type_name.as_deref())
-            .flat_map(|namespace| self.types(namespace, None, file).to_vec())
-            .filter(|id| {
-                let symbol = self.symbol(*id);
-                let module = symbol.kind == SymbolKind::Module && symbol.supertypes.is_empty();
-                seen.insert(match module {
-                    true => Err(symbol.name.as_str()),
-                    false => Ok(*id),
-                })
-            })
-            .collect();
         let mut seen = HashSet::new();
         let mut types = Vec::new();
         // `using static Type` and `import static Type.*` give the members of a type.
@@ -3943,7 +3988,7 @@ impl<'a> Resolver<'a> {
                 );
             }
         }
-        let found = Arc::new(WildcardTypes { namespaces, types });
+        let found = Arc::new(types);
         let mut cache = self.wildcard_types_cache.write();
         cache.insert(file, Arc::clone(&found));
         found
@@ -4007,20 +4052,8 @@ impl<'a> Resolver<'a> {
         if !outcome.candidates.is_empty() {
             return Some(outcome);
         }
-        // A function of a namespace has the namespace as its parent.
-        let is_free = |id: &Id| {
-            let symbol = self.symbol(*id);
-            let in_namespace = |container: &str| {
-                let parent = self.facts(*id).parent;
-                let parent = parent.map(|parent| self.symbol((id.0, parent)));
-                parent.is_some_and(|parent| {
-                    parent.kind == SymbolKind::Module && parent.name == container
-                })
-            };
-            is_callable(symbol) && symbol.container.as_deref().is_none_or(in_namespace)
-        };
-        let free = self.named(name, file).filter(is_free);
-        Some(Outcome::offered(Basis::NameOnly, free.collect()))
+        let free = self.free_functions(name, file);
+        Some(Outcome::offered(Basis::NameOnly, free))
     }
 
     /// The callee of a call of a bare name that an import in a function binds.
@@ -4116,8 +4149,6 @@ impl<'a> Resolver<'a> {
                 return outcome;
             }
         }
-        // The functions of the namespaces around a C++ type.
-        let mut around = Vec::new();
         // Java cannot call a local variable with the syntax of a function
         // call. A local variable as a value can hold a lambda. C++ `::name`
         // starts at the global scope.
@@ -4125,9 +4156,13 @@ impl<'a> Resolver<'a> {
             && (family != Family::Java || reference.kind == ReferenceKind::FunctionReference)
         {
             // A function of an enclosing function or module is in scope. A
-            // method of an enclosing type is not.
-            let in_scope =
-                |scope: &Symbol| !is_container(scope) || scope.kind == SymbolKind::Module;
+            // method of an enclosing type is not. A member of a C++ type and
+            // a local name hide the functions of the namespaces around them,
+            // which `cpp_scope_call` reads.
+            let in_scope = |scope: &Symbol| {
+                let is_module = scope.kind == SymbolKind::Module && family != Family::C;
+                !is_container(scope) || is_module
+            };
             let lexical: Vec<Id> = self
                 .named_in_scopes(file, name, chain, in_scope)
                 .into_iter()
@@ -4174,17 +4209,6 @@ impl<'a> Resolver<'a> {
                     return self.with_import(file, binding, reference, &lexical, start);
                 }
             }
-            // A member of a C++ type and a local name hide them.
-            let in_namespace = |id: &Id| {
-                let parent = self.facts(*id).parent;
-                parent.is_some_and(|parent| self.symbol((file, parent)).kind == SymbolKind::Module)
-            };
-            if family == Family::C
-                && self.enclosing_type(chain).is_some()
-                && lexical.iter().all(in_namespace)
-            {
-                around = std::mem::take(&mut lexical);
-            }
             if let Some(outcome) = Outcome::of(Basis::LexicalScope, lexical) {
                 return outcome;
             }
@@ -4205,9 +4229,12 @@ impl<'a> Resolver<'a> {
             // the name, and that member hides the member of an outer type.
             let mut hidden = false;
             let mut seen = HashSet::new();
-            let mut next = self.enclosing_type(chain);
+            // `cpp_scope_call` reads the functions of a C++ namespace.
+            let is_owner =
+                |owner: &Id| family != Family::C || self.symbol(*owner).kind != SymbolKind::Module;
+            let mut next = self.enclosing_type(chain).filter(is_owner);
             while let Some(owner) = next.filter(|owner| seen.insert(*owner)) {
-                let mut members = self.members(owner, name, arity);
+                let mut members = self.defined_members(owner, name, arity, file);
                 // In a class body `self` is the class, not an object of it.
                 if chain.first() == Some(&owner) {
                     members.retain(|member| {
@@ -4226,12 +4253,14 @@ impl<'a> Resolver<'a> {
                 if family == Family::Ruby {
                     break;
                 }
-                next = self.outer_type(owner);
+                next = self.outer_type(owner).filter(is_owner);
                 hidden |= next.is_some() && self.has_external_base(owner);
             }
         }
-        if let Some(outcome) = Outcome::of(Basis::LexicalScope, around) {
-            return outcome;
+        if family == Family::C {
+            if let Some(outcome) = self.cpp_scope_call(file, reference, chain, site) {
+                return outcome;
+            }
         }
         let mut same_file = self.preferred(
             self.top_level(name, &[file])
@@ -4295,23 +4324,14 @@ impl<'a> Resolver<'a> {
         if let Some(outcome) = Outcome::of(Basis::SamePackage, self.preferred(found, arity)) {
             return outcome;
         }
-        // A C++ `using namespace name;` is a local name `*` with the namespace as its type.
-        let wildcards = self.wildcard_types(file);
-        let used: Vec<Id> = wildcards
-            .namespaces
-            .iter()
-            .flat_map(|namespace| self.members(*namespace, name, arity))
-            .collect();
-        if let Some(outcome) = Outcome::of(Basis::ImportedModule, used) {
-            return outcome;
-        }
         let visible = self.visible_files(file);
         let mut found: Vec<Id> = self
             .top_level(name, &visible)
             .into_iter()
             .filter(callable)
             .collect();
-        let types = wildcards.types.iter();
+        let types = self.wildcard_types(file);
+        let types = types.iter();
         found.extend(types.flat_map(|owner| self.members(*owner, name, arity)));
         if !found.is_empty() {
             return Outcome::of(Basis::ImportedModule, self.definitions(found, file, arity))
@@ -4954,6 +4974,17 @@ impl<'a> Resolver<'a> {
         self.preferred(result, arity)
     }
 
+    /// The members `name` of a type for a call in `file`. The header of a C++
+    /// class has only the declaration of a member, and the call runs the
+    /// definition in a different file.
+    fn defined_members(&self, owner: Id, name: &str, arity: usize, file: usize) -> Vec<Id> {
+        let members = self.members(owner, name, arity);
+        match self.family(owner.0) {
+            Family::C => self.definitions(members, file, arity),
+            _ => members,
+        }
+    }
+
     /// Tells if a function has C linkage: it is C, it is in `extern "C"`, or
     /// an `extern "C"` declaration declares it. That declaration must be in
     /// the file of the definition or in a file that this file includes. A
@@ -5042,19 +5073,11 @@ impl<'a> Resolver<'a> {
             others => return self.exact_overload(file, position, others),
         };
         // Java tries a method with a rest parameter last. A type that agrees
-        // with it does not select it when a method without one can take the call.
+        // with it does not select it when a method without one can take the
+        // call. `keep_applicable` removed each method that cannot take it.
         let is_fixed = |id: &Id| self.is_exact(*id, arguments.len());
-        if self.family(file) == Family::Java && !is_fixed(only) {
-            let takes_no_argument = |types: &[Option<String>]| {
-                (arguments.iter().zip(types)).any(|(argument, parameter)| {
-                    let types = (self.known_type(file, facts, argument), parameter);
-                    matches!(types, (Some(known), Some(parameter)) if cannot_convert(&known, parameter))
-                })
-            };
-            let mut fixed = overloads.iter().filter(|(id, _)| is_fixed(id));
-            if !fixed.all(|(_, types)| takes_no_argument(types)) {
-                return None;
-            }
+        if self.family(file) == Family::Java && !is_fixed(only) && candidates.iter().any(is_fixed) {
+            return None;
         }
         Some(*only)
     }
@@ -5314,6 +5337,9 @@ impl<'a> Resolver<'a> {
             if outcome.status == Status::UniqueCandidate && outcome.candidates.len() > 1 {
                 outcome.status = Status::Ambiguous;
             }
+        }
+        if matches!(self.family(file), Family::Java | Family::CSharp) {
+            self.keep_applicable(file, position, &mut outcome);
         }
         // The argument types select one of the overloads that the rule found.
         // The basis stays the basis of that rule. The candidates of a name or
@@ -5699,7 +5725,7 @@ impl<'a> Resolver<'a> {
                 {
                     return Outcome::none(Status::External);
                 }
-                let mut members = self.members(owner, name, arity);
+                let mut members = self.defined_members(owner, name, arity, file);
                 if chain.first() == Some(&owner) {
                     members.retain(|id| self.is_defined(*id, file, reference, site.start_byte));
                 }
@@ -5842,21 +5868,6 @@ impl<'a> Resolver<'a> {
                 None => self.bare(file, reference, &chain, site),
             },
         }
-    }
-}
-
-/// Tells if Java cannot convert a value of the type `known` to a parameter of
-/// the type `parameter`. The answer is `false` when the names do not tell it.
-fn cannot_convert(known: &str, parameter: &str) -> bool {
-    const PRIMITIVES: &[&str] = &[
-        "boolean", "byte", "char", "double", "float", "int", "long", "short",
-    ];
-    let is_primitive = |name: &str| PRIMITIVES.contains(&name);
-    match (known, parameter) {
-        ("String", other) => is_primitive(other),
-        (other, "String") => is_primitive(other),
-        ("boolean", other) | (other, "boolean") => is_primitive(other) && known != parameter,
-        _ => false,
     }
 }
 
