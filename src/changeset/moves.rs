@@ -129,7 +129,6 @@ pub(super) fn pair(old: &[Unit], new: &[Unit]) -> Vec<Option<usize>> {
     };
 
     // The place and the name select one of the functions with the same text.
-    type Place = fn(&Unit) -> (&str, &str);
     // The text and the place.
     type Key<'a> = (&'a [String], (&'a str, &'a str));
     let places: [Place; 4] = [
@@ -159,13 +158,7 @@ pub(super) fn pair(old: &[Unit], new: &[Unit]) -> Vec<Option<usize>> {
         }
     }
 
-    let mut similar = similar_pairs(old, new, &pairs);
-    similar.sort_unstable();
-    for (_, new_index, old_index) in similar {
-        if pairs.of_new[new_index].is_none() && !pairs.old_used[old_index] {
-            pairs.add(old_index, new_index);
-        }
-    }
+    pair_similar(old, new, &mut pairs, places);
     pairs.of_new
 }
 
@@ -181,73 +174,125 @@ impl Pairs {
     }
 }
 
-/// The rarest half of the lines, rounded up.
+/// A match needs more than half of the original lines. Even if all lines
+/// outside the prefix match, one line in this prefix must also match.
 fn rarest<'a>(
     lines: &[(&'a str, usize)],
+    original: usize,
     frequency: &HashMap<(&str, usize), usize>,
 ) -> Vec<(&'a str, usize)> {
     let mut ordered = lines.to_vec();
     ordered.sort_unstable_by_key(|line| (frequency[line], *line));
-    ordered.truncate(lines.len() - lines.len() / 2);
+    ordered.truncate(lines.len() - original / 2);
     ordered
 }
 
-/// The order of a pair: the largest similarity in millionths, then the same
-/// name, then the same file.
-type Rank = (Reverse<usize>, bool, bool);
+type Place = fn(&Unit) -> (&str, &str);
 
-/// The pairs of the functions without a partner that have more than half of
-/// their lines in common, with their rank.
-///
-/// Two functions with more than half of the lines of the longer one in common
-/// share one of the rarest lines of each: of `n` lines, one of the
-/// `n - (n / 2 + 1) + 1` rarest. Only the pairs with such a line are compared,
-/// and no pair is missed.
-fn similar_pairs(old: &[Unit], new: &[Unit], pairs: &Pairs) -> Vec<(Rank, usize, usize)> {
-    let old_lines: BTreeMap<usize, Vec<(&str, usize)>> = (0..old.len())
-        .filter(|index| !pairs.old_used[*index])
-        .map(|index| (index, old[index].counted_lines()))
-        .collect();
+/// Old functions of the same length with the same multiset of lines present
+/// on the new side have the same score against every new function. Keep their
+/// positions together so repeated bodies with unique edits cost one comparison.
+fn pair_similar(old: &[Unit], new: &[Unit], pairs: &mut Pairs, places: [Place; 4]) {
     let new_lines: BTreeMap<usize, Vec<(&str, usize)>> = (0..new.len())
         .filter(|index| pairs.of_new[*index].is_none())
         .map(|index| (index, new[index].counted_lines()))
         .collect();
-    let mut frequency: HashMap<(&str, usize), usize> = HashMap::new();
-    for line in old_lines.values().chain(new_lines.values()).flatten() {
+    let mut frequency = HashMap::new();
+    for line in new_lines.values().flatten() {
         *frequency.entry(*line).or_default() += 1;
     }
-    let mut index: HashMap<(&str, usize), Vec<usize>> = HashMap::new();
-    for (old_index, lines) in &old_lines {
-        for line in rarest(lines, &frequency) {
-            index.entry(line).or_default().push(*old_index);
+    let mut groups = BTreeMap::new();
+    for (position, unit) in old.iter().enumerate().rev() {
+        if pairs.old_used[position] {
+            continue;
+        }
+        let mut lines = unit.counted_lines();
+        lines.retain(|line| frequency.contains_key(line));
+        if lines.len() * 2 > unit.lines.len() {
+            groups
+                .entry((unit.lines.len(), lines))
+                .or_insert_with(Vec::new)
+                .push(position);
         }
     }
-
-    let mut found = Vec::new();
-    for (new_index, lines) in &new_lines {
-        let mut candidates: Vec<usize> = rarest(lines, &frequency)
-            .iter()
-            .filter_map(|line| index.get(line))
-            .flatten()
-            .copied()
-            .collect();
+    let groups: Vec<_> = groups.into_iter().collect();
+    if groups.is_empty() {
+        return;
+    }
+    for ((_, lines), positions) in &groups {
+        for line in lines {
+            *frequency.entry(*line).or_default() += positions.len();
+        }
+    }
+    // Within each posting list the lengths increase, so skip functions
+    // that cannot possibly share a majority with the query.
+    let mut index: HashMap<(&str, usize), Vec<usize>> = HashMap::new();
+    for (group, ((length, lines), _)) in groups.iter().enumerate() {
+        for line in rarest(lines, *length, &frequency) {
+            index.entry(line).or_default().push(group);
+        }
+    }
+    let mut scores = BTreeMap::new();
+    for (position, lines) in new_lines {
+        let mut candidates = Vec::new();
+        for line in rarest(&lines, lines.len(), &frequency) {
+            let Some(ids) = index.get(&line) else {
+                continue;
+            };
+            let start = ids.partition_point(|&id| (groups[id].0).0 * 2 <= lines.len());
+            let end = ids.partition_point(|&id| (groups[id].0).0 < lines.len() * 2);
+            candidates.extend_from_slice(&ids[start..end]);
+        }
         candidates.sort_unstable();
         candidates.dedup();
-        for old_index in candidates {
-            let others = &old_lines[&old_index];
-            let shared = shared_lines(others, lines);
-            let longest = others.len().max(lines.len());
+        for id in candidates {
+            let ((length, others), _) = &groups[id];
+            let longest = (*length).max(lines.len());
+            let shared = shared_lines(others, &lines);
             if shared * 2 > longest {
-                let rank = (
-                    Reverse(shared * 1_000_000 / longest),
-                    old[old_index].name != new[*new_index].name,
-                    old[old_index].file != new[*new_index].file,
-                );
-                found.push((rank, *new_index, old_index));
+                scores
+                    .entry(Reverse(shared * 1_000_000 / longest))
+                    .or_insert_with(BTreeMap::new)
+                    .entry(position)
+                    .or_insert_with(Vec::new)
+                    .push(id);
             }
         }
     }
-    found
+    // Preserve the complete greedy order: score, same name, same file,
+    // new position, old position. Each list is in reverse source order.
+    let mut available = places.map(|place| {
+        let mut lists = HashMap::new();
+        for (id, (_, positions)) in groups.iter().enumerate() {
+            for &position in positions {
+                lists
+                    .entry((id, place(&old[position])))
+                    .or_insert_with(Vec::new)
+                    .push(position);
+            }
+        }
+        lists
+    });
+    for by_new in scores.into_values() {
+        for (place, lists) in places.iter().zip(&mut available) {
+            for (&position, ids) in &by_new {
+                if pairs.of_new[position].is_some() {
+                    continue;
+                }
+                let key = place(&new[position]);
+                let best = ids.iter().filter_map(|&id| {
+                    let list = lists.get_mut(&(id, key))?;
+                    while list.last().is_some_and(|&index| pairs.old_used[index]) {
+                        list.pop();
+                    }
+                    list.last().copied()
+                });
+                if let Some(partner) = best.min() {
+                    pairs.add(partner, position);
+                }
+            }
+        }
+    }
 }
 
 fn shared_lines(left: &[(&str, usize)], right: &[(&str, usize)]) -> usize {
@@ -272,6 +317,65 @@ mod tests {
 
     fn unit(file: &str, name: &str, text: &str) -> Unit {
         Unit::new(file, name, text)
+    }
+
+    #[test]
+    fn similar_functions_keep_name_file_and_position_ties() {
+        let old = [
+            unit("a", "first", "one\ntwo\nold1"),
+            unit("b", "first", "one\ntwo\nold2"),
+            unit("b", "last", "one\ntwo\nold3"),
+            unit("c", "third", "one\ntwo\nold4"),
+        ];
+        let new = [
+            unit("c", "other", "one\ntwo\nnew1"),
+            unit("b", "first", "one\ntwo\nnew2"),
+            unit("z", "first", "one\ntwo\nnew3"),
+            unit("z", "renamed", "one\ntwo\nnew4"),
+        ];
+        assert_eq!(pair(&old, &new), [Some(3), Some(1), Some(0), Some(2)]);
+    }
+
+    #[test]
+    #[ignore = "timing: run in release"]
+    fn timing_moves_with_one_distinct_retained_line_scale_linearly() {
+        use crate::index::timing::{assert_scales_linearly, Stopwatch};
+
+        assert_scales_linearly("distinct moves", 4_000, |size| {
+            let mut old = Vec::new();
+            let mut new = Vec::new();
+            for i in 0..size {
+                let kept = format!("a\nb\nc\nkeep_{i}");
+                old.push(unit("old", "run", &format!("{kept}\ndrop_{i}\nlost_{i}")));
+                new.push(unit("new", "run", &kept));
+            }
+            let start = Stopwatch::start();
+            let result = pair(&old, &new);
+            let elapsed = start.elapsed();
+            assert!(result.iter().copied().eq((0..size).map(Some)));
+            elapsed
+        });
+    }
+
+    #[test]
+    #[ignore = "timing: run in release"]
+    fn timing_repeated_function_moves_scale_linearly() {
+        use crate::index::timing::{assert_scales_linearly, Stopwatch};
+
+        assert_scales_linearly("similar moves", 4_000, |size| {
+            let units = |side: &str| {
+                (0..size)
+                    .map(|i| unit(side, "run", &format!("one\ntwo\nthree\n{side}_{i}")))
+                    .collect::<Vec<_>>()
+            };
+            let old = units("old");
+            let new = units("new");
+            let start = Stopwatch::start();
+            let result = pair(&old, &new);
+            let elapsed = start.elapsed();
+            assert!(result.iter().copied().eq((0..size).map(Some)));
+            elapsed
+        });
     }
 
     #[test]

@@ -2491,6 +2491,10 @@ pub struct FileSymbols {
     /// a C macro, a Bash alias, a property of the global object of
     /// ECMAScript, and a Ruby singleton class of a constant.
     pub rebound: BTreeSet<String>,
+    /// The Pinia stores at the top level of the file, sorted by name.
+    pub stores: Vec<super::stores::Store>,
+    /// Explicit exports that take precedence over wildcard store exports.
+    pub store_blockers: Vec<String>,
     /// The facts that the class metrics use.
     pub members: MemberFacts,
     /// The body of each Python class, in the order of the symbols.
@@ -3261,6 +3265,23 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
             .is_some_and(|name| extractor.global_names.contains(&(owner, name)));
         binding.owner = position_of(owner.filter(|_| !is_global));
     }
+    let mut store_blockers = Vec::new();
+    let stores = if matches!(
+        parsed.language,
+        Language::JavaScript | Language::Jsx | Language::TypeScript | Language::Tsx
+    ) {
+        store_blockers = super::stores::explicit_exports(parsed, &imports);
+        let symbols_by_name = || {
+            found
+                .iter()
+                .enumerate()
+                .map(|(position, (draft, _))| (draft.name_node.start_byte(), position))
+                .collect()
+        };
+        super::stores::stores(parsed, &imports, &export_aliases, symbols_by_name)
+    } else {
+        Vec::new()
+    };
     let (writes, declared): (Vec<RawLocal>, Vec<RawLocal>) = extractor
         .locals
         .into_iter()
@@ -3719,6 +3740,8 @@ pub fn extract_file(parsed: &ParseResult, file: &str) -> FileSymbols {
         loops: extractor.loops,
         path_targets: BTreeMap::new(),
         rebound: rebound_names(parsed),
+        stores,
+        store_blockers,
         python_classes,
         attribute_writes,
         members: member_facts,

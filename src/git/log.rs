@@ -1317,7 +1317,7 @@ mod tests {
     fn the_files_of_a_commit_are_read_in_linear_time() {
         use crate::index::timing::{assert_scales_linearly, Stopwatch};
 
-        assert_scales_linearly("the files of one commit", 10_000, |size| {
+        assert_scales_linearly("the files of one commit", 40_000, |size| {
             let changes: Vec<LogChange> = (0..size)
                 .map(|file| change(&format!("src/m{}/file_{file}.rs", file / 200), (1, 0)))
                 .collect();

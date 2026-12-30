@@ -20,6 +20,7 @@ mod inherited_types;
 mod local_blocks;
 mod php_names;
 mod python_bases;
+mod stores;
 mod supertypes;
 mod type_graph;
 
@@ -84,6 +85,8 @@ struct Outcome {
     candidates: Vec<Id>,
     /// The definitions that a later definition with the same name replaces.
     superseded: Vec<Id>,
+    /// An explicit store key can differ from the declared function name.
+    store_member: bool,
 }
 
 impl Outcome {
@@ -93,6 +96,7 @@ impl Outcome {
             basis: None,
             candidates: Vec::new(),
             superseded: Vec::new(),
+            store_member: false,
         }
     }
 
@@ -110,6 +114,7 @@ impl Outcome {
             basis: Some(basis),
             candidates,
             superseded: Vec::new(),
+            store_member: false,
         })
     }
 
@@ -125,6 +130,7 @@ impl Outcome {
             basis: Some(basis),
             candidates,
             superseded: Vec::new(),
+            store_member: false,
         }
     }
 }
@@ -365,6 +371,15 @@ struct Partials {
 /// The name, the container path, and the parameter types of a C++ function.
 type ParameterKey<'a> = (&'a str, &'a NamePath, &'a [String]);
 
+/// The same imported name can occur in many functions or nested blocks.
+/// Positions stay in source order, which breaks ties between equal scopes.
+struct ScopedImports {
+    positions: Vec<usize>,
+    blocks: Option<local_blocks::LocalBlocks>,
+}
+
+type ImportScopes<'a> = HashMap<(&'a str, Option<usize>), ScopedImports>;
+
 struct Resolver<'a> {
     files: &'a [FileSymbols],
     manifests: &'a Manifests,
@@ -374,6 +389,8 @@ struct Resolver<'a> {
     php_names: std::collections::HashSet<String>,
     /// The names of the modules of each family.
     module_names: HashSet<(Family, &'a str)>,
+    /// Ruby callables that can participate in a bare lexical lookup.
+    ruby_lexical: HashSet<(usize, &'a str)>,
     /// The full path of each type.
     type_paths: HashMap<Id, TypePath>,
     by_name: HashMap<&'a str, Vec<Id>>,
@@ -513,6 +530,7 @@ struct Resolver<'a> {
     /// For each file, the positions of its imports by their local name, in
     /// source order.
     imports_by_local: Vec<HashMap<&'a str, Vec<usize>>>,
+    import_scopes: Vec<ImportScopes<'a>>,
     /// For each file, the positions of its imports by the segments of their
     /// module path, in source order.
     imports_by_path: Vec<HashMap<Vec<&'a str>, Vec<usize>>>,
@@ -537,6 +555,8 @@ struct Resolver<'a> {
     /// The results of `alias_constructs`, by the alias, the position of the
     /// type parameter, and the depth.
     alias_constructs_cache: RwLock<HashMap<(Id, usize, usize), bool>>,
+    /// For each file, its stores by the names under which it exports them.
+    store_names: OnceLock<stores::StoreNames<'a>>,
 }
 
 /// The traits whose methods `Arc` and `Rc` have only when the trait is in
@@ -690,6 +710,7 @@ impl<'a> Resolver<'a> {
         let mut top_level_by_name: HashMap<&str, Vec<Id>> = HashMap::new();
         let mut by_file = HashMap::new();
         let mut module_names = HashSet::new();
+        let mut ruby_lexical = HashSet::new();
         let mut exported_bodies: HashMap<&str, Vec<Id>> = HashMap::new();
         for (file, facts) in files.iter().enumerate() {
             by_file.insert(facts.file.as_str(), file);
@@ -703,6 +724,14 @@ impl<'a> Resolver<'a> {
                         .entry(symbol.name.as_str())
                         .or_default()
                         .push((file, position));
+                }
+                if facts.language == Language::Ruby && is_callable(symbol) {
+                    if let Some(parent) = facts.link_facts[position].parent {
+                        let scope = &facts.symbols[parent];
+                        if !is_container(scope) || scope.kind == SymbolKind::Module {
+                            ruby_lexical.insert((file, symbol.name.as_str()));
+                        }
+                    }
                 }
                 if symbol.kind == SymbolKind::Module {
                     module_names.insert((family(facts.language), symbol.name.as_str()));
@@ -835,6 +864,7 @@ impl<'a> Resolver<'a> {
             })
             .map(|symbol| symbol.name.to_ascii_lowercase())
             .collect();
+        let mut import_scopes = Vec::with_capacity(files.len());
         let mut imports_by_local = Vec::with_capacity(files.len());
         let mut imports_by_path = Vec::with_capacity(files.len());
         for facts in files {
@@ -849,6 +879,33 @@ impl<'a> Resolver<'a> {
                     .or_default()
                     .push(position);
             }
+            let mut scopes = ImportScopes::new();
+            for (&name, positions) in &by_local {
+                if positions.len() < LOCAL_BLOCKS_MINIMUM {
+                    continue;
+                }
+                for &position in positions {
+                    let owner = facts.imports[position].owner;
+                    let scope = scopes
+                        .entry((name, owner))
+                        .or_insert_with(|| ScopedImports {
+                            positions: Vec::new(),
+                            blocks: None,
+                        });
+                    scope.positions.push(position);
+                }
+            }
+            for scope in scopes.values_mut() {
+                if scope.positions.len() >= LOCAL_BLOCKS_MINIMUM {
+                    let bindings: Vec<_> = scope
+                        .positions
+                        .iter()
+                        .map(|&position| (facts.imports[position].block.as_ref(), None))
+                        .collect();
+                    scope.blocks = local_blocks::LocalBlocks::new(&bindings);
+                }
+            }
+            import_scopes.push(scopes);
             imports_by_local.push(by_local);
             imports_by_path.push(by_path);
         }
@@ -857,6 +914,7 @@ impl<'a> Resolver<'a> {
             manifests,
             rebound,
             imports_by_local,
+            import_scopes,
             imports_by_path,
             repository_wildcards: OnceLock::new(),
             provided_names: OnceLock::new(),
@@ -866,6 +924,7 @@ impl<'a> Resolver<'a> {
             python_ancestries: RwLock::new(HashMap::new()),
             php_names,
             module_names,
+            ruby_lexical,
             type_paths,
             by_name,
             top_level_by_name,
@@ -918,6 +977,7 @@ impl<'a> Resolver<'a> {
             module_scopes_cache: RwLock::new(HashMap::new()),
             constructor_position_cache: RwLock::new(HashMap::new()),
             alias_constructs_cache: RwLock::new(HashMap::new()),
+            store_names: OnceLock::new(),
             export_tables: std::sync::OnceLock::new(),
             packages: OnceLock::new(),
             partial_parents: RwLock::default(),
@@ -1007,6 +1067,28 @@ impl<'a> Resolver<'a> {
         chain: &[Id],
         at: usize,
     ) -> Option<&'a ImportBinding> {
+        let positions = self.imports_by_local[file].get(name)?;
+        if positions.len() >= LOCAL_BLOCKS_MINIMUM {
+            let imports = &self.files[file].imports;
+            return self.visible_owners(chain).find_map(|owner| {
+                let scope = self.import_scopes[file].get(&(name, owner))?;
+                if let Some(blocks) = &scope.blocks {
+                    let rank = blocks.nearest(Some(at))?;
+                    return Some(&imports[scope.positions[rank]]);
+                }
+                scope
+                    .positions
+                    .iter()
+                    .map(|&position| &imports[position])
+                    .filter(|binding| {
+                        binding
+                            .block
+                            .as_ref()
+                            .is_none_or(|block| block.contains(&at))
+                    })
+                    .min_by_key(|binding| binding.block.as_ref().map_or(usize::MAX, |b| b.len()))
+            });
+        }
         self.imports_named(file, name)
             .filter_map(|binding| Some((self.import_place(binding, chain, at)?, binding)))
             .min_by_key(|(place, _)| *place)
@@ -2230,23 +2312,25 @@ impl<'a> Resolver<'a> {
         }
         // The type of a definition that gives no type itself is the type of
         // its parent, thus each definition is read one time.
-        let known = |id: &Id| self.enclosing_types.read().get(id).copied();
-        let read = chain.iter().position(|id| known(id).is_some());
-        let (unread, found) = match read {
-            Some(read) => (&chain[..read], known(&chain[read]).flatten()),
-            None => (chain, None),
-        };
-        if unread.is_empty() {
-            return found;
+        // Stop at the first answer, cached or direct. Searching the whole
+        // chain for a cached ancestor first is quadratic in nested modules.
+        let mut found = None;
+        let mut passed = chain;
+        for (index, id) in chain.iter().enumerate() {
+            if let Some(known) = self.enclosing_types.read().get(id).copied() {
+                if index == 0 {
+                    return known;
+                }
+                found = known;
+                passed = &chain[..index];
+                break;
+            }
+            if let Some(owner) = self.own_enclosing_type(*id) {
+                found = Some(owner);
+                passed = &chain[..=index];
+                break;
+            }
         }
-        let own = unread
-            .iter()
-            .enumerate()
-            .find_map(|(index, id)| Some((index, self.own_enclosing_type(*id)?)));
-        let (passed, found) = match own {
-            Some((index, owner)) => (&unread[..=index], Some(owner)),
-            None => (unread, found),
-        };
         let mut types = self.enclosing_types.write();
         types.extend(passed.iter().map(|id| (*id, found)));
         found
@@ -3631,6 +3715,9 @@ impl<'a> Resolver<'a> {
             if let Some(outcome) = Outcome::of(Basis::LexicalScope, literal).filter(|_| is_literal)
             {
                 return outcome;
+            }
+            if let Some(store) = self.store_of_local(local, file) {
+                return self.store_member(store, name);
             }
             let place = bindings::Use {
                 owner: chain.first().map(|id| id.1),
@@ -5276,6 +5363,9 @@ impl<'a> Resolver<'a> {
             }
             None => &facts.references[position],
         };
+        if site.alias.is_none() && self.store_call(file, position).is_some() {
+            return Outcome::none(Status::External);
+        }
         let mut outcome = self.resolve_site(file, reference, site, depth);
         if self.family(file) == Family::Php
             && outcome.status == Status::Unresolved
@@ -5395,7 +5485,9 @@ impl<'a> Resolver<'a> {
             let symbol = self.symbol(*id);
             matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method)
                 // A member of a function value, as `handler.name` is, is not the function.
-                && (reference.receiver.is_none() || symbol.name == reference.name)
+                && (reference.receiver.is_none()
+                    || outcome.store_member
+                    || symbol.name == reference.name)
         };
         if outcome.candidates.is_empty() || !outcome.candidates.iter().all(is_function) {
             return Outcome::none(Status::Unresolved);
@@ -5669,12 +5761,34 @@ impl<'a> Resolver<'a> {
         if site.component {
             return self.component(file, reference, site, depth);
         }
-        let chain = self.chain(file, site.owner);
         let name = reference.name.as_str();
         let arity = reference.arity;
         if self.names_type_parameter(file, reference, site.start_byte) {
             return Outcome::none(Status::Unresolved);
         }
+        // A Ruby method does not inherit methods from enclosing modules.
+        // Only lexical definitions, locals or imports of this name can
+        // require a longer chain for a bare call in a class.
+        if self.family(file) == Family::Ruby
+            && reference.kind == ReferenceKind::Call
+            && reference.receiver.is_none()
+            && reference.qualifier.is_none()
+            && site.path.is_none()
+            && !self.ruby_lexical.contains(&(file, name))
+            && self.locals_named(file, name).next().is_none()
+            && self.imports_named(file, name).next().is_none()
+        {
+            if let Some(method) = site.owner {
+                let id = (file, method);
+                if let Some(parent) = self.facts(id).parent {
+                    let class = (file, parent);
+                    if self.symbol(class).kind == SymbolKind::Class {
+                        return self.bare(file, reference, &[id, class], site);
+                    }
+                }
+            }
+        }
+        let chain = self.chain(file, site.owner);
         if reference.kind == ReferenceKind::Construct {
             // PHP `new self` and `new static` make an object of the enclosing class.
             let types = if ["self", "static"].contains(&name) {
@@ -5778,6 +5892,9 @@ impl<'a> Resolver<'a> {
                 let receiver = site.receiver;
                 let call =
                     receiver.and_then(|(start, end)| self.reference_spanning(file, start, end));
+                if let Some(store) = call.and_then(|call| self.store_call(file, call)) {
+                    return self.store_member(store, name);
+                }
                 // A receiver that is a chain of names has the declared type
                 // of its last field.
                 let types = match call {
@@ -5929,6 +6046,9 @@ fn drop_values_that_name_no_function(files: &mut [FileSymbols]) {
         // name of an import of such a name.
         let mut functions: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for facts in files.iter() {
+            for store in &facts.stores {
+                functions.extend(store.members.keys().map(String::as_str));
+            }
             for (symbol, link) in facts.symbols.iter().zip(&facts.link_facts) {
                 if matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method) {
                     functions.insert(symbol.name.as_str());
@@ -7508,6 +7628,18 @@ mod false_edge_tests {
             .count();
         assert_eq!(bound, depth);
         elapsed
+    }
+
+    #[test]
+    fn ruby_nested_methods_use_their_own_base_and_preserve_local_shadowing() {
+        let source = "module Outer\nmodule Inner\nclass Base\ndef work\nend\nend\nclass Item < Base\ndef run\nwork\nend\ndef local(work)\nwork\nend\nend\nend\nend\n";
+        let calls = rows_of(&[("a.rb", source)], "a.rb", "work");
+        let resolved = calls
+            .iter()
+            .filter(|row| row.contains("UniqueCandidate"))
+            .collect::<Vec<_>>();
+        assert_eq!(resolved.len(), 1, "{calls:?}");
+        assert!(resolved[0].ends_with("[a.rb#Outer.Inner.Base.work]"));
     }
 
     #[test]
