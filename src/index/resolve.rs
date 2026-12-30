@@ -371,6 +371,15 @@ struct Partials {
 /// The name, the container path, and the parameter types of a C++ function.
 type ParameterKey<'a> = (&'a str, &'a NamePath, &'a [String]);
 
+/// The same imported name can occur in many functions or nested blocks.
+/// Positions stay in source order, which breaks ties between equal scopes.
+struct ScopedImports {
+    positions: Vec<usize>,
+    blocks: Option<local_blocks::LocalBlocks>,
+}
+
+type ImportScopes<'a> = HashMap<(&'a str, Option<usize>), ScopedImports>;
+
 struct Resolver<'a> {
     files: &'a [FileSymbols],
     manifests: &'a Manifests,
@@ -521,6 +530,7 @@ struct Resolver<'a> {
     /// For each file, the positions of its imports by their local name, in
     /// source order.
     imports_by_local: Vec<HashMap<&'a str, Vec<usize>>>,
+    import_scopes: Vec<ImportScopes<'a>>,
     /// For each file, the positions of its imports by the segments of their
     /// module path, in source order.
     imports_by_path: Vec<HashMap<Vec<&'a str>, Vec<usize>>>,
@@ -854,6 +864,7 @@ impl<'a> Resolver<'a> {
             })
             .map(|symbol| symbol.name.to_ascii_lowercase())
             .collect();
+        let mut import_scopes = Vec::with_capacity(files.len());
         let mut imports_by_local = Vec::with_capacity(files.len());
         let mut imports_by_path = Vec::with_capacity(files.len());
         for facts in files {
@@ -868,6 +879,31 @@ impl<'a> Resolver<'a> {
                     .or_default()
                     .push(position);
             }
+            let mut scopes = ImportScopes::new();
+            for (&name, positions) in &by_local {
+                if positions.len() < LOCAL_BLOCKS_MINIMUM {
+                    continue;
+                }
+                for &position in positions {
+                    let owner = facts.imports[position].owner;
+                    let scope = scopes.entry((name, owner)).or_insert_with(|| ScopedImports {
+                        positions: Vec::new(),
+                        blocks: None,
+                    });
+                    scope.positions.push(position);
+                }
+            }
+            for scope in scopes.values_mut() {
+                if scope.positions.len() >= LOCAL_BLOCKS_MINIMUM {
+                    let bindings: Vec<_> = scope
+                        .positions
+                        .iter()
+                        .map(|&position| (facts.imports[position].block.as_ref(), None))
+                        .collect();
+                    scope.blocks = local_blocks::LocalBlocks::new(&bindings);
+                }
+            }
+            import_scopes.push(scopes);
             imports_by_local.push(by_local);
             imports_by_path.push(by_path);
         }
@@ -876,6 +912,7 @@ impl<'a> Resolver<'a> {
             manifests,
             rebound,
             imports_by_local,
+            import_scopes,
             imports_by_path,
             repository_wildcards: OnceLock::new(),
             provided_names: OnceLock::new(),
@@ -1028,6 +1065,25 @@ impl<'a> Resolver<'a> {
         chain: &[Id],
         at: usize,
     ) -> Option<&'a ImportBinding> {
+        let positions = self.imports_by_local[file].get(name)?;
+        if positions.len() >= LOCAL_BLOCKS_MINIMUM {
+            let imports = &self.files[file].imports;
+            return self.visible_owners(chain).find_map(|owner| {
+                let scope = self.import_scopes[file].get(&(name, owner))?;
+                if let Some(blocks) = &scope.blocks {
+                    let rank = blocks.nearest(Some(at))?;
+                    return Some(&imports[scope.positions[rank]]);
+                }
+                scope
+                    .positions
+                    .iter()
+                    .map(|&position| &imports[position])
+                    .filter(|binding| {
+                        binding.block.as_ref().is_none_or(|block| block.contains(&at))
+                    })
+                    .min_by_key(|binding| binding.block.as_ref().map_or(usize::MAX, |b| b.len()))
+            });
+        }
         self.imports_named(file, name)
             .filter_map(|binding| Some((self.import_place(binding, chain, at)?, binding)))
             .min_by_key(|(place, _)| *place)

@@ -9,6 +9,7 @@
 //!   repository has the name. A plugin can add members to each store.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use super::{Basis, Family, Id, ImportKind, Local, Outcome, ReferenceKind, Resolver, Status};
 use crate::index::export_tables::{Exports, Member, Tables};
@@ -24,6 +25,7 @@ pub(super) type StoreId = (usize, usize);
 pub(super) type StoreNames<'a> = Option<StoreIndex<'a>>;
 
 pub(super) struct StoreIndex<'a> {
+    calls: Vec<Vec<OnceLock<Option<StoreId>>>>,
     exports: Tables<'a, Option<StoreId>>,
     definitions: HashSet<(usize, Option<usize>, &'a str)>,
 }
@@ -104,7 +106,20 @@ impl<'a> Resolver<'a> {
                         }
                     }
                 }
+                let calls = self
+                    .files
+                    .iter()
+                    .enumerate()
+                    .map(|(file, facts)| {
+                        if self.family(file) == Family::Ecma {
+                            facts.references.iter().map(|_| OnceLock::new()).collect()
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                    .collect();
                 Some(StoreIndex {
+                    calls,
                     exports: Tables::build(&StoreExports(self)),
                     definitions,
                 })
@@ -151,7 +166,7 @@ impl<'a> Resolver<'a> {
         if self.family(file) != Family::Ecma {
             return None;
         }
-        self.store_names()?;
+        let index = self.store_names()?;
         let facts = &self.files[file];
         let reference = &facts.references[position];
         if reference.kind != ReferenceKind::Call
@@ -160,9 +175,11 @@ impl<'a> Resolver<'a> {
         {
             return None;
         }
-        let site = &facts.reference_facts[position];
-        let chain = self.chain(file, site.owner);
-        self.store_named(file, &reference.name, &chain, site.start_byte)
+        *index.calls[file][position].get_or_init(|| {
+            let site = &facts.reference_facts[position];
+            let chain = self.chain(file, site.owner);
+            self.store_named(file, &reference.name, &chain, site.start_byte)
+        })
     }
 
     /// The store that a local name holds. The value must be the call of the
@@ -755,6 +772,40 @@ mod timing_tests {
         elapsed
     }
 
+    fn same_name_imports_at(size: usize) -> std::time::Duration {
+        use crate::index::imports::testing::index_with_manifests;
+
+        let source = "import {defineStore} from 'pinia'; export const useS = defineStore('s', {});";
+        let mut view = String::new();
+        for i in 0..size {
+            view.push_str(&format!(
+                "function f{i}() {{ const {{useS}} = require('./store'); const s = useS(); }}\n"
+            ));
+        }
+        let files = [("store.ts", source), ("view.ts", view.as_str())];
+        let (facts, manifests) = index_with_manifests(&files);
+        let file = facts.iter().position(|f| f.file == "view.ts").unwrap();
+        let resolver = super::Resolver::new(&facts, &manifests);
+        let started = Stopwatch::start();
+        for _ in 0..16 {
+            let count = facts[file]
+                .locals
+                .iter()
+                .filter(|local| resolver.store_of_local(local, file).is_some())
+                .count();
+            assert_eq!(count, size);
+        }
+        started.elapsed()
+    }
+
+    #[test]
+    #[ignore = "timing: run in release"]
+    fn timing_same_name_imports_resolve_in_linear_time() {
+        use crate::index::timing::assert_scales_linearly_at;
+
+        assert_scales_linearly_at("Pinia imports", 2_000, same_name_imports_at);
+    }
+
     fn same_name_methods_at(size: usize) -> std::time::Duration {
         use crate::index::imports::testing::index_with_manifests;
 
@@ -788,6 +839,7 @@ mod timing_tests {
     #[test]
     fn test_timing_cases_resolve_each_call() {
         same_name_methods_at(3);
+        same_name_imports_at(20);
         stores_in_one_file_at(3);
         members_of_one_store_at(3);
     }
