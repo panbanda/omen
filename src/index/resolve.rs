@@ -380,6 +380,8 @@ struct Resolver<'a> {
     php_names: std::collections::HashSet<String>,
     /// The names of the modules of each family.
     module_names: HashSet<(Family, &'a str)>,
+    /// Ruby callables that can participate in a bare lexical lookup.
+    ruby_lexical: HashSet<(usize, &'a str)>,
     /// The full path of each type.
     type_paths: HashMap<Id, TypePath>,
     by_name: HashMap<&'a str, Vec<Id>>,
@@ -698,6 +700,7 @@ impl<'a> Resolver<'a> {
         let mut top_level_by_name: HashMap<&str, Vec<Id>> = HashMap::new();
         let mut by_file = HashMap::new();
         let mut module_names = HashSet::new();
+        let mut ruby_lexical = HashSet::new();
         let mut exported_bodies: HashMap<&str, Vec<Id>> = HashMap::new();
         for (file, facts) in files.iter().enumerate() {
             by_file.insert(facts.file.as_str(), file);
@@ -711,6 +714,14 @@ impl<'a> Resolver<'a> {
                         .entry(symbol.name.as_str())
                         .or_default()
                         .push((file, position));
+                }
+                if facts.language == Language::Ruby && is_callable(symbol) {
+                    if let Some(parent) = facts.link_facts[position].parent {
+                        let scope = &facts.symbols[parent];
+                        if !is_container(scope) || scope.kind == SymbolKind::Module {
+                            ruby_lexical.insert((file, symbol.name.as_str()));
+                        }
+                    }
                 }
                 if symbol.kind == SymbolKind::Module {
                     module_names.insert((family(facts.language), symbol.name.as_str()));
@@ -874,6 +885,7 @@ impl<'a> Resolver<'a> {
             python_ancestries: RwLock::new(HashMap::new()),
             php_names,
             module_names,
+            ruby_lexical,
             type_paths,
             by_name,
             top_level_by_name,
@@ -2239,23 +2251,25 @@ impl<'a> Resolver<'a> {
         }
         // The type of a definition that gives no type itself is the type of
         // its parent, thus each definition is read one time.
-        let known = |id: &Id| self.enclosing_types.read().get(id).copied();
-        let read = chain.iter().position(|id| known(id).is_some());
-        let (unread, found) = match read {
-            Some(read) => (&chain[..read], known(&chain[read]).flatten()),
-            None => (chain, None),
-        };
-        if unread.is_empty() {
-            return found;
+        // Stop at the first answer, cached or direct. Searching the whole
+        // chain for a cached ancestor first is quadratic in nested modules.
+        let mut found = None;
+        let mut passed = chain;
+        for (index, id) in chain.iter().enumerate() {
+            if let Some(known) = self.enclosing_types.read().get(id).copied() {
+                if index == 0 {
+                    return known;
+                }
+                found = known;
+                passed = &chain[..index];
+                break;
+            }
+            if let Some(owner) = self.own_enclosing_type(*id) {
+                found = Some(owner);
+                passed = &chain[..=index];
+                break;
+            }
         }
-        let own = unread
-            .iter()
-            .enumerate()
-            .find_map(|(index, id)| Some((index, self.own_enclosing_type(*id)?)));
-        let (passed, found) = match own {
-            Some((index, owner)) => (&unread[..=index], Some(owner)),
-            None => (unread, found),
-        };
         let mut types = self.enclosing_types.write();
         types.extend(passed.iter().map(|id| (*id, found)));
         found
@@ -5686,12 +5700,34 @@ impl<'a> Resolver<'a> {
         if site.component {
             return self.component(file, reference, site, depth);
         }
-        let chain = self.chain(file, site.owner);
         let name = reference.name.as_str();
         let arity = reference.arity;
         if self.names_type_parameter(file, reference, site.start_byte) {
             return Outcome::none(Status::Unresolved);
         }
+        // A Ruby method does not inherit methods from enclosing modules.
+        // Only lexical definitions, locals or imports of this name can
+        // require a longer chain for a bare call in a class.
+        if self.family(file) == Family::Ruby
+            && reference.kind == ReferenceKind::Call
+            && reference.receiver.is_none()
+            && reference.qualifier.is_none()
+            && site.path.is_none()
+            && !self.ruby_lexical.contains(&(file, name))
+            && self.locals_named(file, name).next().is_none()
+            && self.imports_named(file, name).next().is_none()
+        {
+            if let Some(method) = site.owner {
+                let id = (file, method);
+                if let Some(parent) = self.facts(id).parent {
+                    let class = (file, parent);
+                    if self.symbol(class).kind == SymbolKind::Class {
+                        return self.bare(file, reference, &[id, class], site);
+                    }
+                }
+            }
+        }
+        let chain = self.chain(file, site.owner);
         if reference.kind == ReferenceKind::Construct {
             // PHP `new self` and `new static` make an object of the enclosing class.
             let types = if ["self", "static"].contains(&name) {
@@ -7531,6 +7567,18 @@ mod false_edge_tests {
             .count();
         assert_eq!(bound, depth);
         elapsed
+    }
+
+    #[test]
+    fn ruby_nested_methods_use_their_own_base_and_preserve_local_shadowing() {
+        let source = "module Outer\nmodule Inner\nclass Base\ndef work\nend\nend\nclass Item < Base\ndef run\nwork\nend\ndef local(work)\nwork\nend\nend\nend\nend\n";
+        let calls = rows_of(&[("a.rb", source)], "a.rb", "work");
+        let resolved = calls
+            .iter()
+            .filter(|row| row.contains("UniqueCandidate"))
+            .collect::<Vec<_>>();
+        assert_eq!(resolved.len(), 1, "{calls:?}");
+        assert!(resolved[0].ends_with("[a.rb#Outer.Inner.Base.work]"));
     }
 
     #[test]
