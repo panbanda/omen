@@ -9,14 +9,17 @@ mod deep_tests;
 pub mod dependencies;
 mod export_tables;
 pub mod extract;
+pub mod flow;
 pub mod graph;
 pub mod headers;
 pub mod imports;
 pub mod lang;
 pub mod members;
 pub mod model;
+pub mod name_path;
 pub mod resolve;
 pub mod security;
+pub mod test_cases;
 pub mod test_code;
 #[cfg(test)]
 pub(crate) mod timing;

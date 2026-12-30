@@ -7,10 +7,12 @@ expression: "shape(&output, case.dynamic_key_objects)"
   "factors": {
     "commits": "number",
     "entropy": "number",
+    "experience": "number",
     "file_churn": "number",
     "file_complexity": "number",
     "lines_added": "number",
     "lines_deleted": "number",
+    "num_developers": "number",
     "num_files": "number",
     "ownership_diffusion": "number"
   },
@@ -67,11 +69,15 @@ expression: "shape(&output, case.dynamic_key_objects)"
     "hotspots_touched": "number",
     "lines_added": "number",
     "lines_deleted": "number",
+    "new_complexity": "number",
     "new_satd": "number",
     "new_stubs": "number",
     "symbols_added": "number",
     "symbols_changed": "number",
-    "symbols_removed": "number"
+    "symbols_removed": "number",
+    "tests_added": "number",
+    "tests_disabled": "number",
+    "tests_removed": "number"
   },
   "symbols": [
     {
@@ -83,6 +89,7 @@ expression: "shape(&output, case.dynamic_key_objects)"
       "direct_caller_count": "number",
       "direct_callers": [],
       "direct_callers_omitted": "number",
+      "disabled_test_caller_count": "number",
       "file": "string",
       "is_test": "bool",
       "key": "string",
@@ -97,5 +104,6 @@ expression: "shape(&output, case.dynamic_key_objects)"
       "weakest_basis": "null"
     }
   ],
-  "target_branch": "string"
+  "target_branch": "string",
+  "test_changes": []
 }

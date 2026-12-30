@@ -24,6 +24,9 @@ omen -f json complexity | jq '.files[].functions[] | select(.metrics.cyclomatic 
 
 # Find architectural smells
 omen -f json smells
+
+# Check that an edit adds no problem. The status 2 means that it adds one
+omen diff --target main --worktree --gate error
 ```
 
 ## Score Interpretation

@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::analyzers::{complexity, repomap, satd};
 use crate::config::Config;
-use crate::core::{AnalysisContext, Analyzer, ContentSource, FileSet, Language, Result};
+use crate::core::{
+    AnalysisContext, Analyzer, ContentSource, FileSet, Language, NotAnalyzed, Result,
+};
 
 pub fn max_symbols_for_token_budget(max_tokens: usize) -> usize {
     max_tokens.saturating_div(250).clamp(5, 100)
@@ -94,7 +96,11 @@ const ENTRY_POINT_TABLE: &[(&str, &str)] = &[
 
 /// Build the directory summary tree from a file set, depth-capped at 3 levels from root.
 /// Deeper paths are rolled up into their depth-3 ancestor directory.
-fn build_tree(root: &Path, files: &FileSet) -> Vec<DirSummary> {
+fn build_tree(
+    root: &Path,
+    files: &FileSet,
+    language_of: impl Fn(&Path) -> Option<Language>,
+) -> Vec<DirSummary> {
     // Map from directory path (depth-capped) to (file count, language set).
     let mut dir_map: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
 
@@ -128,7 +134,7 @@ fn build_tree(root: &Path, files: &FileSet) -> Vec<DirSummary> {
         let entry = dir_map.entry(dir_key).or_insert((0, BTreeSet::new()));
         entry.0 += 1;
 
-        if let Some(lang) = Language::detect(file_path) {
+        if let Some(lang) = language_of(file_path) {
             entry.1.insert(lang.display_name().to_string());
         }
     }
@@ -173,10 +179,12 @@ fn detect_entry_points(root: &Path, files: &FileSet) -> Vec<EntryPoint> {
 
 /// The lengths of the lists of a context before `max_symbols` and
 /// `max_risks` cut them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListTotals {
     pub top_symbols: usize,
     pub risks: usize,
+    /// The files that the context says nothing about, or not all.
+    pub not_analyzed: NotAnalyzed,
 }
 
 pub fn build_context(
@@ -221,11 +229,23 @@ pub fn build_context_with_source(
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "unknown".to_string());
 
-    let languages = summarize_languages(files);
+    // The index has the language of a `.h` file, which its path does not give.
+    let index = ctx.code_index()?;
+    let language_of = |path: &Path| {
+        let name = path.strip_prefix(root).unwrap_or(path);
+        let name = name.to_string_lossy().replace('\\', "/");
+        index
+            .files
+            .binary_search_by(|facts| facts.file.as_str().cmp(&name))
+            .map(|position| index.files[position].language)
+            .ok()
+            .or_else(|| Language::detect(path))
+    };
+    let languages = summarize_languages(files, language_of);
     let symbol_limit = max_symbols.unwrap_or(25);
     let risk_limit = max_risks.unwrap_or(25);
 
-    let tree = build_tree(root, files);
+    let tree = build_tree(root, files, language_of);
     let entry_points = detect_entry_points(root, files);
 
     let repomap = repomap::Analyzer::default().analyze(&ctx)?;
@@ -255,6 +275,7 @@ pub fn build_context_with_source(
     let totals = ListTotals {
         top_symbols: repomap.symbols.len(),
         risks: total_risks,
+        not_analyzed: ctx.not_analyzed(),
     };
 
     Ok((
@@ -424,10 +445,13 @@ impl Context {
     }
 }
 
-fn summarize_languages(files: &FileSet) -> Vec<LanguageSummary> {
+fn summarize_languages(
+    files: &FileSet,
+    language_of: impl Fn(&Path) -> Option<Language>,
+) -> Vec<LanguageSummary> {
     let mut counts = std::collections::BTreeMap::<String, usize>::new();
     for file in files.files() {
-        if let Some(language) = Language::detect(file) {
+        if let Some(language) = language_of(file) {
             *counts
                 .entry(language.display_name().to_string())
                 .or_default() += 1;
@@ -441,20 +465,12 @@ fn summarize_languages(files: &FileSet) -> Vec<LanguageSummary> {
 }
 
 /// The risks up to `limit`, and the number of risks without the limit.
+///
+/// The most severe risk is first. In one severity, a complexity risk comes
+/// before a SATD risk, and the risks of one kind keep the order of their
+/// analyzer.
 fn summarize_risks(ctx: &AnalysisContext<'_>, limit: usize) -> (Vec<RiskSummary>, usize) {
     let mut risks = Vec::new();
-    let mut total = 0;
-
-    if let Ok(satd) = satd::Analyzer::default().analyze(ctx) {
-        total += satd.items.len();
-        risks.extend(satd.items.into_iter().map(|item| RiskSummary {
-            kind: "satd".to_string(),
-            file: item.file,
-            line: item.line,
-            message: item.text,
-            severity: format!("{:?}", item.severity).to_lowercase(),
-        }));
-    }
 
     if let Ok(complexity) = complexity::Analyzer::default().analyze(ctx) {
         let mut functions: Vec<_> = complexity
@@ -466,40 +482,44 @@ fn summarize_risks(ctx: &AnalysisContext<'_>, limit: usize) -> (Vec<RiskSummary>
                     .into_iter()
                     .map(move |function| (path.clone(), function))
             })
+            .filter(|(_, func)| func.metrics.cognitive >= 15 || func.metrics.cyclomatic >= 10)
             .collect();
         functions.sort_by_key(|(_, func)| std::cmp::Reverse(func.metrics.cognitive));
-        total += functions
-            .iter()
-            .filter(|(_, func)| func.metrics.cognitive >= 15 || func.metrics.cyclomatic >= 10)
-            .count();
-        risks.extend(
-            functions
-                .into_iter()
-                .take(limit)
-                .filter_map(|(file, func)| {
-                    if func.metrics.cognitive < 15 && func.metrics.cyclomatic < 10 {
-                        return None;
-                    }
-                    Some(RiskSummary {
-                        kind: "complexity".to_string(),
-                        file,
-                        line: func.start_line,
-                        message: format!(
-                            "{} has cyclomatic {} and cognitive {} complexity",
-                            func.name, func.metrics.cyclomatic, func.metrics.cognitive
-                        ),
-                        severity:
-                            if func.metrics.cognitive >= 30 || func.metrics.cyclomatic >= 20 {
-                                "high"
-                            } else {
-                                "medium"
-                            }
-                            .to_string(),
-                    })
-                }),
-        );
+        risks.extend(functions.into_iter().map(|(file, func)| {
+            RiskSummary {
+                kind: "complexity".to_string(),
+                file,
+                line: func.start_line,
+                message: format!(
+                    "{} has cyclomatic {} and cognitive {} complexity",
+                    func.name, func.metrics.cyclomatic, func.metrics.cognitive
+                ),
+                severity: if func.metrics.cognitive >= 30 || func.metrics.cyclomatic >= 20 {
+                    "high"
+                } else {
+                    "medium"
+                }
+                .to_string(),
+            }
+        }));
     }
 
+    if let Ok(satd) = satd::Analyzer::default().analyze(ctx) {
+        risks.extend(satd.items.into_iter().map(|item| RiskSummary {
+            kind: "satd".to_string(),
+            file: item.file,
+            line: item.line,
+            message: item.text,
+            severity: format!("{:?}", item.severity).to_lowercase(),
+        }));
+    }
+
+    let total = risks.len();
+    risks.sort_by_key(|risk| {
+        ["critical", "high", "medium", "low"]
+            .iter()
+            .position(|severity| *severity == risk.severity)
+    });
     risks.truncate(limit);
     (risks, total)
 }
@@ -563,6 +583,71 @@ mod tests {
         assert!(context.hints.iter().any(|h| h.contains("Start with")));
     }
 
+    /// A Python function with `branches` consecutive `if` statements.
+    fn branchy(name: &str, branches: usize, body: &str) -> String {
+        format!("def {name}(x):\n{}\n", body.repeat(branches))
+    }
+
+    #[test]
+    fn test_risks_are_in_the_order_of_severity_before_the_cut() {
+        let temp = tempfile::tempdir().unwrap();
+        let flat = "    if x:\n        x = x + 1\n";
+        let mut source = "# TODO: tidy this line\n".repeat(30);
+        source.push_str(&branchy("medium", 16, flat));
+        source.push_str(&branchy("high", 40, flat));
+        source.push_str(&branchy("higher", 50, flat));
+        std::fs::write(temp.path().join("a.py"), source).unwrap();
+
+        let config = Config::default();
+        let files = FileSet::from_path(temp.path(), &config).unwrap();
+        let context = build_context(temp.path(), &files, &config, None, None).unwrap();
+
+        let first: Vec<(&str, &str, &str)> = context.risks[..4]
+            .iter()
+            .map(|risk| {
+                let name = risk.message.split(' ').next().unwrap();
+                (risk.kind.as_str(), risk.severity.as_str(), name)
+            })
+            .collect();
+        assert_eq!(first[0], ("complexity", "high", "higher"));
+        assert_eq!(first[1], ("complexity", "high", "high"));
+        assert_eq!(first[2], ("complexity", "medium", "medium"));
+        assert_eq!((first[3].0, first[3].1), ("satd", "low"));
+        assert_eq!(context.risks.len(), 25);
+        assert!(
+            context
+                .hints
+                .iter()
+                .any(|hint| hint.contains("complexity risk")),
+            "{:?}",
+            context.hints
+        );
+    }
+
+    #[test]
+    fn test_a_function_with_a_high_cyclomatic_value_is_not_cut_by_its_cognitive_value() {
+        let temp = tempfile::tempdir().unwrap();
+        // `case` arms give a cyclomatic value of 25 and a low cognitive value.
+        let mut source = String::from("package a\n\nfunc Wide(x int) int {\n\tswitch x {\n");
+        for value in 0..25 {
+            source.push_str(&format!("\tcase {value}:\n\t\treturn {value}\n"));
+        }
+        source.push_str("\t}\n\treturn 0\n}\n");
+        for index in 0..26 {
+            source.push_str(&format!("\nfunc F{index}(x int) int {{\n"));
+            source.push_str(&"\tif x > 1 {\n\t\tx++\n\t}\n".repeat(16));
+            source.push_str("\treturn x\n}\n");
+        }
+        std::fs::write(temp.path().join("a.go"), source).unwrap();
+
+        let config = Config::default();
+        let files = FileSet::from_path(temp.path(), &config).unwrap();
+        let context = build_context(temp.path(), &files, &config, None, None).unwrap();
+
+        assert_eq!(context.risks[0].severity, "high", "{:?}", context.risks[0]);
+        assert!(context.risks[0].message.starts_with("Wide "));
+    }
+
     #[test]
     fn test_context_has_a_security_summary_with_the_coverage() {
         let temp = tempfile::tempdir().unwrap();
@@ -603,7 +688,7 @@ mod tests {
 
         let config = Config::default();
         let files = FileSet::from_path(temp.path(), &config).unwrap();
-        let tree = build_tree(temp.path(), &files);
+        let tree = build_tree(temp.path(), &files, Language::detect);
 
         // Sorted by path (BTreeMap guarantees this)
         let paths: Vec<&str> = tree.iter().map(|d| d.path.as_str()).collect();

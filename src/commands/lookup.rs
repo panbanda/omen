@@ -11,6 +11,20 @@ use crate::core::Result;
 use crate::output::Format;
 use crate::symbol::{LookupFailure, SymbolChoice};
 
+/// The name for the lookup. With a filter in the scope, it is the key of the
+/// definition in the files that the filter selects.
+pub(super) fn selected_name(
+    view: &crate::index::view::CallView,
+    name: &str,
+    start_line: Option<u32>,
+    inputs: &super::scope::Inputs,
+) -> Result<String> {
+    match &inputs.selection {
+        Some(files) => crate::symbol::selected_key(view, name, start_line, files),
+        None => Ok(name.to_string()),
+    }
+}
+
 /// The command line of a process that looks up a symbol. Each choice gets
 /// this command line with the key of the choice in place of the name.
 #[derive(Debug, Clone)]
@@ -52,7 +66,7 @@ impl CommandLine {
                 if position == name_position {
                     argument
                 } else {
-                    without_user_information(&argument)
+                    crate::git::without_user_information(&argument)
                 }
             })
             .collect();
@@ -97,25 +111,6 @@ impl CommandLine {
             .map(shell_quote)
             .collect::<Vec<_>>()
             .join(" ")
-    }
-}
-
-/// The argument without the user information of a URL in it.
-fn without_user_information(argument: &str) -> String {
-    let Some(scheme_end) = argument.find("://") else {
-        return argument.to_string();
-    };
-    let authority_start = scheme_end + "://".len();
-    let authority_end = argument[authority_start..]
-        .find(['/', '?', '#'])
-        .map_or(argument.len(), |end| authority_start + end);
-    match argument[authority_start..authority_end].rfind('@') {
-        Some(at) => format!(
-            "{}{}",
-            &argument[..authority_start],
-            &argument[authority_start + at + 1..]
-        ),
-        None => argument.to_string(),
     }
 }
 

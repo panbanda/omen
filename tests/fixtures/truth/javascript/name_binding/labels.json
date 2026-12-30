@@ -1,0 +1,124 @@
+{
+  "version": 1,
+  "language": "javascript",
+  "split": "development",
+  "oracle": "Author-reviewed. `node --check` accepts each file. The harness does not run the code. The case checks which definition a name names at a call.",
+  "closed_world": false,
+  "symbols": [
+    {
+      "label": "save",
+      "category": "method",
+      "file": "app.js",
+      "name": "save",
+      "kind": "method",
+      "container": "Store",
+      "start_line": 4,
+      "end_line": 6,
+      "exported": true
+    },
+    {
+      "label": "helper",
+      "category": "free_function",
+      "file": "app.js",
+      "name": "helper",
+      "kind": "function",
+      "container": null,
+      "start_line": 9,
+      "end_line": 11,
+      "exported": false
+    },
+    {
+      "label": "other_helper",
+      "category": "free_function",
+      "file": "other.js",
+      "name": "helper",
+      "kind": "function",
+      "container": null,
+      "start_line": 1,
+      "end_line": 3,
+      "exported": true
+    },
+    {
+      "label": "run",
+      "category": "free_function",
+      "file": "app.js",
+      "name": "run",
+      "kind": "function",
+      "container": null,
+      "start_line": 31,
+      "end_line": 33,
+      "exported": true
+    },
+    {
+      "label": "objectPattern",
+      "category": "free_function",
+      "file": "app.js",
+      "name": "objectPattern",
+      "kind": "function",
+      "container": null,
+      "start_line": 13,
+      "end_line": 15,
+      "exported": true
+    },
+    {
+      "label": "forName",
+      "category": "free_function",
+      "file": "app.js",
+      "name": "forName",
+      "kind": "function",
+      "container": null,
+      "start_line": 17,
+      "end_line": 22,
+      "exported": true
+    },
+    {
+      "label": "afterBlock",
+      "category": "free_function",
+      "file": "app.js",
+      "name": "afterBlock",
+      "kind": "function",
+      "container": null,
+      "start_line": 24,
+      "end_line": 29,
+      "exported": true
+    }
+  ],
+  "calls": [
+    {
+      "label": "object_pattern",
+      "category": "shadowing",
+      "caller": "objectPattern",
+      "line": 14,
+      "callee_text": "helper",
+      "expected": []
+    },
+    {
+      "label": "for_of_name",
+      "category": "shadowing",
+      "caller": "forName",
+      "line": 19,
+      "callee_text": "helper",
+      "expected": []
+    },
+    {
+      "label": "name_of_an_ended_block",
+      "category": "bare_local",
+      "caller": "afterBlock",
+      "line": 28,
+      "callee_text": "helper",
+      "expected": [
+        "helper"
+      ]
+    },
+    {
+      "label": "import_alias",
+      "category": "alias",
+      "caller": "run",
+      "line": 32,
+      "callee_text": "imported",
+      "expected": [
+        "other_helper"
+      ]
+    }
+  ]
+}

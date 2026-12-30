@@ -37,7 +37,6 @@ Use Grep to search for SDK imports and usage patterns. Add detected providers to
 | Split | `split` | `@splitsoftware`, `splitio`, `SplitClient`, `getTreatment` |
 | Flipper | `flipper` | `Flipper.enabled?`, `Flipper[`, `flipper` (in Gemfile) |
 | Unleash | `unleash` | `unleash-client`, `unleashclient`, `isEnabled` with unleash import |
-| Generic | `generic` | `feature_flag`, `featureFlag`, `is_feature_enabled`, `isFeatureEnabled` |
 | ENV-based | `env` | `ENV["FEATURE_`, `process.env.FEATURE_`, `os.environ["FEATURE_` |
 
 Also check package manifests:
@@ -66,15 +65,15 @@ query = '''
   receiver: (constant) @receiver
   method: (identifier) @method
   arguments: (argument_list
-    (string (string_content) @flag_key)))
-(#eq? @receiver "MyFlags")
-(#eq? @method "enabled?")
+    (string (string_content) @flag_key))
+  (#eq? @receiver "MyFlags")
+  (#eq? @method "enabled?"))
 '''
 ```
 
 Key points for custom providers:
 - `name`: The provider name shown in output (choose something descriptive)
-- `languages`: List of languages to apply this query to (e.g., `["ruby", "python"]`)
+- `languages`: List of languages to apply this query to (e.g., `["typescript", "tsx"]`). Each language in the list must have the node types of the query
 - `query`: A tree-sitter query that captures the flag key as `@flag_key` or `@key`
 - Custom providers run automatically and don't need to be listed in `providers`
 
@@ -194,7 +193,7 @@ since = "30d"
 
 [feature_flags]
 # Feature flag providers to detect. Empty = no built-in detection.
-# Available: launchdarkly, flipper, split, unleash, generic, env
+# Available: launchdarkly, flipper, split, unleash, env
 # Populate with providers detected in Step 2, e.g.:
 # providers = ["launchdarkly", "split"]
 providers = []
@@ -202,14 +201,14 @@ providers = []
 # Custom providers for in-house feature flag systems (uses tree-sitter queries)
 # [[feature_flags.custom_providers]]
 # name = "my_flags"
-# languages = ["ruby", "python"]
+# languages = ["ruby"]
 # query = '''
 # (call
 #   receiver: (constant) @receiver
 #   method: (identifier) @method
-#   arguments: (argument_list (string (string_content) @flag_key)))
-# (#eq? @receiver "MyFlags")
-# (#eq? @method "enabled?")
+#   arguments: (argument_list (string (string_content) @flag_key))
+#   (#eq? @receiver "MyFlags")
+#   (#eq? @method "enabled?"))
 # '''
 ```
 
@@ -308,5 +307,5 @@ If no feature flag providers were detected, remind the user:
 No feature flag providers detected. If you use feature flags, add providers manually:
 
 [feature_flags]
-providers = ["launchdarkly"]  # or: flipper, split, unleash, generic, env
+providers = ["launchdarkly"]  # or: flipper, split, unleash, env
 ```

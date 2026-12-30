@@ -4,10 +4,11 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use super::gate::{gate_dispatch, resolve_gate_mode};
-use super::scope::{build_context_from, scoped_inputs, Scope};
+use super::not_analyzed::nothing_measured;
+use super::scope::{inputs, Scope};
 use crate::cli::{GateMode, GateSeverity};
 use crate::config::Config;
-use crate::core::{Analyzer, Result};
+use crate::core::Result;
 use crate::output::{format_with_limits, Format};
 
 pub struct StubsRequest {
@@ -28,13 +29,13 @@ pub fn run(
     format: Format,
     out: &mut dyn Write,
 ) -> Result<()> {
-    let (file_set, source) = scoped_inputs(path, config, &request.scope)?;
-    let ctx = build_context_from(path, &file_set, config, source);
-
-    let analyzer = crate::analyzers::stubs::Analyzer::new();
-    let result = analyzer.analyze(&ctx)?;
+    let inputs = inputs(path, config, &request.scope)?;
+    let ctx = inputs.context(path, config);
+    let result = ctx.run(&crate::analyzers::stubs::Analyzer::new())?;
 
     let mut value = serde_json::to_value(&result)?;
+    let not_analyzed = ctx.not_analyzed();
+    super::not_analyzed::report(&not_analyzed, &mut value);
     super::test_rows::mark(&mut value, "stubs", &ctx, request.scope.exclude_tests);
     let mut out = out;
     format_with_limits(
@@ -48,6 +49,10 @@ pub fn run(
     let gate = resolve_gate_mode(request.gate, config.stubs.gate);
     if gate == GateMode::Off {
         return Ok(());
+    }
+    let files_read = inputs.selected().len();
+    if let Some(verdict) = nothing_measured(gate, files_read, &not_analyzed) {
+        return verdict;
     }
 
     let gate_severity = match request.gate_severity {

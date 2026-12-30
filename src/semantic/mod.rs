@@ -6,11 +6,12 @@
 //! # Architecture
 //!
 //! - **tfidf**: TF-IDF engine (vocabulary, IDF, sparse vector search)
-//! - **chunking**: AST-aware chunking of long functions at statement boundaries
+//! - **chunking**: AST-aware chunking of long functions at statement boundaries, and the documents of types
 //! - **embed**: Text formatting for enriched symbol representation
 //! - **cache**: SQLite storage for symbols and staleness tracking
 //! - **sync**: Incremental indexing and staleness detection
 //! - **search**: Query engine wrapping TF-IDF over cached symbols
+//! - **multi_repo**: The projects of one search, and the fitted engines that a server keeps
 
 pub mod cache;
 pub mod chunking;
@@ -25,11 +26,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::core::{FileSet, Result};
+use crate::core::{FileSet, NotAnalyzed, Result};
 
 pub use cache::EmbeddingCache;
-pub use search::{SearchEngine, SearchFilters, SearchOutput, SearchResult};
-pub use sync::{SyncManager, SyncStats};
+pub use search::{SearchEngine, SearchFilters, SearchKind, SearchOutput, SearchResult};
+pub use sync::{PendingWork, SyncManager, SyncStats};
 pub use tfidf::TfidfEngine;
 
 /// Configuration for semantic search.
@@ -60,22 +61,23 @@ pub struct SemanticSearch {
     config: SearchConfig,
 }
 
+/// The file of the index. The function makes its directory if it can.
+fn cache_file(config: &SearchConfig, root_path: &Path) -> PathBuf {
+    let file = config
+        .cache_path
+        .clone()
+        .unwrap_or_else(|| root_path.join(".omen").join("search.db"));
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    file
+}
+
 impl SemanticSearch {
     /// Create a new semantic search instance.
     pub fn new(config: &SearchConfig, root_path: impl AsRef<Path>) -> Result<Self> {
         let root_path = root_path.as_ref().to_path_buf();
-
-        let cache_path = config
-            .cache_path
-            .clone()
-            .unwrap_or_else(|| root_path.join(".omen").join("search.db"));
-
-        if let Some(parent) = cache_path.parent() {
-            std::fs::create_dir_all(parent).ok();
-        }
-
-        let cache = EmbeddingCache::open(&cache_path)?;
-
+        let cache = EmbeddingCache::open(&cache_file(config, &root_path))?;
         Ok(Self {
             cache,
             root_path,
@@ -83,38 +85,98 @@ impl SemanticSearch {
         })
     }
 
+    /// Builds the full index again. The old index stays until the new one is
+    /// complete, thus a search at the same time is correct. Only a file that
+    /// SQLite cannot read is deleted.
+    pub fn rebuild(
+        config: &SearchConfig,
+        root_path: impl AsRef<Path>,
+        files: &FileSet,
+    ) -> Result<(Self, SyncStats)> {
+        let root_path = root_path.as_ref();
+        let cache_file = cache_file(config, root_path);
+        let build = || {
+            let search = Self {
+                cache: EmbeddingCache::connect(&cache_file)?,
+                root_path: root_path.to_path_buf(),
+                config: config.clone(),
+            };
+            let stats = SyncManager::new(&search.cache).rebuild(files, root_path)?;
+            Ok((search, stats))
+        };
+        match build() {
+            Err(_) if cache::is_damaged(&cache_file) => {
+                eprintln!("Removed the damaged index: {}", cache_file.display());
+                cache::delete_files(&cache_file)?;
+                build()
+            }
+            built => built,
+        }
+    }
+
+    /// An index that is only in memory. It is empty before the first run of
+    /// [`Self::index`].
+    pub fn in_memory(config: &SearchConfig, root_path: impl AsRef<Path>) -> Result<Self> {
+        Ok(Self {
+            cache: EmbeddingCache::in_memory()?,
+            root_path: root_path.as_ref().to_path_buf(),
+            config: config.clone(),
+        })
+    }
+
     /// Index the repository (or update the index).
     pub fn index(&self, file_config: &Config) -> Result<SyncStats> {
-        let file_set = FileSet::from_path(&self.root_path, file_config)?;
-        let sync_manager = SyncManager::new(&self.cache);
-        sync_manager.sync(&file_set, &self.root_path)
+        let files = FileSet::from_path(&self.root_path, file_config)?;
+        self.index_files(&files, &mut |_| {})
+    }
+
+    /// Updates the index with the files of the project. `notice` gets the work
+    /// before it starts, and only when the index is not up to date.
+    pub fn index_files(
+        &self,
+        files: &FileSet,
+        notice: &mut dyn FnMut(PendingWork),
+    ) -> Result<SyncStats> {
+        SyncManager::new(&self.cache).sync_with_notice(files, &self.root_path, notice)
+    }
+
+    /// The files that the index does not have, or whose tree has a syntax
+    /// error. `files` made the index. `name` gives the name of a file in the
+    /// block, and only the files with a name that `accepts` accepts are there.
+    pub fn not_analyzed(
+        &self,
+        files: &FileSet,
+        name: impl Fn(&str) -> String,
+        accepts: impl Fn(&str) -> bool,
+    ) -> Result<NotAnalyzed> {
+        let syntax_errors: Vec<String> = self
+            .cache
+            .syntax_errors()?
+            .iter()
+            .map(|file| name(file))
+            .filter(|file| accepts(file))
+            .collect();
+        let files = files.retain(|file| accepts(&name(&file.to_string_lossy())));
+        Ok(NotAnalyzed::of_files(&files, &syntax_errors))
     }
 
     /// Search for symbols matching the query.
     pub fn search(&self, query: &str, top_k: Option<usize>) -> Result<SearchOutput> {
-        let top_k = top_k.unwrap_or(self.config.max_results);
-        let search_engine = SearchEngine::new(&self.cache);
-
-        let results = search_engine.search_with_threshold(query, top_k, self.config.min_score)?;
-        let total_symbols = self.cache.symbol_count()?;
-
-        Ok(SearchOutput::new(query.to_string(), total_symbols, results))
+        let filters = SearchFilters {
+            min_score: self.config.min_score,
+            ..SearchFilters::default()
+        };
+        self.search_filtered(query, top_k, &filters)
     }
 
-    /// Search with combined filters (min score, max complexity).
+    /// Search with combined filters.
     pub fn search_filtered(
         &self,
         query: &str,
         top_k: Option<usize>,
         filters: &SearchFilters,
     ) -> Result<SearchOutput> {
-        let top_k = top_k.unwrap_or(self.config.max_results);
-        let search_engine = SearchEngine::new(&self.cache);
-
-        let results = search_engine.search_filtered(query, top_k, filters)?;
-        let total_symbols = self.cache.symbol_count()?;
-
-        Ok(SearchOutput::new(query.to_string(), total_symbols, results))
+        self.output(query, top_k, filters, |_| true)
     }
 
     /// Search within specific files.
@@ -124,13 +186,33 @@ impl SemanticSearch {
         file_paths: &[&str],
         top_k: Option<usize>,
     ) -> Result<SearchOutput> {
-        let top_k = top_k.unwrap_or(self.config.max_results);
-        let search_engine = SearchEngine::new(&self.cache);
+        self.output(query, top_k, &SearchFilters::default(), |file| {
+            file_paths.contains(&file)
+        })
+    }
 
-        let results = search_engine.search_in_files(query, file_paths, top_k)?;
-        let total_symbols = self.cache.symbol_count()?;
+    fn output(
+        &self,
+        query: &str,
+        top_k: Option<usize>,
+        filters: &SearchFilters,
+        accepts_file: impl Fn(&str) -> bool,
+    ) -> Result<SearchOutput> {
+        let found = SearchEngine::new(&self.cache).find(query, filters, accepts_file)?;
+        let count = top_k.unwrap_or(self.config.max_results);
+        Ok(SearchOutput::new(
+            query,
+            &self.root_path,
+            filters.kind,
+            found,
+            count,
+        ))
+    }
 
-        Ok(SearchOutput::new(query.to_string(), total_symbols, results))
+    /// True if an index run read the project. The index of a project without
+    /// source files is empty.
+    pub fn has_index(&self) -> Result<bool> {
+        self.cache.has_index()
     }
 
     /// Get the number of indexed symbols.
@@ -192,6 +274,7 @@ mod tests {
                 file_path: "src/a.rs".to_string(),
                 symbol_name: "low_complexity".to_string(),
                 symbol_type: "function".to_string(),
+                is_test: false,
                 parent_name: None,
                 signature: "fn low_complexity()".to_string(),
                 start_line: 1,
@@ -212,6 +295,7 @@ mod tests {
                 file_path: "src/b.rs".to_string(),
                 symbol_name: "high_complexity".to_string(),
                 symbol_type: "function".to_string(),
+                is_test: false,
                 parent_name: None,
                 signature: "fn high_complexity()".to_string(),
                 start_line: 1,
@@ -236,6 +320,7 @@ mod tests {
         let filters = SearchFilters {
             min_score: 0.0,
             max_complexity: Some(5),
+            ..SearchFilters::default()
         };
         let filtered = search
             .search_filtered("return", Some(10), &filters)

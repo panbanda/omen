@@ -8,7 +8,7 @@ use super::{
     Arguments, HandlerResult, Pagination, Param, ParamDefault, ToolData, ToolOutput, ToolSpec,
     COMPACT, MAX_COUNT, PATH,
 };
-use crate::core::{AnalysisContext, Analyzer, FileSet};
+use crate::core::{AnalysisContext, Analyzer, FileSet, NotAnalyzed};
 use crate::git::GitRepo;
 use crate::mcp::envelope::{Hint, IndexInfo, Truncation};
 use crate::mcp::error::{ErrorCode, ToolError};
@@ -106,6 +106,7 @@ fn context(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
     }
     Ok(ToolOutput::Data(ToolData {
         truncated,
+        not_analyzed: Box::new(totals.not_analyzed),
         ..ToolData::new(serde_json::to_value(&context)?)
     }))
 }
@@ -142,6 +143,7 @@ fn outline(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
     use crate::analyzers::outline::{outline_file_in, Analyzer as OutlineAnalyzer, OutlineResult};
 
     let path = server.requested_path(arguments)?;
+    let mut not_analyzed = NotAnalyzed::default();
     let mut result = if let Some(file) = arguments.string("file") {
         // A relative file path starts at `path`, not at the server root.
         let file = server.resolve_confined_path("file", Path::new(file), Some(&path))?;
@@ -161,7 +163,9 @@ fn outline(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
         if let Some(git_root) = &git_root {
             analysis = analysis.with_git_path(git_root);
         }
-        OutlineAnalyzer.analyze(&analysis)?
+        let result = OutlineAnalyzer.analyze(&analysis)?;
+        not_analyzed = analysis.not_analyzed();
+        result
     };
     // The analyzer gives absolute paths. The other tools give and accept
     // paths from `path`, thus give the same form here.
@@ -175,7 +179,10 @@ fn outline(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
             file.file = relative.to_string_lossy().replace('\\', "/");
         }
     }
-    Ok(ToolOutput::data(serde_json::to_value(&result)?))
+    Ok(ToolOutput::Data(ToolData {
+        not_analyzed: Box::new(not_analyzed),
+        ..ToolData::new(serde_json::to_value(&result)?)
+    }))
 }
 
 pub(super) static GET_SYMBOL: ToolSpec = ToolSpec {
@@ -245,6 +252,19 @@ fn min_basis(arguments: &Arguments<'_>) -> crate::index::model::ResolutionBasis 
         .unwrap_or(crate::index::view::DEFAULT_MIN_BASIS)
 }
 
+/// The arguments of a hint: the symbol key, and the arguments of this call that
+/// give the key its meaning. The key is a path from `path`.
+fn hint_arguments(arguments: &Arguments<'_>, param: &str, key: &str) -> Value {
+    let mut hint = json!({ (param): key });
+    for name in ["path", "min_basis"] {
+        // A default value has no use in the hint.
+        if let Some(value) = arguments.value(name) {
+            hint[name] = value.clone();
+        }
+    }
+    hint
+}
+
 fn absolute_files(scope_path: &Path, file_set: &FileSet) -> Vec<PathBuf> {
     file_set
         .index_files()
@@ -253,10 +273,40 @@ fn absolute_files(scope_path: &Path, file_set: &FileSet) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The name for the lookup. When the `path` argument is a file, it is the key of
+/// the definition in that file. The file part of the name can then also be the
+/// name of the file, as `outline` gives it.
+fn name_in_scope(
+    scope: &crate::mcp::Scope,
+    view: &crate::index::view::CallView,
+    name: &str,
+    start_line: Option<u32>,
+) -> crate::core::Result<String> {
+    let Some(selection) = &scope.selection else {
+        return Ok(name.to_string());
+    };
+    let name = match name.split_once([':', '#']) {
+        Some((file, symbol)) => scope
+            .file_set
+            .index_files()
+            .iter()
+            .find(|path| selection.contains(path) && path.ends_with(file))
+            .map_or_else(
+                || name.to_string(),
+                |path| {
+                    let separator = &name[file.len()..name.len() - symbol.len()];
+                    format!("{}{separator}{symbol}", path.to_string_lossy())
+                },
+            ),
+        None => name.to_string(),
+    };
+    crate::symbol::selected_key(view, &name, start_line, selection)
+}
+
 fn get_symbol(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
     use crate::symbol::{report_from_index, SymbolOptions};
 
-    let scope = server.scope(arguments)?;
+    let scope = server.program(arguments)?;
     let name = arguments.string("name").unwrap_or_default();
     let options = SymbolOptions {
         include_source: arguments.boolean("include_source").unwrap_or(true),
@@ -268,7 +318,9 @@ fn get_symbol(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
 
     let index = server.load_view(&scope.path, &files)?;
     let index = index.as_ref();
-    match report_from_index(&scope.path, index, name, &options, start_line) {
+    let report = name_in_scope(&scope, index, name, start_line)
+        .and_then(|name| report_from_index(&scope.path, index, &name, &options, start_line));
+    match report {
         Ok(mut report) => {
             report.security = Some(crate::analyzers::security::symbol_security_of_paths(
                 &scope.path,
@@ -291,7 +343,7 @@ fn get_symbol(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
             if !report.callers.is_empty() || !report.callees.is_empty() {
                 hints.push(Hint {
                     tool: "impact".to_string(),
-                    arguments: json!({"symbol": report.qualified_name}),
+                    arguments: hint_arguments(arguments, "symbol", &report.qualified_name),
                     reason: format!(
                         "Callers: {}. Callees: {}.",
                         report.callers.len(),
@@ -303,6 +355,10 @@ fn get_symbol(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
                 truncated,
                 hints,
                 index: index_info(index),
+                not_analyzed: Box::new(NotAnalyzed::of_index(
+                    &scope.file_set,
+                    &index.syntax_errors,
+                )),
                 ..ToolData::new(serde_json::to_value(&report)?)
             }))
         }
@@ -421,7 +477,7 @@ pub(super) static TASK_CONTEXT: ToolSpec = ToolSpec {
 };
 
 fn task_context(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
-    let scope = server.scope(arguments)?;
+    let scope = server.program(arguments)?;
     let name = arguments.string("name").unwrap_or_default();
     let options = crate::task_context::Options {
         start_line: arguments.count_u32("start_line"),
@@ -431,7 +487,9 @@ fn task_context(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult 
     };
     let files = absolute_files(&scope.path, &scope.file_set);
     let snapshot = server.load_index(&scope.path, &files)?;
-    let result = match crate::task_context::build(&snapshot, &scope.path, name, &options) {
+    let result = name_in_scope(&scope, &snapshot.index, name, options.start_line)
+        .and_then(|name| crate::task_context::build(&snapshot, &scope.path, &name, &options));
+    let result = match result {
         Err(crate::core::Error::SymbolLookup(failure)) => {
             return Err(lookup_error(&TASK_CONTEXT, "name", &failure));
         }
@@ -442,6 +500,10 @@ fn task_context(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult 
     Ok(ToolOutput::Data(ToolData {
         truncated,
         item_count: Some(symbols),
+        not_analyzed: Box::new(NotAnalyzed::of_index(
+            &scope.file_set,
+            &snapshot.index.syntax_errors,
+        )),
         index: Some(IndexInfo {
             fingerprint: snapshot.fingerprint.clone(),
             sources: snapshot.sources.len(),
@@ -526,7 +588,7 @@ pub(super) static IMPACT: ToolSpec = ToolSpec {
 fn impact(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
     use crate::analyzers::impact::{analyze_view, Direction};
 
-    let scope = server.scope(arguments)?;
+    let scope = server.program(arguments)?;
     let symbol = arguments.string("symbol").unwrap_or_default();
     let depth = arguments.count("depth").unwrap_or(2);
     let direction = match arguments.string("direction") {
@@ -537,19 +599,23 @@ fn impact(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
     let files = absolute_files(&scope.path, &scope.file_set);
     let view = server.load_view(&scope.path, &files)?;
     let start_line = arguments.count_u32("start_line");
-    let mut report = match analyze_view(
-        &view,
-        symbol,
-        start_line,
-        depth,
-        direction,
-        min_basis(arguments),
-    ) {
+    let report = name_in_scope(&scope, &view, symbol, start_line).and_then(|name| {
+        analyze_view(
+            &view,
+            &name,
+            start_line,
+            depth,
+            direction,
+            min_basis(arguments),
+        )
+    });
+    let mut report = match report {
         Err(crate::core::Error::SymbolLookup(failure)) => {
             return Err(lookup_error(&IMPACT, "symbol", &failure));
         }
         other => other?,
     };
+    report.symbol = symbol.to_string();
     report.security = Some(crate::analyzers::security::symbol_security_of_paths(
         &scope.path,
         &files,
@@ -560,7 +626,7 @@ fn impact(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
     // the limit cut callers or callees.
     let all = analyze_view(
         &view,
-        symbol,
+        &report.resolved[0],
         start_line,
         usize::MAX,
         direction,
@@ -593,7 +659,7 @@ fn impact(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
         .take(MAX_ROOT_HINTS)
         .map(|name| Hint {
             tool: "get_symbol".to_string(),
-            arguments: json!({"name": name}),
+            arguments: hint_arguments(arguments, "name", name),
             reason: "The symbol is a root of this report.".to_string(),
         })
         .collect();
@@ -601,6 +667,7 @@ fn impact(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
         truncated,
         hints,
         index: index_info(&view),
+        not_analyzed: Box::new(NotAnalyzed::of_index(&scope.file_set, &view.syntax_errors)),
         ..ToolData::new(serde_json::to_value(&report)?)
     }))
 }

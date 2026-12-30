@@ -7,13 +7,16 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use chrono::Utc;
 use ignore::WalkBuilder;
+use jiff::Timestamp;
 use petgraph::graph::DiGraph;
 use petgraph::Direction;
 use serde::{Deserialize, Serialize};
 
-use crate::core::{is_test_file, AnalysisContext, Analyzer as AnalyzerTrait, Language, Result};
+use crate::core::{
+    is_test_file, rfc3339, AnalysisContext, Analyzer as AnalyzerTrait, Language, Result, RowFilter,
+    Selection,
+};
 use crate::index::build::CodeIndex;
 use crate::index::graph::{pagerank, PageRankOptions};
 use crate::index::model::SymbolKind as IndexKind;
@@ -102,6 +105,12 @@ impl Analyzer {
     /// An edge of the graph is a call that the index resolved with the basis
     /// `DEFAULT_MIN_BASIS` or a stronger basis.
     pub fn analyze_index(&self, index: &CodeIndex) -> Analysis {
+        self.analyze_selected(index, None)
+    }
+
+    /// The rank of a symbol comes from all the files. `max_symbols` counts
+    /// only the symbols of the selected files.
+    fn analyze_selected(&self, index: &CodeIndex, selection: Option<&Selection>) -> Analysis {
         let view = CallView::from_index_where(index, |file| {
             !self.config.skip_test_files || !is_test_file(Path::new(file))
         });
@@ -153,6 +162,9 @@ impl Analyzer {
         // The view lists the symbols in file and position order, and the sort
         // keeps that order for symbols with equal rank.
         output_symbols.sort_by(|a, b| b.pagerank.total_cmp(&a.pagerank));
+        if let Some(selection) = selection {
+            output_symbols.retain(|row| selection.contains(&row.file));
+        }
 
         if self.config.max_symbols > 0 && output_symbols.len() > self.config.max_symbols {
             output_symbols.truncate(self.config.max_symbols);
@@ -161,7 +173,7 @@ impl Analyzer {
         let summary = calculate_summary(&output_symbols);
 
         Analysis {
-            generated_at: Utc::now().to_rfc3339(),
+            generated_at: rfc3339(Timestamp::now()),
             symbols: output_symbols,
             summary,
         }
@@ -187,7 +199,12 @@ impl AnalyzerTrait for Analyzer {
     }
 
     fn analyze(&self, ctx: &AnalysisContext<'_>) -> Result<Self::Output> {
-        Ok(self.analyze_index(&*ctx.code_index()?))
+        Ok(self.analyze_selected(&*ctx.code_index()?, ctx.selection()))
+    }
+
+    /// `analyze` selects the rows itself, before it applies `max_symbols`.
+    fn row_filter(&self) -> Option<RowFilter<Self::Output>> {
+        Some(|_, _| {})
     }
 }
 

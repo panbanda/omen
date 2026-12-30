@@ -16,7 +16,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::analyzers::{complexity, duplicates, graph};
-use crate::core::{percentile, AnalysisContext, Analyzer as AnalyzerTrait, Result};
+use crate::core::{percentile, AnalysisContext, Analyzer as AnalyzerTrait, Result, RowFilter};
 
 /// Risk level categories (PMAT-compatible).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -497,6 +497,14 @@ impl AnalyzerTrait for Analyzer {
         "Predict defect probability using PMAT-weighted metrics"
     }
 
+    /// The coupling and the duplication of a file come from the other files.
+    fn row_filter(&self) -> Option<RowFilter<Self::Output>> {
+        Some(|analysis, selection| {
+            analysis.files.retain(|row| selection.contains(&row.file));
+            analysis.summary = summarize(&analysis.files);
+        })
+    }
+
     fn requires_git(&self) -> bool {
         true
     }
@@ -589,38 +597,7 @@ impl AnalyzerTrait for Analyzer {
             })
             .collect();
 
-        // Calculate summary statistics (sequential, fast)
-        let mut high_count = 0;
-        let mut medium_count = 0;
-        let mut low_count = 0;
-        let mut total_prob = 0.0f32;
-
-        for score in &file_scores {
-            total_prob += score.probability;
-            match score.risk_level {
-                RiskLevel::High => high_count += 1,
-                RiskLevel::Medium => medium_count += 1,
-                RiskLevel::Low => low_count += 1,
-            }
-        }
-
-        let mut summary = Summary {
-            total_files: file_scores.len(),
-            high_risk_count: high_count,
-            medium_risk_count: medium_count,
-            low_risk_count: low_count,
-            ..Default::default()
-        };
-
-        if !file_scores.is_empty() {
-            summary.avg_probability = total_prob / file_scores.len() as f32;
-
-            let mut probs: Vec<f32> = file_scores.iter().map(|f| f.probability).collect();
-            probs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            summary.p50_probability = percentile(&probs, 50.0);
-            summary.p95_probability = percentile(&probs, 95.0);
-        }
-
+        let summary = summarize(&file_scores);
         let mut file_scores = file_scores;
         rank_files(&mut file_scores);
         Ok(Analysis {
@@ -630,6 +607,41 @@ impl AnalyzerTrait for Analyzer {
             churn_window: ctx.churn_window(self.config.churn_days, git.commits_matched),
         })
     }
+}
+
+/// The numbers of the rows.
+fn summarize(file_scores: &[FileScore]) -> Summary {
+    let mut high_count = 0;
+    let mut medium_count = 0;
+    let mut low_count = 0;
+    let mut total_prob = 0.0f32;
+
+    for score in file_scores {
+        total_prob += score.probability;
+        match score.risk_level {
+            RiskLevel::High => high_count += 1,
+            RiskLevel::Medium => medium_count += 1,
+            RiskLevel::Low => low_count += 1,
+        }
+    }
+
+    let mut summary = Summary {
+        total_files: file_scores.len(),
+        high_risk_count: high_count,
+        medium_risk_count: medium_count,
+        low_risk_count: low_count,
+        ..Default::default()
+    };
+
+    if !file_scores.is_empty() {
+        summary.avg_probability = total_prob / file_scores.len() as f32;
+
+        let mut probs: Vec<f32> = file_scores.iter().map(|f| f.probability).collect();
+        probs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        summary.p50_probability = percentile(&probs, 50.0);
+        summary.p95_probability = percentile(&probs, 95.0);
+    }
+    summary
 }
 
 /// Puts the file with the highest probability first. The path breaks a tie.
@@ -894,6 +906,7 @@ mod tests {
             total_files_scanned: 4,
             min_lines: 6,
             threshold: 0.9,
+            lines_of_file: Default::default(),
         };
         let lines = duplicated_lines_per_file(&analysis);
         assert_eq!(lines["a.go"], 15);
@@ -933,6 +946,7 @@ mod tests {
     fn test_complexity_metric_is_the_most_complex_function() {
         let analysis = complexity::Analysis {
             files: vec![complexity::FileResult {
+                syntax_error: false,
                 file: "a.go".to_string(),
                 language: "go".to_string(),
                 functions: vec![function(2), function(6), function(4)],

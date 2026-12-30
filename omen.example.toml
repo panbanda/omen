@@ -5,6 +5,8 @@
 
 # Glob patterns of files to skip. Omen adds them to the built-in ignores.
 # Example: exclude = ["vendor/**", "**/*.pb.go"]
+# No command reads these files, thus a call from them does not count. To hide
+# only the rows of a file, use the flag `--exclude`.
 exclude = []
 
 # If true, omen also analyzes the generated and minified files that it skips
@@ -22,6 +24,12 @@ exclude_tests = true
 # stderr. "error" also exits with status 2 on a violation.
 # The `--gate` flag overrides the value of `gate`.
 
+[languages]
+# The language of the files with the extension `.h`, which C and C++ share:
+# "auto", "c", or "cpp". With "auto", the content of each file gives the
+# language: a file is C++ when it is not correct C and has a C++ construct.
+h = "auto"
+
 [complexity]
 gate = "off"
 # The highest cyclomatic complexity that the gate accepts.
@@ -31,8 +39,8 @@ cognitive_max = 30
 
 [score]
 gate = "off"
-# The lowest overall score that the gate accepts. The `--fail-under` flag
-# overrides the value.
+# The lowest overall score that the gate accepts, from 0 to 100. The
+# `--fail-under` flag overrides the value.
 min = 80.0
 
 [stubs]
@@ -73,14 +81,19 @@ min_similarity = 0.9
 # overrides the value.
 stale_days = 90
 # Built-in providers to enable. If the list is empty, no built-in detection runs.
-# Available: launchdarkly, flipper, split, unleash, generic, env
+# Available: launchdarkly, flipper, split, unleash, env. A different name is
+# an error.
 # Example: providers = ["launchdarkly"]
 providers = []
 
-# Custom providers for in-house systems.
+# Custom providers for in-house systems. A language that does not exist, a
+# query that compiles for none of the languages, and a query without the
+# capture @key or @flag_key are errors. A listed language for which the query
+# does not compile gives a warning. An empty list of languages means each
+# language whose grammar accepts the query.
 # [[feature_flags.custom_providers]]
 # name = "my_feature_system"
-# languages = ["ruby", "python"]
+# languages = ["ruby"]
 # query = '''
 # (call
 #   receiver: (constant) @receiver
@@ -92,6 +105,29 @@ providers = []
 #     (simple_symbol) @flag_key))
 # '''
 custom_providers = []
+
+# Weak tests: `omen weak-tests`
+[weak_tests]
+# Gate mode of `weak-tests`: "off", "warn", or "error".
+# The `--gate` flag overrides the value.
+gate = "off"
+# The kinds that the gate counts. An empty list means each kind.
+# Kinds: no_assertion, tautology, conditional_skip, disabled
+gate_kinds = []
+# More names of functions and macros that check something, for example the
+# assertion helpers of a company. Give the name without its path.
+assertions = []
+# The gate of `omen diff`. It counts only the problems that the change adds.
+[diff]
+gate = "off"
+# The kinds of problems that the gate counts. An empty list means each kind.
+# Kinds:
+# - complexity: a function above a limit of [complexity] that is new, or that
+#   also grew
+# - stubs: a new stub
+# - satd: a new debt comment
+# - security: a new sink, with gate_categories and gate_basis of [security]
+gate_kinds = []
 
 # Security findings: `omen security`
 [security]

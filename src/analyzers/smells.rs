@@ -16,11 +16,11 @@
 
 use std::collections::HashMap;
 
-use chrono::Utc;
+use jiff::Timestamp;
 use petgraph::Direction;
 use serde::{Deserialize, Serialize};
 
-use crate::core::{AnalysisContext, Analyzer as AnalyzerTrait, Result};
+use crate::core::{rfc3339, AnalysisContext, Analyzer as AnalyzerTrait, Result, RowFilter};
 use crate::index::dependencies::{build_dependency_graph, file_dependencies};
 use crate::index::graph::cyclic_components;
 
@@ -288,7 +288,7 @@ impl Analyzer {
         let summary = calculate_summary(&smells, &components);
 
         Ok(Analysis {
-            generated_at: Utc::now().to_rfc3339(),
+            generated_at: rfc3339(Timestamp::now()),
             smells,
             components,
             summary,
@@ -306,6 +306,20 @@ impl AnalyzerTrait for Analyzer {
 
     fn description(&self) -> &'static str {
         "Detect architecture anti-patterns"
+    }
+
+    /// The fan-in of a component comes from the other files. A smell is a row
+    /// when one of its components is selected.
+    fn row_filter(&self) -> Option<RowFilter<Self::Output>> {
+        Some(|analysis, selection| {
+            analysis
+                .smells
+                .retain(|row| row.components.iter().any(|file| selection.contains(file)));
+            analysis
+                .components
+                .retain(|row| selection.contains(&row.id));
+            analysis.summary = calculate_summary(&analysis.smells, &analysis.components);
+        })
     }
 
     fn analyze(&self, ctx: &AnalysisContext<'_>) -> Result<Self::Output> {

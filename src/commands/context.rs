@@ -23,7 +23,7 @@ pub fn run(
 ) -> Result<()> {
     let scope = Scope::default().with_ref(request.git_ref.as_deref());
     let (file_set, source) = scoped_inputs(path, config, &scope)?;
-    let (mut context, _) = crate::context::build_context_with_source(
+    let (mut context, totals) = crate::context::build_context_with_source(
         path,
         &file_set,
         config,
@@ -34,12 +34,15 @@ pub fn run(
         Some(25),
     )?;
     crate::context::apply_token_budget(&mut context, request.max_tokens);
+    super::not_analyzed::tell(&totals.not_analyzed);
 
     match format {
         Format::Markdown | Format::Text => write!(out, "{}", context.render_markdown())?,
         Format::Json | Format::JsonCompact | Format::Sarif | Format::Mermaid => {
             let mut out = out;
-            format.format(&context, &mut out)?
+            let mut value = serde_json::to_value(&context)?;
+            totals.not_analyzed.add_to(&mut value);
+            format.format_value(&value, &mut out)?
         }
     }
     Ok(())

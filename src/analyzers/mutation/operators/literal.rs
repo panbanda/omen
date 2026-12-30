@@ -86,30 +86,27 @@ impl MutationOperator for LiteralOperator {
 }
 
 /// Get node types for integer/float literals.
-fn get_literal_node_types(lang: Language) -> &'static [&'static str] {
+pub(super) fn get_literal_node_types(lang: Language) -> &'static [&'static str] {
     match lang {
         Language::Rust => &["integer_literal", "float_literal"],
         Language::Go => &["int_literal", "float_literal"],
         Language::Python => &["integer", "float"],
         Language::TypeScript | Language::JavaScript | Language::Tsx | Language::Jsx => &["number"],
-        Language::Java | Language::CSharp => &[
-            "integer_literal",
+        Language::Java => &[
             "decimal_integer_literal",
-            "hex_integer_literal",
-            "binary_integer_literal",
             "octal_integer_literal",
             "decimal_floating_point_literal",
-            "real_literal",
         ],
+        Language::CSharp => &["integer_literal", "real_literal"],
         Language::C | Language::Cpp => &["number_literal"],
         Language::Ruby => &["integer", "float"],
         Language::Php => &["integer", "float"],
-        Language::Bash => &[], // Bash doesn't have typed literals
+        Language::Bash => &["number"],
     }
 }
 
 /// Get node types for boolean literals.
-fn get_boolean_node_types(lang: Language) -> &'static [&'static str] {
+pub(super) fn get_boolean_node_types(lang: Language) -> &'static [&'static str] {
     match lang {
         Language::Rust => &["boolean_literal"],
         Language::Go => &["true", "false"],
@@ -146,8 +143,8 @@ fn generate_literal_replacements(text: &str, _lang: Language) -> Option<Vec<Stri
             }
             _ => {
                 // For other values, use n+1, n-1, and 0
-                replacements.push(format!("{}", n + 1));
-                replacements.push(format!("{}", n - 1));
+                replacements.extend(n.checked_add(1).map(|n| n.to_string()));
+                replacements.extend(n.checked_sub(1).map(|n| n.to_string()));
                 replacements.push("0".to_string());
             }
         }
@@ -167,7 +164,8 @@ fn generate_literal_replacements(text: &str, _lang: Language) -> Option<Vec<Stri
             replacements.push("2.0".to_string());
         } else {
             replacements.push("0.0".to_string());
-            replacements.push(format!("{}", -n));
+            // The debug format keeps the decimal point: `-2.0`, not `-2`.
+            replacements.push(format!("{:?}", -n));
         }
 
         return Some(replacements);

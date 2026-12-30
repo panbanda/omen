@@ -3,6 +3,8 @@ source: tests/output_shape.rs
 expression: "shape(&output, case.dynamic_key_objects)"
 ---
 {
+  "kind": "string",
+  "match": "string",
   "query": "string",
   "results": [
     {
@@ -10,6 +12,7 @@ expression: "shape(&output, case.dynamic_key_objects)"
       "cyclomatic_complexity": "number",
       "end_line": "number",
       "file": "string",
+      "is_test": "bool",
       "score": "number",
       "signature": "string",
       "start_line": "number",
@@ -17,5 +20,6 @@ expression: "shape(&output, case.dynamic_key_objects)"
       "symbol_type": "string"
     }
   ],
+  "root": "string",
   "total_symbols": "number"
 }

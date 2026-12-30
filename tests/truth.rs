@@ -872,6 +872,9 @@ fn observed_imports_keep_each_target_of_a_grouped_import() {
         target_file: ImportTarget::Resolved(target.to_string()),
         target_symbol: None,
         type_only: false,
+        names_module: false,
+        owner: None,
+        block: None,
     };
     let bindings = [
         binding("left", "pkg/left.py"),

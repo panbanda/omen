@@ -9,10 +9,11 @@ use crate::core::Language;
 use crate::index::extract::{
     field_of_type, Context, DefinitionRule, Draft, LanguageSpec, NameRule, ScopeRole,
 };
+use crate::index::flow::RegionKinds;
 use crate::index::model::{Exported, Span, SymbolKind};
 use crate::parser::function_binding_name;
 
-use crate::index::model::{ImportBinding, ImportKind};
+use crate::index::model::{ImportBinding, ImportKind, ReferenceKind};
 
 const IMPORT_STATEMENT: &str = "import_statement";
 const IMPORT_CLAUSE: &str = "import_clause";
@@ -24,12 +25,17 @@ const CALL_EXPRESSION: &str = "call_expression";
 const OBJECT_PATTERN: &str = "object_pattern";
 const SHORTHAND_PATTERN: &str = "shorthand_property_identifier_pattern";
 const PAIR_PATTERN: &str = "pair_pattern";
+const ARRAY_PATTERN: &str = "array_pattern";
+const CATCH_CLAUSE: &str = "catch_clause";
 const STRING: &str = "string";
 const IMPORT_REQUIRE_CLAUSE: &str = "import_require_clause";
 const AWAIT_EXPRESSION: &str = "await_expression";
 
-use crate::index::calls::{CallSyntax, LocalName, ValueSyntax, ValueUse};
+use crate::index::calls::{
+    value_range, Argument, Call, CallSyntax, LocalName, ValueSyntax, ValueUse,
+};
 
+const JSX_ELEMENTS: [&str; 2] = ["jsx_opening_element", "jsx_self_closing_element"];
 const FORMAL_PARAMETERS: &str = "formal_parameters";
 
 const JAVASCRIPT_CALLS: CallSyntax = CallSyntax {
@@ -78,6 +84,7 @@ const PAIR: &str = "pair";
 const FIELD_DEFINITION: &str = "field_definition";
 const PUBLIC_FIELD_DEFINITION: &str = "public_field_definition";
 const ASSIGNMENT_EXPRESSION: &str = "assignment_expression";
+const AUGMENTED_ASSIGNMENT_EXPRESSION: &str = "augmented_assignment_expression";
 const EXPORT_STATEMENT: &str = "export_statement";
 const EXPORT_CLAUSE: &str = "export_clause";
 const EXPORT_SPECIFIER: &str = "export_specifier";
@@ -307,19 +314,11 @@ fn is_private_member(member: Node<'_>, name: Node<'_>, context: &Context<'_, '_>
 /// module. Without the memo, each declaration of a large module reads all the
 /// statements of the module.
 fn module_exported_names(program: Node<'_>, context: &Context<'_, '_>) -> Rc<HashSet<String>> {
-    let key = (program.id(), 0);
-    if let Some(found) = context.memo.borrow().get(&key) {
-        if let Ok(found) = Rc::clone(found).downcast::<HashSet<String>>() {
-            return found;
-        }
-    }
-    let names: Rc<HashSet<String>> = Rc::new(
+    context.memoized_names((program.id(), 0), || {
         names_exported_by_statement(program, context)
             .into_iter()
-            .collect(),
-    );
-    context.memo.borrow_mut().insert(key, names.clone());
-    names
+            .collect()
+    })
 }
 
 /// The local names that the module exports with a statement that is not on the
@@ -700,30 +699,24 @@ impl Ecma {
 
 fn parameter_name(name: String) -> LocalName {
     LocalName {
-        name,
-        type_name: None,
-        value_start: None,
         is_parameter: true,
-        element: false,
-        result_index: None,
-        visible: None,
+        ..LocalName::untyped(name)
     }
 }
 
-/// Adds each name that a parameter pattern binds: `{a, b: c, ...d}`, `[e]`, `f = 1`.
-fn pattern_names(node: Node<'_>, context: &Context<'_, '_>, out: &mut Vec<LocalName>) {
+/// Adds each name that a pattern binds: `{a, b: c, ...d}`, `[e]`, `f = 1`.
+fn pattern_names(pattern: Node<'_>, context: &Context<'_, '_>) -> Vec<String> {
+    let mut names = Vec::new();
     // A stack in place of recursion, because a pattern can nest to any depth.
-    let mut pending = vec![node];
+    let mut pending = vec![pattern];
     while let Some(node) = pending.pop() {
         match node.kind() {
-            IDENTIFIER | "shorthand_property_identifier_pattern" => {
-                out.push(parameter_name(context.text(node)));
-            }
-            "pair_pattern" => pending.extend(node.child_by_field_name("value")),
+            IDENTIFIER | SHORTHAND_PATTERN => names.push(context.text(node)),
+            PAIR_PATTERN => pending.extend(node.child_by_field_name("value")),
             "assignment_pattern" | "object_assignment_pattern" => {
                 pending.extend(node.child_by_field_name("left"));
             }
-            "object_pattern" | "array_pattern" | "rest_pattern" => {
+            OBJECT_PATTERN | ARRAY_PATTERN | "rest_pattern" => {
                 let mut cursor = node.walk();
                 let children: Vec<Node<'_>> = node.named_children(&mut cursor).collect();
                 pending.extend(children.into_iter().rev());
@@ -731,6 +724,22 @@ fn pattern_names(node: Node<'_>, context: &Context<'_, '_>, out: &mut Vec<LocalN
             _ => {}
         }
     }
+    names
+}
+
+/// Tells if a value is a module: `require(...)` or `await import(...)`. The
+/// names that a pattern takes from it are import bindings.
+fn is_module_value(value: Node<'_>, context: &Context<'_, '_>) -> bool {
+    let call = match value.kind() {
+        AWAIT_EXPRESSION => value.named_child(0),
+        _ => Some(value),
+    };
+    call.filter(|call| call.kind() == CALL_EXPRESSION)
+        .and_then(|call| call.child_by_field_name("function"))
+        .is_some_and(|function| match function.kind() {
+            IDENTIFIER => context.text(function) == "require",
+            kind => kind == "import",
+        })
 }
 
 impl LanguageSpec for Ecma {
@@ -783,63 +792,190 @@ impl LanguageSpec for Ecma {
         FUNCTION_VALUE_KINDS
     }
 
+    fn region_kinds(&self) -> RegionKinds {
+        RegionKinds {
+            branches: &[
+                "statement_block",
+                "if_statement",
+                "else_clause",
+                "switch_case",
+                "switch_default",
+                CATCH_CLAUSE,
+                "finally_clause",
+                "ternary_expression",
+                "binary_expression",
+                AUGMENTED_ASSIGNMENT_EXPRESSION,
+            ],
+            loops: &[
+                "for_statement",
+                FOR_IN_STATEMENT,
+                "while_statement",
+                "do_statement",
+            ],
+            closures: FUNCTION_VALUE_KINDS,
+        }
+    }
+
+    fn call_kinds(&self) -> Vec<&'static str> {
+        let mut kinds = self.call_syntax().call_kinds();
+        kinds.extend(JSX_ELEMENTS);
+        kinds
+    }
+
+    /// `<Child />` renders the component `Child`: it calls the function, or it
+    /// makes an object of the class. The closing tag is not a second element.
+    /// A plain name in lower case is an element of the host, as `div`.
+    fn call<'tree>(&self, node: Node<'tree>, context: &Context<'_, 'tree>) -> Option<Call<'tree>> {
+        if !JSX_ELEMENTS.contains(&node.kind()) {
+            return self.call_syntax().call(node, context);
+        }
+        let name = node.child_by_field_name("name")?;
+        let is_component = match name.kind() {
+            IDENTIFIER => !context
+                .text(name)
+                .starts_with(|first: char| first.is_lowercase()),
+            kind => kind == MEMBER_EXPRESSION,
+        };
+        Some(Call {
+            callee: self
+                .call_syntax()
+                .callee(name, context)
+                .filter(|_| is_component)?,
+            kind: ReferenceKind::Call,
+            // The component gets one object with the properties.
+            arguments: vec![Argument::Other],
+        })
+    }
+
     fn local_kinds(&self) -> Vec<&'static str> {
         let mut kinds = self.call_syntax().local_kinds();
-        kinds.extend([FORMAL_PARAMETERS, FOR_IN_STATEMENT, ARROW_FUNCTION]);
+        kinds.extend([
+            FORMAL_PARAMETERS,
+            FOR_IN_STATEMENT,
+            ARROW_FUNCTION,
+            CATCH_CLAUSE,
+            ASSIGNMENT_EXPRESSION,
+            AUGMENTED_ASSIGNMENT_EXPRESSION,
+        ]);
         kinds
     }
 
     fn call_hook_kinds(&self) -> Vec<&'static str> {
-        vec![FORMAL_PARAMETERS, FOR_IN_STATEMENT]
+        vec![
+            FORMAL_PARAMETERS,
+            FOR_IN_STATEMENT,
+            CATCH_CLAUSE,
+            OBJECT_PATTERN,
+            ARRAY_PATTERN,
+            SHORTHAND_PATTERN,
+            PAIR_PATTERN,
+        ]
     }
 
     /// A JavaScript parameter is a name directly in the parameter list.
     /// `for (const name of values)` binds an element of the values.
     fn locals(&self, node: Node<'_>, context: &Context<'_, '_>, out: &mut Vec<LocalName>) {
-        if node.kind() == FOR_IN_STATEMENT {
-            let of = node
-                .child_by_field_name("operator")
-                .is_some_and(|operator| operator.kind() == "of");
-            let name = node
-                .child_by_field_name("left")
-                .filter(|name| of && name.kind() == IDENTIFIER);
-            if let (Some(name), Some(values)) = (name, node.child_by_field_name("right")) {
-                out.push(LocalName {
-                    name: context.text(name),
-                    type_name: None,
-                    value_start: Some(values.start_byte()),
-                    is_parameter: false,
-                    element: true,
-                    result_index: None,
-                    visible: None,
-                });
+        let field = |name| node.child_by_field_name(name);
+        match node.kind() {
+            FOR_IN_STATEMENT => {
+                let of = field("operator").is_some_and(|operator| operator.kind() == "of");
+                let Some(left) = field("left") else {
+                    return;
+                };
+                // `const` and `let` bind the name in the statement only. Without
+                // a keyword, the statement assigns to a name of the scope.
+                let keyword = field("kind").map(|keyword| keyword.kind());
+                let visible = keyword
+                    .filter(|keyword| *keyword != "var")
+                    .map(|_| node.byte_range());
+                if left.kind() == IDENTIFIER {
+                    out.push(LocalName {
+                        value: field("right").filter(|_| of).map(value_range),
+                        element: of,
+                        visible,
+                        is_write: keyword.is_none(),
+                        ..LocalName::untyped(context.text(left))
+                    });
+                } else {
+                    let names = pattern_names(left, context);
+                    out.extend(names.into_iter().map(|name| LocalName {
+                        visible: visible.clone(),
+                        is_write: keyword.is_none(),
+                        ..LocalName::untyped(name)
+                    }));
+                }
             }
-            return;
-        }
-        if node.kind() == ARROW_FUNCTION {
+            CATCH_CLAUSE => {
+                if let Some(parameter) = field("parameter") {
+                    let names = pattern_names(parameter, context);
+                    out.extend(names.into_iter().map(|name| LocalName {
+                        visible: Some(node.byte_range()),
+                        ..LocalName::untyped(name)
+                    }));
+                }
+            }
             // `name => body` has one parameter without parentheses.
-            if let Some(name) = node
-                .child_by_field_name("parameter")
-                .filter(|name| name.kind() == IDENTIFIER)
-            {
-                out.push(parameter_name(context.text(name)));
+            ARROW_FUNCTION => {
+                let name = field("parameter").filter(|name| name.kind() == IDENTIFIER);
+                out.extend(name.map(|name| parameter_name(context.text(name))));
             }
-            return;
-        }
-        if [REQUIRED_PARAMETER, "optional_parameter"].contains(&node.kind()) {
-            self.call_syntax().locals(node, context, out);
-            if let Some(pattern) = node.child_by_field_name("pattern") {
-                pattern_names(pattern, context, out);
+            // `name = value` and `[name] = value` write names that a
+            // declaration binds.
+            ASSIGNMENT_EXPRESSION => {
+                let Some(left) = field("left") else {
+                    return;
+                };
+                let value = field("right")
+                    .filter(|_| left.kind() == IDENTIFIER)
+                    .map(value_range);
+                let names = pattern_names(left, context);
+                out.extend(
+                    names
+                        .into_iter()
+                        .map(|name| LocalName::write(name, value.clone())),
+                );
             }
-            return;
-        }
-        if node.kind() != FORMAL_PARAMETERS {
-            self.call_syntax().locals(node, context, out);
-            return;
-        }
-        let mut cursor = node.walk();
-        for parameter in node.named_children(&mut cursor) {
-            pattern_names(parameter, context, out);
+            // `name ??= value` can give the name the value.
+            AUGMENTED_ASSIGNMENT_EXPRESSION => {
+                let operator = field("operator").map(|operator| operator.kind());
+                let left = field("left").filter(|left| left.kind() == IDENTIFIER);
+                if let (Some("??=" | "||=" | "&&="), Some(left)) = (operator, left) {
+                    let value = field("right").map(value_range);
+                    out.push(LocalName::write(context.text(left), value));
+                }
+            }
+            VARIABLE_DECLARATOR => {
+                self.call_syntax().locals(node, context, out);
+                let value = field("value");
+                // A `for` statement gives a value to a name without one.
+                if value.is_none() {
+                    for local in out.iter_mut() {
+                        local.is_empty = local.type_name.is_none();
+                    }
+                }
+                let pattern = field("name")
+                    .filter(|name| [OBJECT_PATTERN, ARRAY_PATTERN].contains(&name.kind()))
+                    .filter(|_| !value.is_some_and(|value| is_module_value(value, context)));
+                if let Some(pattern) = pattern {
+                    let names = pattern_names(pattern, context);
+                    out.extend(names.into_iter().map(LocalName::untyped));
+                }
+            }
+            REQUIRED_PARAMETER | "optional_parameter" => {
+                self.call_syntax().locals(node, context, out);
+                if let Some(pattern) = field("pattern") {
+                    let names = pattern_names(pattern, context);
+                    out.extend(names.into_iter().map(parameter_name));
+                }
+            }
+            FORMAL_PARAMETERS => {
+                let mut cursor = node.walk();
+                for parameter in node.named_children(&mut cursor) {
+                    let names = pattern_names(parameter, context);
+                    out.extend(names.into_iter().map(parameter_name));
+                }
+            }
+            _ => self.call_syntax().locals(node, context, out),
         }
     }
 
@@ -996,7 +1132,7 @@ impl LanguageSpec for Ecma {
             .and_then(|holder| holder.child_by_field_name("name"))
             .filter(|name| name.kind() == IDENTIFIER);
         if let Some(variable) = variable {
-            draft.container_path.push(context.text(variable));
+            draft.container_path = draft.container_path.child(&context.text(variable));
         }
         if FUNCTION_VALUE_KINDS.contains(&kind) || kind == CLASS_EXPRESSION {
             if let Some(binding) = binding(node, context) {

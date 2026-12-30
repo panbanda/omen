@@ -3,11 +3,15 @@
 //! Stores symbols keyed by (file_path, symbol_name, content_hash) for efficient
 //! retrieval and staleness detection.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use crate::core::{Error, Result};
+use crate::index::test_code::{test_module_files, ModuleDeclaration, ModuleFile};
+
+use super::search::SearchKind;
 
 /// SQLite cache for semantic search symbols.
 pub struct EmbeddingCache {
@@ -15,9 +19,9 @@ pub struct EmbeddingCache {
 }
 
 const UPSERT_SYMBOL_SQL: &str = r#"
-    INSERT INTO symbols (file_path, symbol_name, symbol_type, parent_name, signature, start_line, end_line, chunk_index, total_chunks, content_hash, enriched_text, cyclomatic_complexity, cognitive_complexity, definition_line, definition_ordinal)
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
-    ON CONFLICT(file_path, symbol_name, definition_line, definition_ordinal, chunk_index) DO UPDATE SET
+    INSERT INTO symbols (file_path, symbol_name, symbol_type, parent_name, signature, start_line, end_line, chunk_index, total_chunks, content_hash, enriched_text, cyclomatic_complexity, cognitive_complexity, definition_line, definition_ordinal, is_test)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+    ON CONFLICT(file_path, symbol_name, symbol_type, definition_line, definition_ordinal, chunk_index) DO UPDATE SET
         symbol_type = excluded.symbol_type,
         parent_name = excluded.parent_name,
         signature = excluded.signature,
@@ -28,13 +32,15 @@ const UPSERT_SYMBOL_SQL: &str = r#"
         enriched_text = excluded.enriched_text,
         cyclomatic_complexity = excluded.cyclomatic_complexity,
         cognitive_complexity = excluded.cognitive_complexity,
+        is_test = excluded.is_test,
         created_at = CURRENT_TIMESTAMP
 "#;
 
-/// Change this value when the chunks that omen makes for one source file change.
-/// A cache that an older version made then has chunks that are not valid for
-/// files that did not change, so omen builds the index again.
-const INDEX_VERSION: u32 = 1;
+/// Change this value when the tables change, or when the chunks that omen
+/// makes for one source file change. A cache of a different version then has
+/// rows that are not valid for files that did not change, so omen makes the
+/// tables again and builds the index again.
+const INDEX_VERSION: u32 = 5;
 
 const SCHEMA_SQL: &str = r#"
     CREATE TABLE IF NOT EXISTS symbols (
@@ -54,8 +60,9 @@ const SCHEMA_SQL: &str = r#"
         cognitive_complexity INTEGER,
         definition_line INTEGER NOT NULL,
         definition_ordinal INTEGER NOT NULL DEFAULT 0,
+        is_test INTEGER NOT NULL,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-        UNIQUE(file_path, symbol_name, definition_line, definition_ordinal, chunk_index)
+        UNIQUE(file_path, symbol_name, symbol_type, definition_line, definition_ordinal, chunk_index)
     );
 
     CREATE INDEX IF NOT EXISTS idx_symbols_file_path ON symbols(file_path);
@@ -64,6 +71,8 @@ const SCHEMA_SQL: &str = r#"
     CREATE TABLE IF NOT EXISTS files (
         file_path TEXT PRIMARY KEY,
         file_hash TEXT NOT NULL,
+        modules TEXT NOT NULL,
+        syntax_error INTEGER NOT NULL,
         indexed_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
 
@@ -74,10 +83,12 @@ const SCHEMA_SQL: &str = r#"
 "#;
 
 const RECORD_FILE_SQL: &str = r#"
-    INSERT INTO files (file_path, file_hash)
-    VALUES (?1, ?2)
+    INSERT INTO files (file_path, file_hash, modules, syntax_error)
+    VALUES (?1, ?2, ?3, ?4)
     ON CONFLICT(file_path) DO UPDATE SET
         file_hash = excluded.file_hash,
+        modules = excluded.modules,
+        syntax_error = excluded.syntax_error,
         indexed_at = CURRENT_TIMESTAMP
 "#;
 
@@ -100,6 +111,7 @@ fn upsert_symbol_on(conn: &Connection, symbol: &CachedSymbol) -> Result<()> {
                 symbol.cognitive_complexity,
                 symbol.definition_line,
                 symbol.definition_ordinal,
+                symbol.is_test,
             ])
         })
         .map_err(|e| Error::analysis(format!("Failed to upsert symbol: {e}")))?;
@@ -113,10 +125,69 @@ fn delete_file_symbols_on(conn: &Connection, file_path: &str) -> Result<()> {
     Ok(())
 }
 
-fn record_file_indexed_on(conn: &Connection, file_path: &str, file_hash: &str) -> Result<()> {
+fn remove_file_on(conn: &Connection, file_path: &str) -> Result<()> {
+    conn.prepare_cached("DELETE FROM files WHERE file_path = ?1")
+        .and_then(|mut stmt| stmt.execute(params![file_path]))
+        .map_err(|e| Error::analysis(format!("Failed to remove file: {e}")))?;
+    delete_file_symbols_on(conn, file_path)
+}
+
+fn record_file_indexed_on(
+    conn: &Connection,
+    file_path: &str,
+    file_hash: &str,
+    modules: &[ModuleDeclaration],
+    syntax_error: bool,
+) -> Result<()> {
+    let modules = serde_json::to_string(modules)?;
     conn.prepare_cached(RECORD_FILE_SQL)
-        .and_then(|mut stmt| stmt.execute(params![file_path, file_hash]))
+        .and_then(|mut stmt| stmt.execute(params![file_path, file_hash, modules, syntax_error]))
         .map_err(|e| Error::analysis(format!("Failed to record file indexed: {e}")))?;
+    Ok(())
+}
+
+fn drop_tables_on(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS symbols; DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS meta;",
+    )
+    .map_err(|e| Error::analysis(format!("Failed to remove the old tables: {e}")))
+}
+
+fn create_tables_on(conn: &Connection) -> Result<()> {
+    conn.execute_batch(SCHEMA_SQL)
+        .and_then(|()| {
+            conn.execute(
+                "INSERT OR IGNORE INTO meta (key, value) VALUES ('index_version', ?1)",
+                params![INDEX_VERSION.to_string()],
+            )
+        })
+        .map_err(|e| Error::analysis(format!("Failed to initialize cache schema: {e}")))?;
+    Ok(())
+}
+
+/// True if SQLite cannot read the file: it is not a database, or its content
+/// is damaged. A file that a different process locks is not damaged.
+pub(crate) fn is_damaged(path: &Path) -> bool {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    let answer = Connection::open(path).and_then(|conn| {
+        conn.query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0))
+    });
+    match answer {
+        Ok(answer) => answer != "ok",
+        Err(e) => matches!(e.sqlite_error_code(), Some(DatabaseCorrupt | NotADatabase)),
+    }
+}
+
+/// Deletes the file of a cache, with the two files that SQLite makes for it.
+pub(crate) fn delete_files(path: &Path) -> Result<()> {
+    for suffix in ["-wal", "-shm", ""] {
+        let mut file = path.as_os_str().to_os_string();
+        file.push(suffix);
+        match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(Error::Io(e)),
+            _ => {}
+        }
+    }
     Ok(())
 }
 
@@ -125,6 +196,13 @@ pub(crate) struct CacheTransaction<'connection> {
 }
 
 impl CacheTransaction<'_> {
+    /// Makes the tables again, without rows. A different process sees the old
+    /// rows until the commit, and then the new rows.
+    pub(crate) fn clear(&self) -> Result<()> {
+        drop_tables_on(&self.transaction)?;
+        create_tables_on(&self.transaction)
+    }
+
     pub(crate) fn upsert_symbol(&self, symbol: &CachedSymbol) -> Result<()> {
         upsert_symbol_on(&self.transaction, symbol)
     }
@@ -133,8 +211,24 @@ impl CacheTransaction<'_> {
         delete_file_symbols_on(&self.transaction, file_path)
     }
 
-    pub(crate) fn record_file_indexed(&self, file_path: &str, file_hash: &str) -> Result<()> {
-        record_file_indexed_on(&self.transaction, file_path, file_hash)
+    pub(crate) fn remove_file(&self, file_path: &str) -> Result<()> {
+        remove_file_on(&self.transaction, file_path)
+    }
+
+    pub(crate) fn record_file_indexed(
+        &self,
+        file_path: &str,
+        file_hash: &str,
+        modules: &[ModuleDeclaration],
+        syntax_error: bool,
+    ) -> Result<()> {
+        record_file_indexed_on(
+            &self.transaction,
+            file_path,
+            file_hash,
+            modules,
+            syntax_error,
+        )
     }
 
     pub(crate) fn commit(self) -> Result<()> {
@@ -165,6 +259,10 @@ pub struct CachedSymbol {
     pub definition_line: u32,
     /// The position of the definition among the definitions of one name on one line.
     pub definition_ordinal: u32,
+    /// The path or the syntax of the file makes the definition test code.
+    /// [`EmbeddingCache::test_module_files`] gives the files that a
+    /// `#[cfg(test)] mod name;` of a different file makes test code.
+    pub is_test: bool,
 }
 
 fn row_to_symbol(row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedSymbol> {
@@ -184,12 +282,21 @@ fn row_to_symbol(row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedSymbol> {
         cognitive_complexity: row.get(12)?,
         definition_line: row.get(13)?,
         definition_ordinal: row.get(14)?,
+        is_test: row.get(15)?,
     })
 }
 
 impl EmbeddingCache {
     /// Open or create a cache at the given path.
     pub fn open(path: &Path) -> Result<Self> {
+        let cache = Self::connect(path)?;
+        cache.prepare_tables()?;
+        Ok(cache)
+    }
+
+    /// Opens a cache whose tables the caller makes again with
+    /// [`CacheTransaction::clear`]. The function does not read them.
+    pub(crate) fn connect(path: &Path) -> Result<Self> {
         let conn = Connection::open(path).map_err(|e| {
             Error::analysis(format!(
                 "Failed to open cache database {}: {}",
@@ -200,11 +307,7 @@ impl EmbeddingCache {
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
             .map_err(|e| Error::analysis(format!("Failed to configure cache database: {e}")))?;
 
-        let cache = Self { conn };
-        cache.migrate_if_needed()?;
-        cache.init_schema()?;
-        cache.check_index_version()?;
-        Ok(cache)
+        Ok(Self { conn })
     }
 
     /// Create an in-memory cache (useful for testing).
@@ -215,101 +318,47 @@ impl EmbeddingCache {
             .map_err(|e| Error::analysis(format!("Failed to configure cache database: {e}")))?;
 
         let cache = Self { conn };
-        cache.init_schema()?;
-        cache.check_index_version()?;
+        cache.prepare_tables()?;
         Ok(cache)
     }
 
-    /// Detect an old schema and migrate it.
-    ///
-    /// Omen drops the tables to force an index run when:
-    /// - the `embedding` column exists (pre-TF-IDF schema)
-    /// - the `chunk_index` column is missing (pre-chunking schema)
-    /// - a column of the complexity is missing
-    ///
-    /// Omen keeps the symbols and adds the identity of a definition when
-    /// `definition_line` or `definition_ordinal` is missing.
-    fn migrate_if_needed(&self) -> Result<()> {
-        let columns: Vec<String> = self
-            .conn
-            .prepare("PRAGMA table_info(symbols)")
-            .map(|mut stmt| {
-                stmt.query_map([], |row| row.get::<_, String>(1))
-                    .map(|rows| rows.filter_map(|r| r.ok()).collect())
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default();
-
-        if columns.is_empty() {
+    /// Makes the tables, unless the cache has the tables of this version. One
+    /// transaction does the change, because a different process can open the
+    /// same new cache at the same time.
+    fn prepare_tables(&self) -> Result<()> {
+        if self.is_current()? {
             return Ok(());
         }
-        let has = |column: &str| columns.iter().any(|name| name == column);
-
-        let needs_drop = has("embedding")
-            || !has("chunk_index")
-            || !has("cyclomatic_complexity")
-            || !has("cognitive_complexity");
-        if needs_drop {
-            self.conn
-                .execute_batch("DROP TABLE IF EXISTS symbols; DROP TABLE IF EXISTS files;")
-                .map_err(|e| Error::analysis(format!("Failed to migrate old schema: {}", e)))?;
-        } else if !has("definition_line") || !has("definition_ordinal") {
-            self.add_definition_identity(has("definition_line"))?;
-        }
-
-        Ok(())
-    }
-
-    /// Copy the symbols of an old table into a table that has the identity
-    /// of a definition. The copy keeps each symbol, so a query on the old
-    /// cache still gives results. It deletes the file hashes, so the next
-    /// index run parses each file again and finds the definitions that the old
-    /// table lost.
-    ///
-    /// A chunk of an old table has no definition line. The `start_line` of the
-    /// chunk with index 0 of the same symbol is the definition line.
-    fn add_definition_identity(&self, has_definition_line: bool) -> Result<()> {
-        let definition_line = if has_definition_line {
-            "o.definition_line"
-        } else {
-            "COALESCE((SELECT first.start_line FROM symbols_old first \
-             WHERE first.file_path = o.file_path AND first.symbol_name = o.symbol_name \
-             AND first.chunk_index = 0), o.start_line)"
-        };
-        let copy = format!(
-            "INSERT INTO symbols (file_path, symbol_name, symbol_type, parent_name, signature, \
-             start_line, end_line, chunk_index, total_chunks, content_hash, enriched_text, \
-             cyclomatic_complexity, cognitive_complexity, definition_line) \
-             SELECT o.file_path, o.symbol_name, o.symbol_type, o.parent_name, o.signature, \
-             o.start_line, o.end_line, o.chunk_index, o.total_chunks, o.content_hash, \
-             o.enriched_text, o.cyclomatic_complexity, o.cognitive_complexity, {definition_line} \
-             FROM symbols_old o ORDER BY o.id"
-        );
         let fail =
-            |e: rusqlite::Error| Error::analysis(format!("Failed to migrate old schema: {e}"));
-
-        let transaction = self.conn.unchecked_transaction().map_err(fail)?;
-        transaction
-            .execute_batch(
-                "ALTER TABLE symbols RENAME TO symbols_old; \
-                 DROP INDEX IF EXISTS idx_symbols_file_path; \
-                 DROP INDEX IF EXISTS idx_symbols_content_hash;",
-            )
-            .map_err(fail)?;
-        transaction.execute_batch(SCHEMA_SQL).map_err(fail)?;
-        transaction.execute_batch(&copy).map_err(fail)?;
-        transaction
-            .execute_batch("DROP TABLE symbols_old; DELETE FROM files;")
-            .map_err(fail)?;
+            |e: rusqlite::Error| Error::analysis(format!("Failed to prepare the cache: {e}"));
+        let transaction =
+            Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(fail)?;
+        // A different process can have made the tables before the transaction.
+        // The rows of a different version of omen are out of date, and the
+        // file hashes do not show it. The next index run reads each file again.
+        if !self.is_current()? {
+            drop_tables_on(&transaction)?;
+            create_tables_on(&transaction)?;
+        }
         transaction.commit().map_err(fail)
     }
 
-    /// Build the index again if an older version of omen made the cache. The
-    /// file hashes do not show that the chunks of a file are out of date.
-    /// A cache without files has no chunks to remove, so it only gets the version.
-    fn check_index_version(&self) -> Result<()> {
+    /// True if this version of omen made the tables.
+    fn is_current(&self) -> Result<bool> {
         let fail =
             |e: rusqlite::Error| Error::analysis(format!("Failed to check the cache version: {e}"));
+        let has_meta: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(fail)?;
+        if !has_meta {
+            return Ok(false);
+        }
         let stored: Option<String> = self
             .conn
             .query_row(
@@ -319,32 +368,44 @@ impl EmbeddingCache {
             )
             .optional()
             .map_err(fail)?;
-        let current = INDEX_VERSION.to_string();
-        if stored.as_deref() == Some(current.as_str()) {
-            return Ok(());
-        }
-        let has_files = !self.get_all_indexed_files()?.is_empty();
-        let transaction = self.conn.unchecked_transaction().map_err(fail)?;
-        if has_files {
-            transaction
-                .execute_batch("DELETE FROM symbols; DELETE FROM files;")
-                .map_err(fail)?;
-        }
-        transaction
-            .execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES ('index_version', ?1)",
-                params![current],
-            )
-            .map_err(fail)?;
-        transaction.commit().map_err(fail)
+        Ok(stored == Some(INDEX_VERSION.to_string()))
     }
 
-    /// Initialize the database schema.
-    fn init_schema(&self) -> Result<()> {
-        self.conn
-            .execute_batch(SCHEMA_SQL)
-            .map_err(|e| Error::analysis(format!("Failed to initialize cache schema: {}", e)))?;
+    /// Record that an index run read the full project. A project without
+    /// source files then has an index that is empty. An index that is up to
+    /// date gets no write.
+    pub(crate) fn record_index_run(&self) -> Result<()> {
+        let fail =
+            |e: rusqlite::Error| Error::analysis(format!("Failed to record the index run: {e}"));
+        let recorded: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM meta WHERE key = 'indexed')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(fail)?;
+        if !recorded {
+            self.conn
+                .execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('indexed', '1')",
+                    [],
+                )
+                .map_err(fail)?;
+        }
         Ok(())
+    }
+
+    /// True if an index run of this index version read the project.
+    pub(crate) fn has_index(&self) -> Result<bool> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM meta WHERE key = 'indexed') \
+                 OR EXISTS (SELECT 1 FROM symbols) OR EXISTS (SELECT 1 FROM files)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| Error::analysis(format!("Failed to check the index: {e}")))
     }
 
     /// Insert or update a symbol in the cache.
@@ -360,6 +421,15 @@ impl EmbeddingCache {
         Ok(CacheTransaction { transaction })
     }
 
+    /// A transaction that writes. It waits for the transaction of a different
+    /// process before it reads.
+    pub(crate) fn write_transaction(&self) -> Result<CacheTransaction<'_>> {
+        let transaction =
+            Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| Error::analysis(format!("Failed to start cache transaction: {e}")))?;
+        Ok(CacheTransaction { transaction })
+    }
+
     /// Get a symbol from the cache by file path, symbol name, definition line, and chunk index.
     pub fn get_symbol(
         &self,
@@ -371,7 +441,7 @@ impl EmbeddingCache {
         let result = self
             .conn
             .prepare_cached(
-                "SELECT file_path, symbol_name, symbol_type, parent_name, signature, start_line, end_line, chunk_index, total_chunks, content_hash, enriched_text, cyclomatic_complexity, cognitive_complexity, definition_line, definition_ordinal FROM symbols WHERE file_path = ?1 AND symbol_name = ?2 AND definition_line = ?3 AND chunk_index = ?4",
+                "SELECT file_path, symbol_name, symbol_type, parent_name, signature, start_line, end_line, chunk_index, total_chunks, content_hash, enriched_text, cyclomatic_complexity, cognitive_complexity, definition_line, definition_ordinal, is_test FROM symbols WHERE file_path = ?1 AND symbol_name = ?2 AND definition_line = ?3 AND chunk_index = ?4",
             )
             .and_then(|mut stmt| {
                 stmt.query_row(params![file_path, symbol_name, definition_line, chunk_index], row_to_symbol)
@@ -384,32 +454,37 @@ impl EmbeddingCache {
 
     /// Get all symbols from the cache.
     pub fn get_all_symbols(&self) -> Result<Vec<CachedSymbol>> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT file_path, symbol_name, symbol_type, parent_name, signature, start_line, end_line, chunk_index, total_chunks, content_hash, enriched_text, cyclomatic_complexity, cognitive_complexity, definition_line, definition_ordinal FROM symbols ORDER BY file_path, definition_line, definition_ordinal, symbol_name, chunk_index")
-            .map_err(|e| Error::analysis(format!("Failed to prepare query: {}", e)))?;
+        self.symbols_where("1")
+    }
 
-        let symbols = stmt
-            .query_map([], row_to_symbol)
-            .map_err(|e| Error::analysis(format!("Failed to query symbols: {}", e)))?
-            .filter_map(|r| r.ok())
-            .collect();
+    /// The symbols of one kind.
+    pub fn symbols_of(&self, kind: SearchKind) -> Result<Vec<CachedSymbol>> {
+        self.symbols_where(match kind {
+            SearchKind::Function => "symbol_type = 'function'",
+            SearchKind::Type => "symbol_type <> 'function'",
+        })
+    }
 
-        Ok(symbols)
+    fn symbols_where(&self, condition: &'static str) -> Result<Vec<CachedSymbol>> {
+        self.conn
+            .prepare_cached(&format!(
+                "SELECT file_path, symbol_name, symbol_type, parent_name, signature, start_line, end_line, chunk_index, total_chunks, content_hash, enriched_text, cyclomatic_complexity, cognitive_complexity, definition_line, definition_ordinal, is_test FROM symbols WHERE {condition} ORDER BY file_path, definition_line, definition_ordinal, symbol_name, chunk_index"
+            ))
+            .and_then(|mut stmt| stmt.query_map([], row_to_symbol)?.collect())
+            .map_err(|e| Error::analysis(format!("Failed to query symbols: {e}")))
     }
 
     /// Get all symbols for a specific file.
     pub fn get_symbols_for_file(&self, file_path: &str) -> Result<Vec<CachedSymbol>> {
         let mut stmt = self
             .conn
-            .prepare_cached("SELECT file_path, symbol_name, symbol_type, parent_name, signature, start_line, end_line, chunk_index, total_chunks, content_hash, enriched_text, cyclomatic_complexity, cognitive_complexity, definition_line, definition_ordinal FROM symbols WHERE file_path = ?1")
+            .prepare_cached("SELECT file_path, symbol_name, symbol_type, parent_name, signature, start_line, end_line, chunk_index, total_chunks, content_hash, enriched_text, cyclomatic_complexity, cognitive_complexity, definition_line, definition_ordinal, is_test FROM symbols WHERE file_path = ?1")
             .map_err(|e| Error::analysis(format!("Failed to prepare query: {}", e)))?;
 
         let symbols = stmt
             .query_map(params![file_path], row_to_symbol)
-            .map_err(|e| Error::analysis(format!("Failed to query symbols: {}", e)))?
-            .filter_map(|r| r.ok())
-            .collect();
+            .and_then(|rows| rows.collect())
+            .map_err(|e| Error::analysis(format!("Failed to query symbols: {}", e)))?;
 
         Ok(symbols)
     }
@@ -421,7 +496,34 @@ impl EmbeddingCache {
 
     /// Record that a file has been indexed.
     pub fn record_file_indexed(&self, file_path: &str, file_hash: &str) -> Result<()> {
-        record_file_indexed_on(&self.conn, file_path, file_hash)
+        record_file_indexed_on(&self.conn, file_path, file_hash, &[], false)
+    }
+
+    /// The Rust files that a `#[cfg(test)] mod name;` of a different file makes
+    /// test code. The answer needs all the files of the project, so the row of
+    /// a symbol cannot have it.
+    pub(crate) fn test_module_files(&self) -> Result<HashSet<String>> {
+        let files: Vec<(String, String)> = self
+            .conn
+            .prepare_cached("SELECT file_path, modules FROM files WHERE file_path LIKE '%.rs'")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect()
+            })
+            .map_err(|e| Error::analysis(format!("Failed to query files: {e}")))?;
+        let modules = files
+            .iter()
+            .map(|(file, modules)| {
+                Ok(ModuleFile {
+                    file,
+                    declarations: serde_json::from_str(modules)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(test_module_files(&modules)
+            .into_iter()
+            .map(str::to_string)
+            .collect())
     }
 
     /// Get the stored hash for a file.
@@ -440,12 +542,7 @@ impl EmbeddingCache {
 
     /// Remove a file from the files table.
     pub fn remove_file(&self, file_path: &str) -> Result<()> {
-        self.conn
-            .prepare_cached("DELETE FROM files WHERE file_path = ?1")
-            .and_then(|mut stmt| stmt.execute(params![file_path]))
-            .map_err(|e| Error::analysis(format!("Failed to remove file: {}", e)))?;
-        self.delete_file_symbols(file_path)?;
-        Ok(())
+        remove_file_on(&self.conn, file_path)
     }
 
     /// Get all indexed file paths.
@@ -462,6 +559,42 @@ impl EmbeddingCache {
             .collect();
 
         Ok(files)
+    }
+
+    /// The files whose tree has a syntax error, in path order. The cache can
+    /// miss symbols of them.
+    pub(crate) fn syntax_errors(&self) -> Result<Vec<String>> {
+        self.conn
+            .prepare_cached("SELECT file_path FROM files WHERE syntax_error ORDER BY file_path")
+            .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect())
+            .map_err(|e| Error::analysis(format!("Failed to query files: {e}")))
+    }
+
+    /// The content hash of each indexed file.
+    pub(crate) fn file_hashes(&self) -> Result<std::collections::HashMap<String, String>> {
+        self.conn
+            .prepare_cached("SELECT file_path, file_hash FROM files")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect()
+            })
+            .map_err(|e| Error::analysis(format!("Failed to query files: {e}")))
+    }
+
+    /// A hash of the names and the content hashes of the indexed files. The
+    /// symbols of the cache come from these files alone, so two states with
+    /// one digest have the same symbols.
+    pub(crate) fn files_digest(&self) -> Result<blake3::Hash> {
+        let mut files: Vec<(String, String)> = self.file_hashes()?.into_iter().collect();
+        files.sort_unstable();
+        let mut hasher = blake3::Hasher::new();
+        for (path, hash) in files {
+            for part in [path, hash] {
+                hasher.update(&(part.len() as u64).to_le_bytes());
+                hasher.update(part.as_bytes());
+            }
+        }
+        Ok(hasher.finalize())
     }
 
     /// Get the number of cached symbols.
@@ -484,6 +617,7 @@ mod tests {
             file_path: "src/main.rs".to_string(),
             symbol_name: "test_func".to_string(),
             symbol_type: "function".to_string(),
+            is_test: false,
             parent_name: None,
             signature: "fn test_func()".to_string(),
             start_line: 1,
@@ -518,6 +652,25 @@ mod tests {
 
         assert_eq!(cache.symbol_count().unwrap(), 1);
         assert_eq!(cache.get_all_indexed_files().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_an_index_run_leaves_a_mark_that_an_older_version_does_not_keep() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("search.db");
+        assert!(!EmbeddingCache::open(&path).unwrap().has_index().unwrap());
+
+        let cache = EmbeddingCache::open(&path).unwrap();
+        cache.record_index_run().unwrap();
+        assert!(cache.has_index().unwrap());
+        drop(cache);
+        assert!(EmbeddingCache::open(&path).unwrap().has_index().unwrap());
+
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("UPDATE meta SET value = '1' WHERE key = 'index_version'")
+            .unwrap();
+        assert!(!EmbeddingCache::open(&path).unwrap().has_index().unwrap());
     }
 
     #[test]
@@ -617,6 +770,7 @@ mod tests {
             file_path: "src/a.rs".to_string(),
             symbol_name: "func_a".to_string(),
             symbol_type: "function".to_string(),
+            is_test: false,
             parent_name: None,
             signature: "fn func_a()".to_string(),
             start_line: 1,
@@ -635,6 +789,7 @@ mod tests {
             file_path: "src/b.rs".to_string(),
             symbol_name: "func_b".to_string(),
             symbol_type: "function".to_string(),
+            is_test: false,
             parent_name: None,
             signature: "fn func_b()".to_string(),
             start_line: 1,
@@ -664,6 +819,7 @@ mod tests {
             file_path: "src/main.rs".to_string(),
             symbol_name: "func_a".to_string(),
             symbol_type: "function".to_string(),
+            is_test: false,
             parent_name: None,
             signature: "fn func_a()".to_string(),
             start_line: 1,
@@ -682,6 +838,7 @@ mod tests {
             file_path: "src/main.rs".to_string(),
             symbol_name: "func_b".to_string(),
             symbol_type: "function".to_string(),
+            is_test: false,
             parent_name: None,
             signature: "fn func_b()".to_string(),
             start_line: 10,
@@ -700,6 +857,7 @@ mod tests {
             file_path: "src/other.rs".to_string(),
             symbol_name: "func_c".to_string(),
             symbol_type: "function".to_string(),
+            is_test: false,
             parent_name: None,
             signature: "fn func_c()".to_string(),
             start_line: 1,
@@ -806,14 +964,14 @@ mod tests {
 
         // Wrap in EmbeddingCache -- migration should drop and recreate
         let cache = EmbeddingCache { conn };
-        cache.migrate_if_needed().unwrap();
-        cache.init_schema().unwrap();
+        cache.prepare_tables().unwrap();
 
         // Should work with new schema
         let symbol = CachedSymbol {
             file_path: "test.rs".to_string(),
             symbol_name: "foo".to_string(),
             symbol_type: "function".to_string(),
+            is_test: false,
             parent_name: None,
             signature: "fn foo()".to_string(),
             start_line: 1,
@@ -859,14 +1017,14 @@ mod tests {
         .unwrap();
 
         let cache = EmbeddingCache { conn };
-        cache.migrate_if_needed().unwrap();
-        cache.init_schema().unwrap();
+        cache.prepare_tables().unwrap();
 
         // Should accept chunk fields
         let symbol = CachedSymbol {
             file_path: "test.rs".to_string(),
             symbol_name: "bar".to_string(),
             symbol_type: "function".to_string(),
+            is_test: false,
             parent_name: Some("Foo".to_string()),
             signature: "fn bar()".to_string(),
             start_line: 5,
@@ -897,6 +1055,7 @@ mod tests {
                     file_path: "src/lib.rs".to_string(),
                     symbol_name: "big_func".to_string(),
                     symbol_type: "function".to_string(),
+                    is_test: false,
                     parent_name: Some("MyStruct".to_string()),
                     signature: "fn big_func()".to_string(),
                     start_line: 10 + i * 20,
@@ -957,14 +1116,14 @@ mod tests {
         .unwrap();
 
         let cache = EmbeddingCache { conn };
-        cache.migrate_if_needed().unwrap();
-        cache.init_schema().unwrap();
+        cache.prepare_tables().unwrap();
 
         assert!(cache.get_file_hash("a.rs").unwrap().is_none());
         let mut symbol = CachedSymbol {
             file_path: "a.rs".to_string(),
             symbol_name: "area".to_string(),
             symbol_type: "function".to_string(),
+            is_test: false,
             parent_name: None,
             signature: "fn area()".to_string(),
             start_line: 1,
@@ -1023,54 +1182,63 @@ mod tests {
         .unwrap();
     }
 
+    /// A row of an old cache has no answer for the test code, and the file of
+    /// the row can be absent now. Thus the rows are not kept: the index run
+    /// that comes before each search makes them again.
     #[test]
-    fn an_old_cache_keeps_its_symbols_and_is_indexed_again() {
+    fn an_old_cache_is_rebuilt_from_the_files_of_the_project() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("search.db");
         write_cache_without_definition_lines(&path);
-
-        let cache = EmbeddingCache::open(&path).unwrap();
-
-        let mut lines: Vec<(String, u32, u32)> = cache
-            .get_all_symbols()
-            .unwrap()
-            .into_iter()
-            .map(|symbol| {
-                (
-                    symbol.symbol_name,
-                    symbol.chunk_index,
-                    symbol.definition_line,
-                )
-            })
-            .collect();
-        lines.sort();
-        assert_eq!(
-            lines,
-            vec![
-                ("long_one".to_string(), 0, 5),
-                ("long_one".to_string(), 1, 5),
-                ("short_one".to_string(), 0, 20),
-            ]
-        );
-        assert_eq!(cache.get_file_hash("a.rs").unwrap(), None);
-    }
-
-    #[test]
-    fn a_query_on_an_old_cache_gives_results_without_an_index_run() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("search.db");
-        write_cache_without_definition_lines(&path);
+        std::fs::write(
+            directory.path().join("b.rs"),
+            "fn other() { gamma(); }\n#[cfg(test)]\nmod tests {\n    fn checks() { gamma(); }\n}\n",
+        )
+        .unwrap();
         let config = crate::semantic::SearchConfig {
             cache_path: Some(path),
             ..crate::semantic::SearchConfig::default()
         };
 
         let search = crate::semantic::SemanticSearch::new(&config, directory.path()).unwrap();
-        let results = search.search("gamma", Some(10)).unwrap().results;
+        assert!(!search.has_index().unwrap());
+        search.index(&crate::config::Config::default()).unwrap();
+        let rows: Vec<(String, bool)> = search
+            .search("gamma", Some(10))
+            .unwrap()
+            .results
+            .into_iter()
+            .map(|result| (result.symbol_name, result.is_test))
+            .collect();
 
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].symbol_name, "short_one");
-        assert_eq!(results[0].start_line, 20);
+        assert_eq!(
+            rows,
+            [("other".to_string(), false), ("checks".to_string(), true)]
+        );
+    }
+
+    /// The version of omen before this one is not released, and its caches
+    /// have no column for the test code.
+    #[test]
+    fn a_cache_of_version_2_gets_the_tables_of_this_version() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("search.db");
+        write_cache_without_definition_lines(&path);
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "ALTER TABLE symbols ADD COLUMN definition_line INTEGER NOT NULL DEFAULT 1; \
+                 ALTER TABLE symbols ADD COLUMN definition_ordinal INTEGER NOT NULL DEFAULT 0; \
+                 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); \
+                 INSERT INTO meta VALUES ('index_version', '2'), ('indexed', '1');",
+            )
+            .unwrap();
+
+        let cache = EmbeddingCache::open(&path).unwrap();
+
+        assert!(!cache.has_index().unwrap());
+        cache.upsert_symbol(&create_test_symbol()).unwrap();
+        assert_eq!(cache.symbol_count().unwrap(), 1);
     }
 
     #[test]
@@ -1104,13 +1272,13 @@ mod tests {
         .unwrap();
 
         let cache = EmbeddingCache { conn };
-        cache.migrate_if_needed().unwrap();
-        cache.init_schema().unwrap();
+        cache.prepare_tables().unwrap();
 
         let symbol = CachedSymbol {
             file_path: "test.rs".to_string(),
             symbol_name: "complex_fn".to_string(),
             symbol_type: "function".to_string(),
+            is_test: false,
             parent_name: None,
             signature: "fn complex_fn()".to_string(),
             start_line: 1,
@@ -1141,6 +1309,7 @@ mod tests {
             file_path: "src/lib.rs".to_string(),
             symbol_name: "complex".to_string(),
             symbol_type: "function".to_string(),
+            is_test: false,
             parent_name: None,
             signature: "fn complex()".to_string(),
             start_line: 1,
@@ -1168,6 +1337,7 @@ mod tests {
             file_path: "src/lib.rs".to_string(),
             symbol_name: "simple".to_string(),
             symbol_type: "function".to_string(),
+            is_test: false,
             parent_name: None,
             signature: "fn simple()".to_string(),
             start_line: 60,

@@ -14,6 +14,8 @@ pub mod spec;
 pub mod suppress;
 mod syntax;
 
+pub(crate) use syntax::has_generated_header;
+
 use serde::{Deserialize, Serialize};
 
 use super::model::Span;
@@ -106,21 +108,6 @@ pub fn symbol_security(analysis: &analysis::Analysis, symbol_key: &str) -> Symbo
         reachable_from,
         reaches,
     }
-}
-
-/// The sinks of one parsed file, with the imports and the references of that file only.
-///
-/// The index of one file cannot see a repository definition. Thus the result can have
-/// a sink that a repository index does not have.
-pub fn sinks_of_source(parsed: &crate::parser::ParseResult, file: &str) -> Vec<Sink> {
-    use super::extract::{extract_file, link_files};
-    use super::imports::{resolve_imports, Manifests};
-    use super::resolve::resolve_references;
-    let mut files = vec![extract_file(parsed, file)];
-    link_files(&mut files);
-    resolve_imports(&mut files, &Manifests::default());
-    resolve_references(&mut files);
-    find_sinks(std::slice::from_ref(parsed), &files)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -305,6 +292,15 @@ mod tests {
 
     /// The sinks, and the time of the matcher alone.
     fn sinks_timed(language: Language, files: &[(&str, &str)]) -> (Vec<Sink>, std::time::Duration) {
+        sinks_timed_rounds(language, files, 1)
+    }
+
+    /// The sinks of the files, and the time of `rounds` searches for them after one index.
+    fn sinks_timed_rounds(
+        language: Language,
+        files: &[(&str, &str)],
+        rounds: usize,
+    ) -> (Vec<Sink>, std::time::Duration) {
         let parsed: Vec<ParseResult> = files
             .iter()
             .map(|(name, text)| {
@@ -337,12 +333,17 @@ mod tests {
             })
             .collect();
         let start = crate::index::timing::Stopwatch::start();
-        let found = find_sinks(&trees, &index);
+        let mut found = Vec::new();
+        for _ in 0..rounds {
+            found = find_sinks(&trees, &index);
+        }
         (found, start.elapsed())
     }
 
-    /// A function with `count` locals and a bare call of each local.
-    fn many_bare_calls_at(count: usize) -> std::time::Duration {
+    /// A function with `count` locals and a bare call of each local. The search runs `rounds`
+    /// times after one index: the index of many locals in one function takes much longer than
+    /// the search.
+    fn many_bare_calls_at(count: usize, rounds: usize) -> std::time::Duration {
         let mut source = String::from("export function run() {\n");
         for number in 0..count {
             source.push_str(&format!(
@@ -350,20 +351,23 @@ mod tests {
             ));
         }
         source.push_str("}\n");
-        let (found, elapsed) = sinks_timed(Language::TypeScript, &[("a.ts", &source)]);
+        let (found, elapsed) =
+            sinks_timed_rounds(Language::TypeScript, &[("a.ts", &source)], rounds);
         assert!(found.is_empty());
         elapsed
     }
 
     #[test]
     fn many_bare_calls_give_no_sink() {
-        many_bare_calls_at(20);
+        many_bare_calls_at(20, 1);
     }
 
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_many_bare_calls_of_locals_scale_linearly() {
-        crate::index::timing::assert_scales_linearly("bare calls", 20_000, many_bare_calls_at);
+        crate::index::timing::assert_scales_linearly("bare calls", 10_000, |count| {
+            many_bare_calls_at(count, 8)
+        });
     }
 
     fn found(language: Language, files: &[(&str, &str)]) -> Vec<Found> {
@@ -535,6 +539,214 @@ mod tests {
                 one("a.sh", 2, "tls_verification_disabled", "builtin"),
                 one("a.sh", 3, "tls_verification_disabled", "builtin"),
             ]
+        );
+    }
+
+    #[test]
+    fn a_group_of_short_curl_options_can_hold_the_insecure_option() {
+        let source = concat!(
+            "curl -sk http://a\n",
+            "curl -ksSL http://b\n",
+            "curl \"-fsSLk\" http://c\n",
+            "curl -ko out http://d\n",
+            // The rest of a group after an option with a value is the value, and the word after
+            // a group that ends with such an option is its value.
+            "curl -ok http://e\n",
+            "curl -sSo -k http://f\n",
+            "curl -Hk:1 http://g\n",
+            "curl -sSL http://h\n",
+            "curl --silent-k http://i\n",
+            "curl -K http://j\n",
+            "curl -s -k http://k\n",
+            "wget -k http://l\n",
+        );
+        assert_eq!(
+            constants(Language::Bash, &[("a.sh", source)])
+                .iter()
+                .map(|sink| (sink.0, sink.1))
+                .collect::<Vec<_>>(),
+            [1, 2, 3, 4, 11].map(|line| (line, "tls_verification_disabled"))
+        );
+    }
+
+    #[test]
+    fn a_ruby_command_in_backticks_is_a_command_sink() {
+        let source = "def run(name)\n  `ls #{name}`\n  %x(ls #{name})\n  `ls -l`\n  %x{ls #{\"-l\"}}\n  \"`ls`\"\n  # `ls`\n  system(\"ls\")\nend\n";
+        assert_eq!(
+            constants(Language::Ruby, &[("a.rb", source)]),
+            [
+                (2, "command_execution", false),
+                (3, "command_execution", false),
+                (4, "command_execution", true),
+                (5, "command_execution", true),
+                (8, "command_execution", true),
+            ]
+        );
+        let sinks = sinks(Language::Ruby, &[("a.rb", source)]);
+        assert_eq!(sinks[0].basis, SinkBasis::Builtin);
+        assert_eq!(sinks[0].callee_text, "%x");
+        assert!(sinks[0].enclosing.is_some());
+    }
+
+    #[test]
+    fn a_php_command_in_backticks_is_a_command_sink() {
+        let source = "<?php\nfunction run($name) {\n    $a = `ls $name`;\n    $b = `ls {$name[0]}`;\n    $c = `ls -l`;\n    $d = '`ls`';\n    // `ls`\n    return shell_exec('ls');\n}\n";
+        assert_eq!(
+            constants(Language::Php, &[("a.php", source)]),
+            [
+                (3, "command_execution", false),
+                (4, "command_execution", false),
+                (5, "command_execution", true),
+                (8, "command_execution", true),
+            ]
+        );
+        let sinks = sinks(Language::Php, &[("a.php", source)]);
+        assert_eq!(sinks[0].basis, SinkBasis::Builtin);
+        assert_eq!(sinks[0].callee_text, "shell_exec");
+    }
+
+    #[test]
+    fn a_sink_in_a_command_in_backticks_is_a_sink_of_its_own() {
+        let source = "def run(text)\n  `ls #{eval(text)}`\nend\n";
+        assert_eq!(
+            found(Language::Ruby, &[("a.rb", source)]),
+            [
+                one("a.rb", 2, "command_execution", "builtin"),
+                one("a.rb", 2, "code_evaluation", "builtin"),
+            ]
+        );
+    }
+
+    #[test]
+    fn each_true_value_of_the_shell_option_makes_a_command_sink_python() {
+        let source = "import subprocess\n\ndef run(c, flag):\n    subprocess.run(c, shell=1)\n    subprocess.Popen(c, shell=(True))\n    subprocess.call(c, shell=\"yes\")\n    subprocess.run(c, shell=0)\n    subprocess.run(c, shell=0x0)\n    subprocess.run(c, shell=False)\n    subprocess.run(c, shell=\"\")\n    subprocess.run(c, shell=None)\n    subprocess.run(c, env={\"shell\": 1})\n    subprocess.run([c], check=1)\n    subprocess.run(\"ls\", shell=1)\n";
+        assert_eq!(
+            constants(Language::Python, &[("a.py", source)]),
+            [
+                (4, "command_execution", false),
+                (5, "command_execution", false),
+                (6, "command_execution", false),
+                (14, "command_execution", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_shell_option_with_the_name_of_a_shell_makes_a_command_sink_ecma() {
+        let source = "import { spawn, spawnSync, execFile } from \"node:child_process\";\n\nexport function run(command, options) {\n  spawn(command, { shell: \"/bin/bash\" });\n  spawnSync(command, [], { cwd: \"/\", shell: `powershell` });\n  execFile(command, [], { shell: 'cmd.exe' }, () => {});\n  spawn(command, { shell: \"\" });\n  spawn(command, { shell: false });\n  spawn(command, { shell: 1 });\n  spawn(command, { env: { shell: \"/bin/bash\" } });\n  spawn(\"ls\", { shell: \"/bin/bash\" });\n}\n";
+        for (language, file) in [
+            (Language::JavaScript, "a.js"),
+            (Language::TypeScript, "a.ts"),
+            (Language::Tsx, "a.tsx"),
+            (Language::Jsx, "a.jsx"),
+        ] {
+            assert_eq!(
+                constants(language, &[(file, source)]),
+                [
+                    (4, "command_execution", false),
+                    (5, "command_execution", false),
+                    (6, "command_execution", false),
+                    (11, "command_execution", true),
+                ],
+                "{file}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wildcard_import_does_not_hide_a_sink_that_the_language_gives() {
+        let class = "class A {\n  void run(String c) throws Exception {\n    Runtime.getRuntime().exec(c);\n    new ProcessBuilder(c).start();\n    new java.lang.ProcessBuilder(c).start();\n  }\n}\n";
+        for import in [
+            "",
+            "import java.io.IOException;",
+            "import java.util.*;",
+            "import java.util.*; import static java.lang.Math.*;",
+        ] {
+            let source = format!("{import}\n{class}");
+            assert_eq!(
+                found(Language::Java, &[("A.java", &source)]),
+                [
+                    one("A.java", 4, "command_execution", "builtin"),
+                    one("A.java", 5, "command_execution", "builtin"),
+                    one("A.java", 6, "command_execution", "name_only"),
+                ],
+                "{import}"
+            );
+        }
+        for import in ["", "from tkinter import *", "from .widgets import *"] {
+            let source = format!("{import}\n\ndef run(c):\n    eval(c)\n    exec(c)\n");
+            let sinks = sinks(Language::Python, &[("a.py", &source)]);
+            let rows: Vec<(u32, &str, &str)> = sinks
+                .iter()
+                .map(|sink| {
+                    (
+                        sink.range.start_line,
+                        sink.target.as_str(),
+                        sink.basis.name(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                rows,
+                [(4, "eval", "builtin"), (5, "exec", "builtin")],
+                "{import}"
+            );
+        }
+        // A full path does not use the import, and the names of the C library are in each file.
+        let csharp = "using System.IO;\n\nclass A {\n  void Run(string c) {\n    System.Diagnostics.Process.Start(c);\n  }\n}\n";
+        assert_eq!(
+            found(Language::CSharp, &[("A.cs", csharp)]),
+            [one("A.cs", 5, "command_execution", "name_only")]
+        );
+        let cpp = "#include <cstdlib>\nusing namespace boost;\n\nvoid run(const char *c) {\n  system(c);\n  std::system(c);\n}\n";
+        assert_eq!(
+            found(Language::Cpp, &[("a.cpp", cpp)]),
+            [
+                one("a.cpp", 5, "command_execution", "builtin"),
+                one("a.cpp", 6, "command_execution", "imported_symbol"),
+            ]
+        );
+        let rust =
+            "use rayon::prelude::*;\n\nfn run(c: &str) {\n    std::process::Command::new(c);\n}\n";
+        assert_eq!(
+            found(Language::Rust, &[("a.rs", rust)]),
+            [one("a.rs", 4, "command_execution", "imported_symbol")]
+        );
+    }
+
+    #[test]
+    fn a_wildcard_import_that_gives_the_name_is_the_stronger_evidence() {
+        let python = "from subprocess import *\nfrom os import *\n\ndef run(c):\n    system(c)\n    run(c, shell=True)\n    check_output(c, shell=True)\n";
+        assert_eq!(
+            found(Language::Python, &[("a.py", python)]),
+            [
+                one("a.py", 5, "command_execution", "imported_symbol"),
+                one("a.py", 7, "command_execution", "imported_symbol"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_name_that_a_repository_wildcard_gives_is_not_a_sink_of_the_language() {
+        assert_eq!(
+            found(
+                Language::Python,
+                &[
+                    ("tools.py", "def eval(text):\n    return text\n"),
+                    ("a.py", "from tools import *\n\ndef run(c):\n    eval(c)\n"),
+                ],
+            ),
+            []
+        );
+        assert_eq!(
+            found(
+                Language::Java,
+                &[
+                    ("p/ProcessBuilder.java", "package p;\n\nclass ProcessBuilder {\n  ProcessBuilder(String c) {}\n}\n"),
+                    ("p/A.java", "package p;\n\nimport java.util.*;\n\nclass A {\n  void run(String c) {\n    new ProcessBuilder(c);\n  }\n}\n"),
+                ],
+            ),
+            []
         );
     }
 
@@ -1034,6 +1246,16 @@ mod tests {
                 (14, "tls_verification_disabled", true),
             ]
         );
+    }
+
+    #[test]
+    fn a_comment_beside_a_tls_setting_does_not_hide_the_sink_go() {
+        let source = "package main\n\nimport \"crypto/tls\"\n\nfunc run() {\n\tconfig := &tls.Config{}\n\tconfig.InsecureSkipVerify /* a */ = /* b */ true\n\tconfig.InsecureSkipVerify = (/* b */ true)\n\tconfig.InsecureSkipVerify = true // b\n\t_ = &tls.Config{InsecureSkipVerify: /* a */ true /* b */}\n\t_ = &tls.Config{InsecureSkipVerify /* a */ : true}\n}\n";
+        let lines: Vec<u32> = found(Language::Go, &[("a.go", source)])
+            .iter()
+            .map(|sink| sink.1)
+            .collect();
+        assert_eq!(lines, [7, 8, 9, 10, 11]);
     }
 
     #[test]

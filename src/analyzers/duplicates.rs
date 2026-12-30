@@ -22,13 +22,17 @@ use std::path::Path;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use tree_sitter::Node;
 
 use crate::core::{
-    is_test_file, percentile, AnalysisContext, Analyzer as AnalyzerTrait, Language as CoreLanguage,
-    Result,
+    is_test_file, percentile, AnalysisContext, Analyzer as AnalyzerTrait, Language, Result,
+    RowFilter,
 };
 use crate::index::test_code::test_ranges_of_tree;
-use crate::parser::Parser as TreeSitterParser;
+use crate::parser::{
+    function_body_byte_range, get_function_node_types, walk_preorder, ParseResult,
+    Parser as TreeSitterParser, Walk,
+};
 
 /// Clone type classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,190 +182,80 @@ impl Analyzer {
     }
 
     /// Extract code fragments from file content.
+    #[cfg(test)]
     fn extract_fragments(&self, path: &str, content: &[u8]) -> Vec<CodeFragment> {
+        self.fragments_of(path, content, parse_file(path, content).as_ref())
+    }
+
+    /// The fragments of a file. A file without a tree has no functions.
+    fn fragments_of(
+        &self,
+        path: &str,
+        content: &[u8],
+        parsed: Option<&ParseResult>,
+    ) -> Vec<CodeFragment> {
         let content_str = match std::str::from_utf8(content) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
 
-        let lines: Vec<&str> = content_str.lines().collect();
-        let lang = detect_language(path);
-        let mut fragments = Vec::new();
-
-        // For Rust, find `#[cfg(test)] mod ...` line ranges so fragments
-        // inside them are excluded below -- most of omen's own test
-        // duplication is inline `#[cfg(test)] mod tests { ... }`, so
-        // file-level exclusion (skipped whole files, see `analyze`) alone
-        // is not enough.
-        let test_line_ranges = if self.config.exclude_tests && lang == "rust" {
-            rust_cfg_test_line_ranges(content_str)
-        } else {
-            Vec::new()
+        let comments = match parsed {
+            _ if !self.config.ignore_comments => CommentSyntax::default(),
+            Some(parsed) => CommentSyntax::of(parsed.language),
+            None => CommentSyntax::SLASHES,
         };
 
-        // Try function-level extraction first
-        let (func_fragments, excluded_as_test) =
-            self.extract_function_fragments(path, &lines, &test_line_ranges);
-        if !func_fragments.is_empty() {
-            fragments.extend(func_fragments);
+        let mut fragments = Vec::new();
+        let mut excluded_as_test = false;
+        if let Some(parsed) = parsed {
+            let mut functions = Vec::new();
+            let file = Block { byte: 0, row: 0 };
+            file.functions(
+                parsed.root_node(),
+                content,
+                parsed.language,
+                MAX_MACRO_DEPTH,
+                &mut functions,
+            );
+            functions.sort_by_key(|function| function.bytes.start);
+            for function in functions {
+                if self.config.exclude_tests && function.is_test {
+                    excluded_as_test = true;
+                    continue;
+                }
+                fragments.extend(self.create_fragment(
+                    path,
+                    function.rows.0,
+                    function.rows.1,
+                    &content_str[function.bytes],
+                    comments,
+                ));
+            }
         }
 
-        // Fall back to whole file as single fragment if no functions were
-        // found. If a function was dropped because it fell inside a
-        // #[cfg(test)] range, do NOT fall back to the whole file -- that
-        // would re-include the very test content the caller asked to
-        // exclude via the file's other lines.
+        // The whole file is one fragment when no function has enough tokens,
+        // so the copy of a file with only small functions is a clone. The
+        // whole file also has the test code, so a file with excluded test
+        // code has no such fragment.
         if fragments.is_empty() && !excluded_as_test {
-            if let Some(frag) =
-                self.create_fragment(path, 0, lines.len().saturating_sub(1), &lines, lang)
-            {
-                fragments.push(frag);
-            }
+            let last_line = content_str.lines().count().saturating_sub(1);
+            fragments.extend(self.create_fragment(path, 0, last_line, content_str, comments));
         }
 
         fragments
     }
 
-    /// Extract function-level code fragments.
-    ///
-    /// `test_line_ranges` are 0-indexed `[start, end)` line ranges (typically
-    /// Rust `#[cfg(test)]` modules) whose fragments should be dropped.
-    ///
-    /// Returns the fragments plus whether at least one function was dropped
-    /// specifically because it fell inside `test_line_ranges` (as opposed to
-    /// being dropped for being below `min_tokens`). Callers use this to
-    /// avoid falling back to a whole-file fragment that would re-include the
-    /// excluded test code.
-    fn extract_function_fragments(
-        &self,
-        path: &str,
-        lines: &[&str],
-        test_line_ranges: &[Range<usize>],
-    ) -> (Vec<CodeFragment>, bool) {
-        let mut fragments = Vec::new();
-        let mut excluded_as_test = false;
-        let lang = detect_language(path);
-
-        let mut in_function = false;
-        let mut func_start_line = 0;
-        let mut func_lines: Vec<&str> = Vec::new();
-        let mut brace_depth = 0;
-        let mut end_depth: i32 = 0;
-
-        for (i, line) in lines.iter().enumerate() {
-            let trimmed = line.trim();
-
-            if !in_function {
-                if !is_function_start(trimmed, lang) {
-                    continue;
-                }
-                in_function = true;
-                func_start_line = i;
-                func_lines = vec![line];
-                brace_depth = line.matches('{').count() as i32 - line.matches('}').count() as i32;
-                if lang == "python" {
-                    brace_depth = 1;
-                } else if lang == "ruby" {
-                    end_depth = 1;
-                }
-                continue;
-            }
-
-            func_lines.push(line);
-
-            if lang == "python" {
-                let is_dedent =
-                    !trimmed.is_empty() && !line.starts_with(' ') && !line.starts_with('\t');
-                let is_new_block = trimmed.starts_with("def ")
-                    || trimmed.starts_with("class ")
-                    || i == lines.len() - 1;
-
-                if !(is_dedent && is_new_block) {
-                    continue;
-                }
-                let end = if func_lines.len() > 1 { i - 1 } else { i };
-                if line_in_ranges(func_start_line, test_line_ranges) {
-                    excluded_as_test = true;
-                } else if let Some(frag) = self.create_fragment(
-                    path,
-                    func_start_line,
-                    end,
-                    &func_lines[..func_lines.len().saturating_sub(1)],
-                    lang,
-                ) {
-                    fragments.push(frag);
-                }
-                if is_function_start(trimmed, lang) {
-                    func_start_line = i;
-                    func_lines = vec![line];
-                } else {
-                    in_function = false;
-                }
-                continue;
-            }
-
-            let ended = match lang {
-                "ruby" => process_ruby_line(trimmed, &mut end_depth),
-                _ => {
-                    brace_depth +=
-                        line.matches('{').count() as i32 - line.matches('}').count() as i32;
-                    brace_depth <= 0
-                }
-            };
-
-            if !ended {
-                continue;
-            }
-
-            if line_in_ranges(func_start_line, test_line_ranges) {
-                excluded_as_test = true;
-            } else if let Some(frag) =
-                self.create_fragment(path, func_start_line, i, &func_lines, lang)
-            {
-                fragments.push(frag);
-            }
-            in_function = false;
-            func_lines.clear();
-            if lang == "ruby" {
-                end_depth = 0;
-            }
-        }
-
-        // Handle unclosed function at end of file
-        if in_function && !func_lines.is_empty() {
-            if line_in_ranges(func_start_line, test_line_ranges) {
-                excluded_as_test = true;
-            } else if let Some(frag) = self.create_fragment(
-                path,
-                func_start_line,
-                lines.len().saturating_sub(1),
-                &func_lines,
-                lang,
-            ) {
-                fragments.push(frag);
-            }
-        }
-
-        (fragments, excluded_as_test)
-    }
-
-    /// Create a code fragment from lines if it meets minimum token requirements.
+    /// Create a code fragment from its text if it has enough tokens. The lines
+    /// start at 0.
     fn create_fragment(
         &self,
         path: &str,
         start_line: usize,
         end_line: usize,
-        lines: &[&str],
-        lang: &str,
+        text: &str,
+        comments: CommentSyntax,
     ) -> Option<CodeFragment> {
-        // Normalize and tokenize
-        let normalized = self.normalize_code(lines, lang);
-        let comments = if self.config.ignore_comments {
-            CommentSyntax::of(lang)
-        } else {
-            CommentSyntax::default()
-        };
-        let tokens = tokenize(&normalized, comments);
+        let tokens = tokenize(text, comments);
 
         // Normalize tokens with a FRESH identifier map for each fragment.
         // This ensures structurally identical code in different files produces
@@ -383,27 +277,6 @@ impl Analyzer {
             normalized_hash: hash_tokens(&normalized_tokens),
             tokens: normalized_tokens,
         })
-    }
-
-    /// Normalize code for comparison.
-    fn normalize_code(&self, lines: &[&str], lang: &str) -> String {
-        let mut result = String::new();
-
-        for line in lines {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if self.config.ignore_comments && is_comment(trimmed, lang) {
-                continue;
-            }
-            if !result.is_empty() {
-                result.push('\n');
-            }
-            result.push_str(trimmed);
-        }
-
-        result
     }
 
     /// Find each pair of fragments whose exact Jaccard similarity is at the
@@ -600,47 +473,6 @@ impl Analyzer {
 
         groups
     }
-
-    /// Compute duplication hotspots.
-    fn compute_hotspots(&self, groups: &[CloneGroup]) -> Vec<Hotspot> {
-        let mut file_stats: HashMap<String, (usize, HashSet<u64>)> = HashMap::new();
-
-        for group in groups {
-            for inst in &group.instances {
-                let entry = file_stats.entry(inst.file.clone()).or_default();
-                entry.0 += inst.lines;
-                entry.1.insert(group.id);
-            }
-        }
-
-        let mut hotspots: Vec<Hotspot> = file_stats
-            .into_iter()
-            .map(|(file, (lines, groups_set))| {
-                let severity = (lines as f64 + 1.0).ln() * (groups_set.len() as f64).sqrt();
-                Hotspot {
-                    file,
-                    duplicate_lines: lines,
-                    clone_group_count: groups_set.len(),
-                    severity,
-                }
-            })
-            .collect();
-
-        // The file breaks a tie. Without it, the sequence of equal severities
-        // comes from a hash map and is different in each run.
-        hotspots.sort_by(|a, b| {
-            b.severity
-                .partial_cmp(&a.severity)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.file.cmp(&b.file))
-        });
-
-        if hotspots.len() > 10 {
-            hotspots.truncate(10);
-        }
-
-        hotspots
-    }
 }
 
 impl AnalyzerTrait for Analyzer {
@@ -654,12 +486,33 @@ impl AnalyzerTrait for Analyzer {
         "Find duplicated code (Type 1, 2, 3 clones) by the exact Jaccard similarity of shingles"
     }
 
+    /// A clone is a row when one of its two sides is in a selected file. The
+    /// lines, the ratio, and the hotspots are for the selected files only.
+    fn row_filter(&self) -> Option<RowFilter<Self::Output>> {
+        Some(|analysis, selection| {
+            analysis
+                .clones
+                .retain(|row| selection.contains(&row.file_a) || selection.contains(&row.file_b));
+            analysis.groups.retain(|group| {
+                group
+                    .instances
+                    .iter()
+                    .any(|instance| selection.contains(&instance.file))
+            });
+            analysis
+                .lines_of_file
+                .retain(|file, _| selection.contains(file));
+            analysis.total_files_scanned = analysis.lines_of_file.len();
+            analysis.summary =
+                summarize(&analysis.clones, &analysis.groups, &analysis.lines_of_file);
+        })
+    }
+
     fn analyze(&self, ctx: &AnalysisContext<'_>) -> Result<Self::Output> {
         // Extract fragments from all files in parallel
         let max_file_size = self.max_file_size;
         let exclude_tests = self.config.exclude_tests;
-        let files_scanned = std::sync::atomic::AtomicUsize::new(0);
-        let mut all_fragments: Vec<CodeFragment> = ctx
+        let files: Vec<(String, Vec<CodeFragment>)> = ctx
             .files
             .files()
             .par_iter()
@@ -672,52 +525,38 @@ impl AnalyzerTrait for Analyzer {
                 if max_file_size > 0 && content.len() > max_file_size {
                     return None;
                 }
-                files_scanned.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let path_str = path.to_string_lossy();
-                let fragments = self.extract_fragments(&path_str, &content);
-                if fragments.is_empty() {
-                    None
-                } else {
-                    Some(fragments)
+                let file = path.to_string_lossy().into_owned();
+                let parsed = parse_file(&file, &content);
+                if let Some(parsed) = &parsed {
+                    ctx.note_tree(path, parsed);
                 }
+                let fragments = self.fragments_of(&file, &content, parsed.as_ref());
+                Some((file, fragments))
             })
-            .flatten()
             .collect();
-        let files_scanned = files_scanned.into_inner();
+        let mut lines_of_file: HashMap<String, usize> = HashMap::new();
+        let mut all_fragments: Vec<CodeFragment> = Vec::new();
+        for (file, fragments) in files {
+            let lines = fragments
+                .iter()
+                .map(|fragment| (fragment.end_line - fragment.start_line + 1) as usize)
+                .sum();
+            lines_of_file.insert(file, lines);
+            all_fragments.extend(fragments);
+        }
 
         // Sort by file path then line number for deterministic output
         all_fragments.sort_by(|a, b| a.file.cmp(&b.file).then(a.start_line.cmp(&b.start_line)));
 
-        // Assign sequential IDs and compute totals
-        let mut total_lines = 0usize;
+        // Assign sequential IDs
         for (i, fragment) in all_fragments.iter_mut().enumerate() {
             fragment.id = i as u64;
-            total_lines += (fragment.end_line - fragment.start_line + 1) as usize;
         }
 
         let clone_pairs = self.find_clone_pairs(&all_fragments);
 
         // Group clones using Union-Find
         let grouped = self.group_clones(&all_fragments, &clone_pairs);
-
-        // Build summary
-        let mut summary = AnalysisSummary {
-            total_groups: grouped.len(),
-            ..Default::default()
-        };
-
-        // Calculate duplicated_lines from unique instances in groups
-        // Each instance represents duplicated code - count each once
-        use std::collections::HashSet;
-        let mut seen_ranges: HashSet<(String, u32, u32)> = HashSet::new();
-        for (group, _) in &grouped {
-            for inst in &group.instances {
-                let key = (inst.file.clone(), inst.start_line, inst.end_line);
-                if seen_ranges.insert(key) {
-                    summary.duplicated_lines += inst.lines;
-                }
-            }
-        }
 
         // The clones are the pairs that the search verified. A group can join
         // two fragments through a third one, and such a pair is not a clone.
@@ -752,7 +591,6 @@ impl AnalyzerTrait for Analyzer {
                         group_id: group.id,
                     };
 
-                    summary.add_clone_stats(&clone);
                     clones.push(clone);
                 }
             }
@@ -760,35 +598,114 @@ impl AnalyzerTrait for Analyzer {
 
         rank_clones(&mut clones);
 
-        // Calculate statistics
-        if !clones.is_empty() {
-            let mut similarities: Vec<f64> = clones.iter().map(|c| c.similarity).collect();
-            summary.avg_similarity = similarities.iter().sum::<f64>() / similarities.len() as f64;
-
-            similarities.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            summary.p50_similarity = percentile(&similarities, 50.0);
-            summary.p95_similarity = percentile(&similarities, 95.0);
-        }
-
-        // Calculate duplication ratio
-        summary.total_lines = total_lines;
-        if total_lines > 0 {
-            let ratio = summary.duplicated_lines as f64 / total_lines as f64;
-            summary.duplication_ratio = ratio.min(1.0);
-        }
-
         let groups: Vec<CloneGroup> = grouped.into_iter().map(|(group, _)| group).collect();
-        summary.hotspots = self.compute_hotspots(&groups);
-
         Ok(Analysis {
+            summary: summarize(&clones, &groups, &lines_of_file),
             clones,
             groups,
-            summary,
-            total_files_scanned: files_scanned,
+            total_files_scanned: lines_of_file.len(),
             min_lines: self.config.min_tokens / 8,
             threshold: self.config.similarity_threshold,
+            lines_of_file,
         })
     }
+}
+
+/// The tree of a file. `None` for a file without a language, or for a content
+/// that does not parse.
+fn parse_file(path: &str, content: &[u8]) -> Option<ParseResult> {
+    let path = Path::new(path);
+    let language = Language::detect(path)?;
+    TreeSitterParser::new().parse(content, language, path).ok()
+}
+
+/// The numbers of the clones, and of the lines of the files in `lines_of_file`.
+/// The clones are in rank order.
+fn summarize(
+    clones: &[Clone],
+    groups: &[CloneGroup],
+    lines_of_file: &HashMap<String, usize>,
+) -> AnalysisSummary {
+    let mut summary = AnalysisSummary {
+        total_groups: groups.len(),
+        ..Default::default()
+    };
+
+    // Each instance is duplicated code. Count its lines one time.
+    let mut seen_ranges: HashSet<(&str, u32, u32)> = HashSet::new();
+    for instance in groups.iter().flat_map(|group| &group.instances) {
+        let range = (
+            instance.file.as_str(),
+            instance.start_line,
+            instance.end_line,
+        );
+        if lines_of_file.contains_key(&instance.file) && seen_ranges.insert(range) {
+            summary.duplicated_lines += instance.lines;
+        }
+    }
+
+    for clone in clones {
+        summary.add_clone_stats(clone);
+    }
+    if !clones.is_empty() {
+        let mut similarities: Vec<f64> = clones.iter().map(|c| c.similarity).collect();
+        summary.avg_similarity = similarities.iter().sum::<f64>() / similarities.len() as f64;
+
+        similarities.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        summary.p50_similarity = percentile(&similarities, 50.0);
+        summary.p95_similarity = percentile(&similarities, 95.0);
+    }
+
+    summary.total_lines = lines_of_file.values().sum();
+    if summary.total_lines > 0 {
+        let ratio = summary.duplicated_lines as f64 / summary.total_lines as f64;
+        summary.duplication_ratio = ratio.min(1.0);
+    }
+    summary.hotspots = compute_hotspots(groups, lines_of_file);
+    summary
+}
+
+/// The files with the most duplicated lines. `lines_of_file` has the files that
+/// count.
+fn compute_hotspots(groups: &[CloneGroup], lines_of_file: &HashMap<String, usize>) -> Vec<Hotspot> {
+    let mut file_stats: HashMap<String, (usize, HashSet<u64>)> = HashMap::new();
+
+    for group in groups {
+        let counted = group.instances.iter();
+        for inst in counted.filter(|inst| lines_of_file.contains_key(&inst.file)) {
+            let entry = file_stats.entry(inst.file.clone()).or_default();
+            entry.0 += inst.lines;
+            entry.1.insert(group.id);
+        }
+    }
+
+    let mut hotspots: Vec<Hotspot> = file_stats
+        .into_iter()
+        .map(|(file, (lines, groups_set))| {
+            let severity = (lines as f64 + 1.0).ln() * (groups_set.len() as f64).sqrt();
+            Hotspot {
+                file,
+                duplicate_lines: lines,
+                clone_group_count: groups_set.len(),
+                severity,
+            }
+        })
+        .collect();
+
+    // The file breaks a tie. Without it, the sequence of equal severities
+    // comes from a hash map and is different in each run.
+    hotspots.sort_by(|a, b| {
+        b.severity
+            .partial_cmp(&a.severity)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.file.cmp(&b.file))
+    });
+
+    if hotspots.len() > 10 {
+        hotspots.truncate(10);
+    }
+
+    hotspots
 }
 
 /// Internal code fragment representation.
@@ -837,6 +754,10 @@ pub struct Analysis {
     pub total_files_scanned: usize,
     pub min_lines: usize,
     pub threshold: f64,
+    /// Each file that the analyzer read, with the number of lines of its
+    /// functions. Only the row filter needs it.
+    #[serde(skip)]
+    pub lines_of_file: HashMap<String, usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -932,154 +853,193 @@ pub struct Hotspot {
 
 // Helper functions
 
-/// Detect programming language from file extension.
-fn detect_language(path: &str) -> &'static str {
-    let path_lower = path.to_lowercase();
-    if path_lower.ends_with(".go") {
-        "go"
-    } else if path_lower.ends_with(".rs") {
-        "rust"
-    } else if path_lower.ends_with(".py") {
-        "python"
-    } else if path_lower.ends_with(".ts") || path_lower.ends_with(".tsx") {
-        "typescript"
-    } else if path_lower.ends_with(".js") || path_lower.ends_with(".jsx") {
-        "javascript"
-    } else if path_lower.ends_with(".c") || path_lower.ends_with(".h") {
-        "c"
-    } else if path_lower.ends_with(".cpp")
-        || path_lower.ends_with(".hpp")
-        || path_lower.ends_with(".cc")
-        || path_lower.ends_with(".cxx")
-    {
-        "cpp"
-    } else if path_lower.ends_with(".java") {
-        "java"
-    } else if path_lower.ends_with(".rb") {
-        "ruby"
-    } else if path_lower.ends_with(".php") {
-        "php"
-    } else {
-        "unknown"
-    }
-}
-
-/// The Rust test code of the file as 0-indexed `[start, end)` line ranges.
-/// `crate::index::test_code` gives the ranges, thus each analyzer has the
-/// same answer.
-fn rust_cfg_test_line_ranges(content: &str) -> Vec<Range<usize>> {
-    let parser = TreeSitterParser::new();
-    let Ok(parsed) = parser.parse(
-        content.as_bytes(),
-        CoreLanguage::Rust,
-        Path::new("<duplicates>"),
-    ) else {
-        return Vec::new();
-    };
-
-    test_ranges_of_tree(
-        parsed.tree.root_node(),
-        content.as_bytes(),
-        CoreLanguage::Rust,
-    )
-    .into_iter()
-    .map(|byte_range| {
-        byte_offset_to_line(content, byte_range.start)..byte_offset_to_line(content, byte_range.end)
-    })
-    .collect()
-}
-
-/// Count newlines before `offset` to get the 0-indexed line number, matching
-/// tree-sitter's own row convention.
-fn byte_offset_to_line(content: &str, offset: usize) -> usize {
-    content.as_bytes()[..offset.min(content.len())]
-        .iter()
-        .filter(|&&b| b == b'\n')
-        .count()
-}
-
-/// Check whether `line` (0-indexed) falls inside any of `ranges`.
-fn line_in_ranges(line: usize, ranges: &[Range<usize>]) -> bool {
-    ranges.iter().any(|r| line >= r.start && line < r.end)
-}
-
-/// Check if a line starts a function definition.
-fn is_function_start(line: &str, lang: &str) -> bool {
-    match lang {
-        "go" => line.starts_with("func ") && line.contains('('),
-        "rust" => line.contains("fn ") && line.contains('('),
-        "python" => line.starts_with("def ") && line.contains('('),
-        "ruby" => line.starts_with("def ") || line.starts_with("def self."),
-        "typescript" | "javascript" => {
-            line.contains("function ")
-                || line.contains("=> {")
-                || (line.contains('(') && line.contains(") {"))
-        }
-        "c" | "cpp" => line.contains('(') && (line.contains(") {") || line.ends_with('{')),
-        "java" | "kotlin" => {
-            (line.contains("void ")
-                || line.contains("int ")
-                || line.contains("String ")
-                || line.contains("fun ")
-                || line.contains("public ")
-                || line.contains("private ")
-                || line.contains("protected "))
-                && line.contains('(')
-        }
-        "php" => line.contains("function ") && line.contains('('),
-        _ => false,
-    }
-}
-
-/// Process a line inside a Ruby function body. Returns true if the function ended.
+/// The functions of a tree that no other function contains, in the order of
+/// the source. Two fragments of a file thus have no lines of code in common.
 ///
-/// Tracks Ruby's block nesting via `end_depth`: block-starting keywords increment
-/// the depth, and `end` decrements it. The function ends when depth reaches zero.
-fn process_ruby_line(trimmed: &str, end_depth: &mut i32) -> bool {
-    const BLOCK_STARTERS: &[&str] = &[
-        "def ", "class ", "module ", "if ", "unless ", "case ", "while ", "until ", "for ",
-        "begin", "do",
-    ];
-
-    let starts_block = BLOCK_STARTERS.iter().any(|starter| {
-        trimmed.starts_with(starter) || trimmed.contains(&format!(" {} ", starter.trim()))
+/// A JavaScript function that the source calls where it defines it is a
+/// module scope. The functions in it are the fragments, or the scope itself
+/// when it has no function.
+fn outermost_functions(root: Node<'_>, language: Language) -> Vec<Node<'_>> {
+    let kinds = get_function_node_types(language);
+    let mut functions: Vec<Node<'_>> = Vec::new();
+    let mut scopes: Vec<Node<'_>> = Vec::new();
+    // The node ids of the functions that a call has as its callee.
+    let mut called: HashSet<usize> = HashSet::new();
+    walk_preorder(root, |node| {
+        if node.kind() == "call_expression" {
+            called.extend(called_function_value(node).map(|function| function.id()));
+        }
+        if !kinds.contains(&node.kind()) || function_body_byte_range(&node).is_none() {
+            return Walk::Children;
+        }
+        if called.contains(&node.id()) {
+            scopes.push(node);
+            return Walk::Children;
+        }
+        functions.push(node);
+        Walk::SkipChildren
     });
-    if starts_block {
-        *end_depth += 1;
-    }
 
-    if trimmed.ends_with(" do") || trimmed.ends_with(" do |") {
-        *end_depth += 1;
+    let starts: Vec<usize> = functions.iter().map(Node::start_byte).collect();
+    let mut covered = 0;
+    for scope in scopes {
+        let next = starts.partition_point(|start| *start < scope.start_byte());
+        let has_function = starts
+            .get(next)
+            .is_some_and(|start| *start < scope.end_byte());
+        if !has_function && scope.start_byte() >= covered {
+            covered = scope.end_byte();
+            functions.push(scope);
+        }
     }
-
-    let is_end = trimmed == "end" || trimmed.starts_with("end ") || trimmed.ends_with(" end");
-    if !is_end {
-        return false;
-    }
-
-    *end_depth -= 1;
-    *end_depth <= 0
+    functions.sort_by_key(Node::start_byte);
+    functions
 }
 
-/// Check if a line is a comment, using language-specific comment prefixes.
-///
-/// The `#` character is only a comment prefix in languages that use it
-/// (Python, Ruby, Bash, PHP). In Rust, `#` starts attributes like
-/// `#[derive(Debug)]` and must not be stripped.
-fn is_comment(line: &str, lang: &str) -> bool {
-    if line.starts_with("//")
-        || line.starts_with("/*")
-        || line.starts_with('*')
-        || line.starts_with("*/")
-    {
-        return true;
+/// The number of macro calls and of blocks in them that the search for Rust
+/// functions goes into. It limits the time for generated code.
+const MAX_MACRO_DEPTH: usize = 8;
+
+/// The place of a function in its file.
+struct FunctionPlace {
+    bytes: Range<usize>,
+    /// The first row and the last row. Rows start at 0.
+    rows: (usize, usize),
+    /// A Rust `#[cfg(test)]` or `#[test]` has the function.
+    is_test: bool,
+}
+
+/// The place in the file where a text starts that omen parses alone.
+#[derive(Clone, Copy)]
+struct Block {
+    byte: usize,
+    row: usize,
+}
+
+impl Block {
+    /// Adds the outermost functions of the tree. `text` is the text of the
+    /// tree. For Rust, the functions in the braces of a macro call are also
+    /// functions of the file, as in `cfg_net! { impl A { fn run() {} } }`.
+    fn functions(
+        self,
+        root: Node<'_>,
+        text: &[u8],
+        language: Language,
+        depth: usize,
+        found: &mut Vec<FunctionPlace>,
+    ) {
+        let is_rust = language == Language::Rust;
+        let test_ranges = if is_rust {
+            test_ranges_of_tree(root, text, language)
+        } else {
+            Vec::new()
+        };
+        let is_test = |byte: usize| test_ranges.iter().any(|range| range.contains(&byte));
+        let functions = outermost_functions(root, language);
+        if is_rust && depth > 0 {
+            for macro_body in macro_bodies(root, &functions) {
+                let first = found.len();
+                self.functions_of_macro(macro_body, text, depth, found);
+                if is_test(macro_body.start_byte()) {
+                    for function in &mut found[first..] {
+                        function.is_test = true;
+                    }
+                }
+            }
+        }
+        found.extend(functions.iter().map(|function| {
+            let bytes = function.byte_range();
+            FunctionPlace {
+                is_test: is_test(bytes.start),
+                bytes: self.byte + bytes.start..self.byte + bytes.end,
+                rows: (
+                    self.row + function.start_position().row,
+                    self.row + function.end_position().row,
+                ),
+            }
+        }));
     }
 
-    if line.starts_with('#') {
-        return matches!(lang, "python" | "ruby" | "bash" | "php");
+    /// Adds the functions in the braces of a macro call. The grammar gives
+    /// only tokens for them, so omen parses the text between the braces. If
+    /// that text is not Rust, as `if #[cfg(unix)] { ... }` in `cfg_if!`, omen
+    /// tries each pair of braces directly in it.
+    fn functions_of_macro(
+        self,
+        body: Node<'_>,
+        text: &[u8],
+        depth: usize,
+        found: &mut Vec<FunctionPlace>,
+    ) {
+        let bytes = body.byte_range();
+        if depth == 0
+            || !(text[bytes.clone()].starts_with(b"{") && text[bytes.clone()].ends_with(b"}"))
+        {
+            return;
+        }
+        let inner = &text[bytes.start + 1..bytes.end - 1];
+        let Ok(parsed) = TreeSitterParser::new().parse(inner, Language::Rust, Path::new("")) else {
+            return;
+        };
+        if !parsed.root_node().has_error() {
+            let block = Block {
+                byte: self.byte + bytes.start + 1,
+                row: self.row + body.start_position().row,
+            };
+            block.functions(parsed.root_node(), inner, Language::Rust, depth - 1, found);
+            return;
+        }
+        let mut cursor = body.walk();
+        for child in body.children(&mut cursor) {
+            if child.kind() == "token_tree" {
+                self.functions_of_macro(child, text, depth - 1, found);
+            }
+        }
     }
+}
 
-    false
+/// The tokens of each Rust macro call that is not in one of the functions,
+/// which are in the order of the source.
+fn macro_bodies<'tree>(root: Node<'tree>, functions: &[Node<'tree>]) -> Vec<Node<'tree>> {
+    let mut functions = functions.iter().peekable();
+    let mut bodies = Vec::new();
+    walk_preorder(root, |node| {
+        let start = node.start_byte();
+        while functions
+            .next_if(|function| function.end_byte() <= start)
+            .is_some()
+        {}
+        if functions
+            .peek()
+            .is_some_and(|function| function.id() == node.id())
+        {
+            return Walk::SkipChildren;
+        }
+        if node.kind() != "macro_invocation" {
+            return Walk::Children;
+        }
+        let mut cursor = node.walk();
+        bodies.extend(
+            node.children(&mut cursor)
+                .find(|child| child.kind() == "token_tree"),
+        );
+        Walk::SkipChildren
+    });
+    bodies
+}
+
+/// The function value that a JavaScript call has as its callee, as
+/// `(function () { ... })()` and `(() => { ... }).call(this)` do.
+fn called_function_value(call: Node<'_>) -> Option<Node<'_>> {
+    let mut callee = call.child_by_field_name("function")?;
+    loop {
+        callee = match callee.kind() {
+            "parenthesized_expression" => callee.named_child(0)?,
+            "member_expression" => callee.child_by_field_name("object")?,
+            "arrow_function" | "function_expression" => return Some(callee),
+            _ => return None,
+        };
+    }
 }
 
 /// Keywords that should not be normalized.
@@ -1249,14 +1209,26 @@ struct CommentSyntax {
     slashes: bool,
     /// `#` to the end of the line.
     hash: bool,
+    /// A `#` starts a comment only at the start of a word, as in Bash, where
+    /// `$#` and `${#name}` are not comments.
+    word_start: bool,
 }
 
 impl CommentSyntax {
-    fn of(lang: &str) -> Self {
+    /// The syntax of a file without a language.
+    const SLASHES: Self = Self {
+        slashes: true,
+        hash: false,
+        word_start: false,
+    };
+
+    fn of(language: Language) -> Self {
+        use Language::{Bash, Php, Python, Ruby};
         Self {
             // Python `//` is floor division.
-            slashes: !matches!(lang, "python" | "ruby" | "bash"),
-            hash: matches!(lang, "python" | "ruby" | "bash" | "php"),
+            slashes: !matches!(language, Python | Ruby | Bash),
+            hash: matches!(language, Python | Ruby | Bash | Php),
+            word_start: language == Bash,
         }
     }
 
@@ -1268,6 +1240,9 @@ impl CommentSyntax {
             // the escaped `/` next to the closing `/`.
             '/' => self.slashes && previous != Some('\\') && matches!(next, Some('/' | '*')),
             // PHP `#[...]` is an attribute.
+            '#' if self.word_start => {
+                self.hash && previous.is_none_or(|c| c.is_whitespace() || ";&|()".contains(c))
+            }
             '#' => self.hash && next != Some('['),
             _ => false,
         }
@@ -1655,7 +1630,10 @@ mod tests {
     fn test_strict_comparison_operators_are_operators() {
         let config = Config::default();
         let tokens = |code: &str| {
-            normalize_tokens_fresh(&tokenize(code, CommentSyntax::of("javascript")), &config)
+            normalize_tokens_fresh(
+                &tokenize(code, CommentSyntax::of(Language::JavaScript)),
+                &config,
+            )
         };
         assert_ne!(
             tokens("if (a === b) { f(); }"),
@@ -1667,7 +1645,7 @@ mod tests {
     /// The tokens do not depend on the spaces around a minus sign.
     #[test]
     fn test_minus_tokens_do_not_depend_on_spaces() {
-        let tokens = |code: &str| tokenize(code, CommentSyntax::of("go"));
+        let tokens = |code: &str| tokenize(code, CommentSyntax::of(Language::Go));
         assert_eq!(tokens("return x-1"), tokens("return x - 1"));
         assert_eq!(tokens("y := -1"), tokens("y := - 1"));
     }
@@ -1900,7 +1878,7 @@ mod tests {
 
     #[test]
     fn test_tokenize() {
-        let tokens = tokenize("func main() { x := 42 }", CommentSyntax::of("go"));
+        let tokens = tokenize("func main() { x := 42 }", CommentSyntax::of(Language::Go));
         assert!(tokens.contains(&"func".to_string()));
         assert!(tokens.contains(&"main".to_string()));
         assert!(tokens.contains(&"42".to_string()));
@@ -1910,7 +1888,7 @@ mod tests {
 
     #[test]
     fn test_tokenize_with_strings() {
-        let tokens = tokenize(r#"x := "hello world""#, CommentSyntax::of("go"));
+        let tokens = tokenize(r#"x := "hello world""#, CommentSyntax::of(Language::Go));
         assert!(tokens.contains(&"x".to_string()));
         assert!(tokens.contains(&r#""hello world""#.to_string()));
     }
@@ -1942,17 +1920,6 @@ mod tests {
         assert!(is_operator_or_delimiter("("));
         assert!(is_operator_or_delimiter("}"));
         assert!(!is_operator_or_delimiter("func"));
-    }
-
-    #[test]
-    fn test_detect_language() {
-        assert_eq!(detect_language("main.go"), "go");
-        assert_eq!(detect_language("lib.rs"), "rust");
-        assert_eq!(detect_language("app.py"), "python");
-        assert_eq!(detect_language("app.ts"), "typescript");
-        assert_eq!(detect_language("app.js"), "javascript");
-        assert_eq!(detect_language("app.rb"), "ruby");
-        assert_eq!(detect_language("unknown.xyz"), "unknown");
     }
 
     #[test]
@@ -2012,13 +1979,13 @@ mod tests {
     }
 
     #[test]
-    fn test_normalize_code() {
-        let analyzer = Analyzer::new();
+    fn test_tokens_have_no_comment() {
         let code = "  func main() {\n    // comment\n    x := 1\n  }";
-        let lines: Vec<&str> = code.lines().collect();
-        let normalized = analyzer.normalize_code(&lines, "go");
-        assert!(!normalized.contains("// comment"));
-        assert!(normalized.contains("func main()"));
+        let tokens = tokenize(code, CommentSyntax::of(Language::Go));
+        assert_eq!(
+            tokens,
+            ["func", "main", "(", ")", "{", "x", ":", "=", "1", "}"]
+        );
     }
 
     #[test]
@@ -2040,34 +2007,6 @@ mod tests {
         assert_eq!(normalized[1], "VAR_1");
         assert_eq!(normalized[2], "VAR_0"); // Same as first
         assert_eq!(normalized[3], "VAR_0"); // Same as first
-    }
-
-    #[test]
-    fn test_is_function_start_go() {
-        assert!(is_function_start("func main() {", "go"));
-        assert!(is_function_start("func (s *Server) Start()", "go"));
-        assert!(!is_function_start("var x = 1", "go"));
-    }
-
-    #[test]
-    fn test_is_function_start_rust() {
-        assert!(is_function_start("fn main() {", "rust"));
-        assert!(is_function_start("pub fn analyze(&self) {", "rust"));
-        assert!(!is_function_start("let x = 1", "rust"));
-    }
-
-    #[test]
-    fn test_is_function_start_python() {
-        assert!(is_function_start("def my_func():", "python"));
-        assert!(is_function_start("def __init__(self):", "python"));
-        assert!(!is_function_start("class MyClass:", "python"));
-    }
-
-    #[test]
-    fn test_is_function_start_ruby() {
-        assert!(is_function_start("def my_method", "ruby"));
-        assert!(is_function_start("def self.class_method", "ruby"));
-        assert!(!is_function_start("class MyClass", "ruby"));
     }
 
     /// Test Ruby fragment extraction works correctly.
@@ -2218,10 +2157,307 @@ end
     }
 
     #[test]
-    fn test_is_function_start_javascript() {
-        assert!(is_function_start("function hello() {", "javascript"));
-        assert!(is_function_start("const x = () => {", "javascript"));
-        assert!(!is_function_start("const x = 1", "javascript"));
+    fn test_outermost_functions_of_each_form() {
+        type Case<'a> = (&'a str, &'a str, &'a [(usize, usize)]);
+        let cases: &[Case<'_>] = &[
+            (
+                "a.go",
+                "package p\nfunc main() {\n}\nfunc (s *Server) Start() {\n}\nvar x = 1\n",
+                &[(2, 3), (4, 5)],
+            ),
+            (
+                "a.rs",
+                "fn main() {\n}\nimpl S {\n    pub fn analyze(&self) {\n    }\n}\nconst X: u8 = 1;\n",
+                &[(1, 2), (4, 5)],
+            ),
+            (
+                "a.py",
+                "def my_func():\n    pass\nclass MyClass:\n    def __init__(self):\n        pass\n",
+                &[(1, 2), (4, 5)],
+            ),
+            (
+                "a.rb",
+                "def my_method\n  1\nend\nclass MyClass\n  def self.class_method\n    2\n  end\nend\n",
+                &[(1, 3), (5, 7)],
+            ),
+            (
+                "a.js",
+                "function hello() {\n}\nconst x = () => {\n  const y = () => {\n  };\n};\nconst z = 1;\n",
+                &[(1, 2), (3, 6)],
+            ),
+            (
+                "scope.js",
+                "(function () {\n  function a() {\n  }\n  function b() {\n  }\n})();\n(() => {\n  run();\n}).call(this);\n",
+                &[(2, 3), (4, 5), (7, 9)],
+            ),
+            (
+                "A.java",
+                "interface A {\n  void none(int a);\n}\nrecord R(int a) {\n  R {\n  }\n  R(long b) {\n  }\n}\n",
+                &[(5, 6), (7, 8)],
+            ),
+            (
+                "A.cs",
+                "void Top() {\n}\nclass A {\n  A() {\n  }\n  ~A() {\n  }\n  public static A operator +(A a, A b) {\n    return a;\n  }\n}\n",
+                &[(1, 2), (4, 5), (6, 7), (8, 10)],
+            ),
+        ];
+        for (name, code, expected) in cases {
+            let language = Language::detect(Path::new(name)).unwrap();
+            let parsed = TreeSitterParser::new()
+                .parse(code.as_bytes(), language, Path::new(name))
+                .unwrap();
+            let lines: Vec<(usize, usize)> = outermost_functions(parsed.root_node(), language)
+                .iter()
+                .map(|node| (node.start_position().row + 1, node.end_position().row + 1))
+                .collect();
+            assert_eq!(&lines, expected, "{name}");
+        }
+    }
+
+    /// One function that two files have, for each language. The signature has
+    /// more than one line where the language permits it, the function is in a
+    /// type where the language has types, and a short function is before it.
+    #[test]
+    fn test_a_copied_function_is_a_clone_in_each_language() {
+        const BODY: &str = "    int sum = 0;\n    for (int i = 0; i < limit; i++) {\n      if (i > factor) {\n        sum += i * factor;\n      } else {\n        sum -= i;\n      }\n    }\n    return sum;\n  }\n";
+        const JS_BODY: &str = "    let sum = 0;\n    for (let i = 0; i < limit; i++) {\n      if (i > factor) {\n        sum += i * factor;\n      } else {\n        sum -= i;\n      }\n    }\n    return sum;\n  }\n";
+        const PHP_BODY: &str = "    $sum = 0;\n    for ($i = 0; $i < $limit; $i++) {\n      if ($i > $factor) {\n        $sum += $i * $factor;\n      } else {\n        $sum -= $i;\n      }\n    }\n    return $sum;\n  }\n";
+        let go = "func scale(\n\tlimit int,\n\tfactor int,\n) int {\n\tsum := 0\n\tfor i := 0; i < limit; i++ {\n\t\tif i > factor {\n\t\t\tsum += i * factor\n\t\t} else {\n\t\t\tsum -= i\n\t\t}\n\t}\n\treturn sum\n}\n";
+        let rust = "    fn scale(\n        limit: i32,\n        factor: i32,\n    ) -> i32 {\n        let mut sum = 0;\n        for i in 0..limit {\n            if i > factor {\n                sum += i * factor;\n            } else {\n                sum -= i;\n            }\n        }\n        sum\n    }\n";
+        let python = "    def scale(\n        self,\n        limit,\n        factor,\n    ):\n        total = 0\n        for i in range(limit):\n            if i > factor:\n                total += i * factor\n            else:\n                total -= i\n        return total\n";
+        let ruby = "  def scale(\n    limit,\n    factor\n  )\n    sum = 0\n    limit.times do |i|\n      if i > factor\n        sum += i * factor\n      else\n        sum -= i\n      end\n    end\n    sum\n  end\n";
+        let bash = "scale() {\n  local sum=0 count=$#\n  for i in \"$@\"; do\n    if [ \"$i\" -gt \"$count\" ]; then\n      sum=$((sum + i * count))\n    else\n      sum=$((sum - i))\n    fi\n  done\n  echo \"$sum\"\n}\n";
+        let c = format!("int scale(\n    int limit,\n    int factor) {{\n{BODY}");
+        let method = format!("  public int scale(\n      int limit,\n      int factor) {{\n{BODY}");
+        let js = format!("  scale(\n    limit,\n    factor,\n  ) {{\n{JS_BODY}");
+        let ts =
+            format!("  scale(\n    limit: number,\n    factor: number,\n  ): number {{\n{JS_BODY}");
+        let php = format!(
+            "  public function scale(\n    int $limit,\n    int $factor\n  ): int {{\n{PHP_BODY}"
+        );
+        // The extensions, the function, the text of the file before the
+        // function, and the text after it. `N` is different in the two files.
+        type Case<'a> = (&'a [&'a str], &'a str, &'a str, &'a str);
+        let cases: &[Case<'_>] = &[
+            (
+                &["go"],
+                go,
+                "package main\n\nfunc oneN() int { return 1 }\n\n",
+                "",
+            ),
+            (
+                &["rs"],
+                rust,
+                "struct TypeN;\nimpl TypeN {\n    fn oneN() -> i32 { 1 }\n\n",
+                "}\n",
+            ),
+            (
+                &["py", "pyi"],
+                python,
+                "class TypeN:\n    def one(self): return 1\n\n",
+                "",
+            ),
+            (
+                &["rb", "rake"],
+                ruby,
+                "class TypeN\n  def one = 1\n\n",
+                "end\n",
+            ),
+            (
+                &["sh", "bash"],
+                bash,
+                "oneN() { echo 1; }\n\n",
+                "\nscale N\n",
+            ),
+            (
+                &["c", "h"],
+                &c,
+                "static int oneN(void) { return 1; }\n\n",
+                "",
+            ),
+            (
+                &["cpp", "cc", "cxx", "hpp", "hh", "hxx"],
+                &method.replace("public ", ""),
+                "class TypeN {\n  int one() { return 1; }\n\n",
+                "};\n",
+            ),
+            (
+                &["java"],
+                &method,
+                "class TypeN {\n  char one() { return 'a'; }\n\n",
+                "}\n",
+            ),
+            (
+                &["cs"],
+                &method,
+                "class TypeN {\n  int One() { return 1; }\n\n",
+                "}\n",
+            ),
+            (
+                &["js", "mjs", "cjs", "jsx"],
+                &js,
+                "class TypeN {\n  one() { return 1; }\n\n",
+                "}\n",
+            ),
+            (
+                &["ts", "mts", "cts", "tsx"],
+                &ts,
+                "class TypeN {\n  one(): number { return 1; }\n\n",
+                "}\n",
+            ),
+            (
+                &["php"],
+                &php,
+                "<?php\nclass TypeN {\n  function one() { return 1; }\n\n",
+                "}\n",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (extensions, function, before, after) in cases {
+            for extension in *extensions {
+                let file = |number: &str| {
+                    let (before, after) = (before.replace('N', number), after.replace('N', number));
+                    format!("{before}{function}{after}")
+                };
+                let analysis = analyze_with(
+                    Config {
+                        min_tokens: 30,
+                        similarity_threshold: 0.9,
+                        ..Config::default()
+                    },
+                    &[
+                        (&format!("a.{extension}"), &file("1")),
+                        (&format!("b.{extension}"), &file("22")),
+                    ],
+                );
+                let first = before.lines().count() as u32 + 1;
+                let last = first + function.lines().count() as u32 - 1;
+                let found: Vec<_> = analysis
+                    .clones
+                    .iter()
+                    .map(|c| (c.clone_type, c.start_line_a, c.end_line_a, c.end_line_b))
+                    .collect();
+                if found != [(CloneType::Type1, first, last, last)] {
+                    failures.push(format!("{extension}: {found:?}, expected {first}-{last}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// A statement that starts with `*` is code, and the lines of a block
+    /// comment are not.
+    #[test]
+    fn test_a_pointer_store_is_not_a_comment() {
+        let original = "int store(int *p, int n) {\n  int sum = 0;\n  while (n > 0) {\n    sum += n;\n    n--;\n  }\n  *p = sum;\n  return n + 1;\n}\n";
+        let removed = original.replace("  *p = sum;\n", "");
+        let analysis = analyze_sources(&[("a.c", original), ("b.c", &removed)]);
+        assert_eq!(only_clone(&analysis).clone_type, CloneType::Type3);
+        let commented = original.replace("  *p", "  /* first\n     second\n   * third */\n  *p");
+        let analysis = analyze_sources(&[("a.c", original), ("b.c", &commented)]);
+        assert_eq!(only_clone(&analysis).clone_type, CloneType::Type1);
+    }
+
+    /// Two copies of a file whose functions are all small are a clone of the
+    /// whole file. A file with a large function has no such fragment.
+    #[test]
+    fn test_a_file_of_small_functions_is_one_fragment() {
+        let small = "int one(void) { return 1; }\nint two(void) { return 2; }\nint three(void) { return 3; }\n";
+        let analyzer = Analyzer::new().with_min_tokens(20);
+        let lines = |code: &str| {
+            let fragments = analyzer.extract_fragments("a.c", code.as_bytes());
+            fragments
+                .iter()
+                .map(|fragment| (fragment.start_line, fragment.end_line))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(lines(small), [(1, 3)]);
+        let large = "int four(int a, int b) {\n  return a * b + a * a + b * b;\n}\n";
+        assert_eq!(lines(&format!("{small}{large}")), [(4, 6)]);
+    }
+
+    /// The grammar gives only tokens for the body of a macro call.
+    #[test]
+    fn test_functions_in_a_rust_macro_call_are_fragments() {
+        let run = |name: &str| {
+            let statements: String = (0..8)
+                .map(|n| format!("        let v{n} = input * {n} + 1;\n"))
+                .collect();
+            format!(
+                "    pub fn {name}(&self, input: u32) -> u32 {{\n{statements}        v0\n    }}\n"
+            )
+        };
+        let (one, two) = (run("one"), run("two"));
+        let lines = |code: &str| {
+            Analyzer::new()
+                .with_min_tokens(20)
+                .extract_fragments("a.rs", code.as_bytes())
+                .iter()
+                .map(|fragment| (fragment.start_line, fragment.end_line))
+                .collect::<Vec<_>>()
+        };
+        for (code, expected) in [
+            // One macro call, and one in an `impl` block after a function.
+            (
+                format!("cfg_net! {{\nimpl A {{\n{one}}}\n}}\nimpl B {{\n{two}cfg_rt! {{\n{one}}}\n}}\n"),
+                vec![(3, 13), (17, 27), (29, 39)],
+            ),
+            // A macro call in a macro call, with text before the first line.
+            (
+                format!("cfg_a! {{ cfg_b! {{ struct \u{e9}; impl A {{\n{one}}} }}\n{two}}}\n"),
+                vec![(2, 12), (14, 24)],
+            ),
+            // The body of `cfg_if!` is not Rust, and each block in it is.
+            (
+                format!("cfg_if::cfg_if! {{\n  if #[cfg(unix)] {{\n{one}  }} else {{\n{two}  }}\n}}\n"),
+                vec![(3, 13), (15, 25)],
+            ),
+            // A macro in a function is a part of the function.
+            (
+                format!("fn main() {{\n  cfg_net! {{\n{one}  }}\n}}\n"),
+                vec![(1, 15)],
+            ),
+            // The test code in a macro call and around it is excluded.
+            (
+                format!("cfg_test! {{\n#[cfg(test)]\nmod tests {{\n{one}}}\n}}\n#[cfg(test)]\nmod more {{\ncfg_net! {{\n{two}}}\n}}\n"),
+                vec![],
+            ),
+        ] {
+            assert_eq!(lines(&code), expected, "{code}");
+        }
+        // Text that is not Rust, and calls nested deeper than the limit.
+        let deep = format!("{}{one}{}", "a! { ".repeat(2_000), "}".repeat(2_000));
+        for code in ["html! { <p>{ \"a\" }</p> }\n", "a! { b }\n", &deep] {
+            let last = code.lines().count() as u32;
+            assert!(
+                lines(code).iter().all(|place| *place == (1, last)),
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_a_function_in_a_rust_macro_call_is_a_clone() {
+        let run = "cfg_net! {\nimpl A {\n    pub fn run(&self, input: u32) -> u32 {\n        let first = input * 2 + 1;\n        let second = first * input - 3;\n        let third = second + first * input;\n        first + second + third\n    }\n}\n}\n";
+        let other = |size: usize| {
+            let calls: String = (0..size)
+                .map(|n| format!("    call_{n}(\"{n}\");\n"))
+                .collect();
+            format!("fn other() {{\n{calls}}}\n{run}")
+        };
+        let analysis = analyze_sources(&[("a.rs", &other(20)), ("b.rs", &format!("{run}fn b(x: [u8; 4]) -> bool {{\n    match x {{ [a, .., b] if a > b || b == 0 => true, [_, c, ..] => c < 9, _ => loop {{ break false }} }}\n}}\n"))]);
+        let clones: Vec<_> = analysis
+            .clones
+            .iter()
+            .map(|clone| {
+                (
+                    (clone.start_line_a, clone.end_line_a),
+                    (clone.start_line_b, clone.end_line_b),
+                    clone.similarity,
+                )
+            })
+            .collect();
+        assert_eq!(clones, [((25, 30), (3, 8), 1.0)]);
     }
 
     /// Test from Go: exact clones should be detected
@@ -2362,18 +2598,25 @@ func funcB() string {
         assert!(cfg.exclude_tests, "exclude_tests should default to true");
     }
 
+    /// The tokenizer reads the text as a comment and gives no token of it.
+    fn is_comment(text: &str, language: Language) -> bool {
+        !tokenize(text, CommentSyntax::of(language))
+            .iter()
+            .any(|token| token.starts_with(|c: char| c.is_alphanumeric() || c == '#'))
+    }
+
     #[test]
     fn test_rust_attribute_not_treated_as_comment() {
         assert!(
-            !is_comment("#[derive(Debug)]", "rust"),
+            !is_comment("#[derive(Debug)]", Language::Rust),
             "Rust #[derive(Debug)] should not be treated as a comment"
         );
         assert!(
-            !is_comment("#![allow(unused)]", "rust"),
+            !is_comment("#![allow(unused)]", Language::Rust),
             "Rust #![allow(unused)] should not be treated as a comment"
         );
         assert!(
-            !is_comment("#[cfg(test)]", "rust"),
+            !is_comment("#[cfg(test)]", Language::Rust),
             "Rust #[cfg(test)] should not be treated as a comment"
         );
     }
@@ -2381,11 +2624,11 @@ func funcB() string {
     #[test]
     fn test_python_hash_treated_as_comment() {
         assert!(
-            is_comment("# TODO: fix this", "python"),
+            is_comment("# TODO: fix this", Language::Python),
             "Python # TODO should be treated as a comment"
         );
         assert!(
-            is_comment("# a regular comment", "python"),
+            is_comment("# a regular comment", Language::Python),
             "Python # comment should be treated as a comment"
         );
     }
@@ -2393,11 +2636,11 @@ func funcB() string {
     #[test]
     fn test_go_slash_comment_treated_as_comment() {
         assert!(
-            is_comment("// this is a comment", "go"),
+            is_comment("// this is a comment", Language::Go),
             "Go // comment should be treated as a comment"
         );
         assert!(
-            !is_comment("#include <stdio.h>", "go"),
+            !is_comment("#include <stdio.h>", Language::Go),
             "# should not be a comment in Go"
         );
     }
@@ -2405,22 +2648,26 @@ func funcB() string {
     #[test]
     fn test_is_comment_language_specific() {
         // Hash is a comment in Ruby and Bash
-        assert!(is_comment("# comment", "ruby"));
-        assert!(is_comment("# comment", "bash"));
-        assert!(is_comment("# comment", "php"));
+        assert!(is_comment("# comment", Language::Ruby));
+        assert!(is_comment("# comment", Language::Bash));
+        assert!(is_comment("# comment", Language::Php));
 
         // Hash is NOT a comment in C-family or Rust
-        assert!(!is_comment("#include <stdio.h>", "c"));
-        assert!(!is_comment("#include <vector>", "cpp"));
-        assert!(!is_comment("#[derive(Clone)]", "rust"));
-        assert!(!is_comment("# not a comment", "java"));
-        assert!(!is_comment("# not a comment", "typescript"));
-        assert!(!is_comment("# not a comment", "javascript"));
+        assert!(!is_comment("#include <stdio.h>", Language::C));
+        assert!(!is_comment("#include <vector>", Language::Cpp));
+        assert!(!is_comment("#[derive(Clone)]", Language::Rust));
+        assert!(!is_comment("# not a comment", Language::Java));
+        assert!(!is_comment("# not a comment", Language::TypeScript));
+        assert!(!is_comment("# not a comment", Language::JavaScript));
 
-        // Double-slash is a comment everywhere
-        assert!(is_comment("// comment", "rust"));
-        assert!(is_comment("// comment", "c"));
-        assert!(is_comment("// comment", "python"));
+        // Double-slash is a comment in the C family. In Python it is an operator.
+        assert!(is_comment("// comment", Language::Rust));
+        assert!(is_comment("// comment", Language::C));
+        assert!(!is_comment("// comment", Language::Python));
+
+        // In Bash, `#` starts a comment only at the start of a word
+        assert!(!is_comment("$#", Language::Bash));
+        assert!(!is_comment("${#names[@]}", Language::Bash));
     }
 
     /// A fragment inside `#[cfg(test)] mod tests { ... }` must be excluded

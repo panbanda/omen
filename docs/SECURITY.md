@@ -31,7 +31,9 @@ The MCP tool `security` has the same sections and filters. The tools `symbol` an
 these results has the fields `guards_complete` and `guards_unknown_reason`. The summary
 has the number of the entry points with a guard list that is not complete, and the
 number for each reason. The SARIF output has the two numbers in the properties of the
-run.
+run. The rule id of a sink is `omen.security.<category>`, for example
+`omen.security.command_execution`. The SARIF output has only the rules of the
+categories that occur.
 
 ## Sink categories
 
@@ -49,7 +51,10 @@ run.
 | unsafe_html_output | 79 | `template.HTML(text)` |
 
 A sink has a basis: `imported_symbol` (an import binds the callee), `builtin` (the
-language gives the name), or `name_only` (only the name is evidence). A sink in test
+language gives the name), or `name_only` (only the name is evidence). A wildcard import of an
+external package, as `from os import *`, can bind the callee. When the package is a package of
+the sink, the basis is `imported_symbol`. Otherwise the sink keeps the basis that it has without
+the import. A sink in test
 code has the flag `in_test`. The rule for test code is in `docs/TEST_CODE.md`: it
 uses the syntax and the path of the file. A sink in a Go file with the standard header of generated
 code has the flag `in_generated`. The header is a line that matches
@@ -127,16 +132,29 @@ In Node and Python, a call that starts a program is a command sink only when a s
 the command. These are the forms:
 
 - Node `exec` and `execSync`.
-- Node `spawn`, `spawnSync`, `execFile`, and `execFileSync` with `shell: true`.
+- Node `spawn`, `spawnSync`, `execFile`, and `execFileSync` with `shell: true`, or with the
+  name of a shell, as `shell: "/bin/bash"`. Node does not accept a number for this option.
 - The same Node functions with a shell and the option `-c`, as in
   `spawn("sh", ["-c", command])`. The shells are `sh`, `bash`, `zsh`, `dash`, and `ksh`,
   with or without a directory.
-- Python `subprocess` with `shell=True`, or with a list such as `["sh", "-c", command]`.
+- Python `subprocess` with a literal for `shell` that counts as true, as `shell=True` or
+  `shell=1`, or with a list such as `["sh", "-c", command]`.
 
-A call that starts a program without a shell, as `execFile(program, args)`, is not a sink.
+A call that starts a program without a shell, as `execFile(program, args)`, is not a sink. A
+value of `shell` that is not a literal, as `shell=use_shell`, is not a proof of a shell, and gives
+no sink.
 Node `fork` is not a sink: it runs a module of Node, not a command of a shell. A name that a
 `const` declaration binds to `promisify(exec)` of `util` is the function `exec`. Thus a call of
 the name is a sink when a call of `exec` is.
+
+In Ruby and PHP, a string between backticks is a command that a shell runs, and also `%x(...)` in
+Ruby. Such a string is a sink with the callee `%x` in Ruby and `shell_exec` in PHP. It has
+`constant_argument: true` when it has no interpolation or only literals in it. A Ruby heredoc
+with an identifier between backticks, as `` <<`SH` ``, is a gap: it gives no sink.
+
+For the `curl` command in Bash, the option `--insecure` and the option `k` turn the check off,
+also when `k` is in a group of short options, as in `curl -sSk`. A short option with a value takes
+the rest of its group or the next argument. Thus `-ok` writes to the file `k` and is not a sink.
 
 In Node, `new Script(code)` and `compileFunction(code)` of the module `vm` are sinks of the
 category `code_evaluation`. The construction compiles the code, thus the methods that run
@@ -200,7 +218,11 @@ experimental = false           # include the experimental categories
 ```
 
 The gate (`--gate`) compares the branch with its base and counts the sinks that the
-change adds. You can add sinks and entry points for your own wrappers and
+change adds. The filters `--changed-since`, `--glob`, `--exclude`, and
+`--exclude-tests` select the rows of the report. They do not change the gate, thus a
+filter never lets a new sink pass. When the branch changes only source files that omen
+cannot read, the gate fails, because it measured nothing. `omen diff --gate` counts the same sinks with the same keys, but not a
+sink in a function that only moved. You can add sinks and entry points for your own wrappers and
 frameworks with `[[security.sinks]]` and `[[security.entry_points]]`. See
 `omen.example.toml`.
 
@@ -316,7 +338,7 @@ Do not conclude that an entry point is not authenticated when `guards_complete` 
 | `conditional_callback` | Rails | A callback for the action has `if:` or `unless:`, or it is in a branch that omen cannot evaluate. |
 | `around_callback` | Rails | A class of the chain has an `around_action` callback. Omen reads only the `before_action` callbacks. |
 | `imported_router` | FastAPI | An import binds the router of the route, or the router that includes it. |
-| `unresolved_router` | FastAPI, Go router types | FastAPI: the router is not one name with one assignment of a `FastAPI` call or an `APIRouter` call. Go: a part of the path is not known. The path starts with `<unresolved>`. |
+| `unresolved_router` | FastAPI, chi, echo, gin, gorilla/mux, Go router types | FastAPI: the router is not one name with one assignment of a `FastAPI` call or an `APIRouter` call. Go: a part of the path is not known, as for a function that makes a router and that omen cannot place. The path starts with `<unresolved>`. |
 | `included_elsewhere` | FastAPI | The file does not include the `APIRouter` in an application. A different file can include it with more dependencies. |
 | `unreadable_include` | FastAPI | The file includes the router two times, in a condition, after the route, or in a loop of routers. |
 | `unreadable_dependency` | FastAPI | A dependency is not a name, or the `dependencies` value is not a literal list. Or the file uses the `dependencies` attribute of an object, as `router.dependencies.clear()`, which can change the dependencies that a later route gets. |
@@ -411,8 +433,22 @@ the `defer`), for the summary of a factory, and for the code that the code after
 reaches (see the next paragraph). For a Go router type, each layer after such a `defer` is
 conditional in the same way.
 
-The code after the `defer` is the rest of its function body, with each function literal and each
-later `defer` in it: Go runs a later `defer` first, and the earlier `defer` can recover its
+A function literal that is a handler runs when the server handles a request, and not while the
+code sets up the routes. Thus a `defer` in such a literal, and the names in it, do not make a guard
+conditional. A function literal is a handler when both of these are true:
+
+- Its parameters are the parameters of a handler: `(http.ResponseWriter, *http.Request)`,
+  `(*gin.Context)`, or `(echo.Context) error`.
+- It is an argument of a method that takes a handler, as `Get`, `HandleFunc`, `NotFound`, or
+  `NoRoute`, or of a conversion, as `http.HandlerFunc(literal)`. A conversion that the code calls
+  at once, as `http.HandlerFunc(literal).ServeHTTP(w, r)`, does not count.
+
+The literal of `Route` or `Group` of chi has the parameter `chi.Router`, and chi calls it during
+the setup, so the rule of the `defer` applies to it. In a handler literal, a `defer` that can recover
+makes the guards conditional that the same literal adds after it.
+
+The code after the `defer` is the rest of its function body, with each other function literal and
+each later `defer` in it: Go runs a later `defer` first, and the earlier `defer` can recover its
 panic. The code of a `go` statement is not, because it runs in another goroutine. The reached
 code also has each function, method, and package variable of the file that reached code names,
 at any place: in a call, as a function value (`f := inner`), as an argument (`each(inner)`), in
@@ -1062,21 +1098,47 @@ index, and the other commands, do not know the symbol.
   kind. A call of a method that serves the router is not. A call that registers a route
   or makes a group on the result adds routes to the router of the factory. When the
   factory has one call, and the call is in the file of the factory, the routes of the
-  factory come first. The routes of the caller follow, and the rules of the framework for
-  the same key apply to them all. When the factory has more than one call, or a call in
-  another file registers a route, omen cannot order the routes. Then the factory and the
-  callers give no entry for them. A factory without routes of its own gives the entries of
-  the caller. This rule holds only when the factory returns the router of the framework.
-- These factories give no entry, and omen does not mark the loss:
-  - A factory whose result a call mounts, as `root.Mount("/api", newAPI())`, also through a
-    variable. Its routes give no entry (issue #646).
-  - A chi factory that returns the result of `Route`, as `return r.Route("/sub", fn)`. The
-    routes of the callback and the routes that a caller registers on the result give no entry
-    (issue #651).
-  - A chain of nested factories at the depth limit of the walk, 1000 levels of evaluation.
-    Each factory of the chain uses one level. A chain of 999 factories still gives the entry,
-    and a chain of 1000 is the first that loses it.
-    The registration on the result gives no entry (issue #652).
+  factory come first. The routes of the caller follow. When the factory has more than one
+  call, or a call in another file registers a route, omen cannot order the routes. Then the
+  routes of the factory are unresolved. The routes that a caller registers on the result
+  are unresolved too, but not when that caller mounts the result at a place that omen
+  knows: these routes have the path of the mount and the guards of the factory. A factory
+  without routes of its own gives the entries of the caller. This rule holds only when the
+  factory returns the router of the framework.
+- The one caller of a factory can register a key of the factory again. The key is the method
+  and the path, without the names of the parameters. The factory has one use in the
+  repository. Then each framework has its own rule:
+  - chi and echo keep the last registration. The route of the caller replaces the route of
+    the factory when it has all methods of that route, and when it runs whenever the call of
+    the factory runs. If the route of the caller is in a condition, a loop, or a function
+    literal, or after a statement that can leave the function, the two routes stay.
+  - gorilla/mux gives a request to the first route that matches. The route of the caller
+    gives no entry when a route of the factory has the same path and all its methods, and
+    runs whenever the factory runs. If the route of the factory has a matcher, as `Headers`,
+    or is in a condition, the two routes stay.
+  - gin panics on a second registration, so the two routes stay.
+  - The routes below a chi `Mount` of the factory stay when the caller registers the exact
+    pattern of the mount. chi still sends the longer paths to the mounted router.
+- A chi `Mount` can attach the result of a factory, as `root.Mount("/api", newAPI())`, also
+  through a local variable. The routes of the factory have the path of the mount, as
+  `/api/users`, and the guards of the routers above, when all of these are true:
+  - The factory has one use in the repository, and it is that call, in the file of the factory.
+  - The factory returns a router that it made with a constructor, and not a group.
+  - Omen knows the prefix and the router that mounts it, and can read each registration on
+    that router.
+- A route that omen cannot place is unresolved: the entry has a path that starts with
+  `<unresolved>`, as `<unresolved>/users`, and guards that are not complete, with the reason
+  `unresolved_router`. The rest of the path and the guards are the ones that omen knows. This
+  holds for:
+  - the routes of a factory with a use of the second or the third kind, unless the rule for
+    `Mount` gives the path;
+  - the routes of a chi sub-router that a function returns, as `return r.Route("/sub", fn)`, and
+    the routes that a caller registers on the result. chi returns only the sub-router. It
+    does not know the prefix `/sub`, so the path of its routes depends on the caller. The
+    guards of the parent `r` do not run.
+- A chain of factories can have any length, as `f0` that returns the result of `f1`. Omen reads
+  1000 factories one inside the other. For a longer chain, it first reads the last factory of
+  the chain, then the factories before it. The result is the same.
 - A factory can return a literal that holds a router, as `&Server{Mux: router}`. The
   type of the literal can define a method that hides a method of the router. Thus each
   use of the result that is not serving is a use of the second kind.
@@ -1093,14 +1155,14 @@ index, and the other commands, do not know the symbol.
 - A value of a type that is not a type of the framework is not a router. This holds for a
   struct that embeds or holds a router or a multiplexer. A wrapper type can define a
   method with the name of a method of the framework, or the method `ServeHTTP`. Then its
-  values are not routers, and the routes of its factory give no entry, also when a call
+  values are not routers, and the routes of its factory are unresolved, also when a call
   serves the result as the root. Omen compares the name of the type without a pointer,
   a package, and type arguments, so `Server[int]` and `Server[T]` are the type `Server`.
   Omen follows a type alias, as in `type Alias = Server`, and a chain of aliases, to the
   base type. A type has the key of its package, which is a directory, and its name. An
-  alias and its base type are in the same package. A key that two declarations have gives
-  no entry. An alias to a type of another package, or to a type that is not a name, gives
-  no entry when a factory uses it as a wrapper. A cycle of aliases gives no entry too.
+  alias and its base type are in the same package. The routes of the factory are unresolved
+  when two declarations have the key, when the alias is to a type of another package or to a
+  type that is not a name, and when the aliases are a cycle.
 - A branch that never runs gives no entry. This holds for the body of `if false`, the
   `else` branch of `if true`, and the body of `for false`. This holds for the routes of
   `net/http` too. A route under another condition or another loop keeps its entry.
@@ -1216,11 +1278,12 @@ index, and the other commands, do not know the symbol.
 - Any mention of the name of a factory that is not a call is a use of the third kind. A
   function value, a method value, and an argument that is a function are examples. A
   mention of another function with the same name also counts.
-- If one use is of the second or the third kind, omen gives no entry for the routes of
-  the factory. A factory that no use in the repository mentions keeps its routes at the
-  paths of the function. The function can be an entry of a library.
-- A function without a summary that returns a router it made gives no entry for these
-  routes. A function that returns a group or a sub-router gives none either.
+- If one use is of the second or the third kind, the routes of the factory are unresolved,
+  unless the rule for `Mount` gives the path. A factory that no use in the repository
+  mentions keeps its routes at the paths of the function. The function can be an entry of a
+  library.
+- The routes of a function without a summary that returns a router it made are unresolved.
+  The routes of a function that returns a group or a sub-router are unresolved too.
 - These values have no proof, and the routes on them give no entry:
   - the result of a function without a summary
   - the result of a recursive function
@@ -1303,7 +1366,8 @@ index, and the other commands, do not know the symbol.
   made. A bare `return` gives the value of each named result. Each return statement
   counts, so the walk takes the union of the routers.
 - Omen does not recognise these forms. They are coverage gaps, and they give no entry:
-  - a route that a caller registers on the result of a factory of another file
+  - a route that a caller registers on the result of a factory of another file. The routes of
+    the factory itself are unresolved.
   - an echo group that `Host` makes
   - a gorilla/mux route that `NewRoute()` builds
   - the gin methods `Static`, `StaticFile`, `StaticFileFS`, and `StaticFS`

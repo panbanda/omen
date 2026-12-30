@@ -48,7 +48,7 @@ omen search query "parse config" -n 5
 omen report generate --data ./data
 ```
 
-Omen 5.0 removes the flag `--days` from `churn`, `hotspot`, `defect`, and `report generate`. Use `--since` with a duration. `--days 30` becomes `--since 30d`. For `report generate`, one window applies to the metadata, the churn, and the trend.
+Omen 5.0 removes the flag `--days` from `churn`, `hotspot`, `defect`, and `report generate`. Use `--since` with a duration. `--days 30` becomes `--since 30d`. For `report generate`, the window applies to the metadata, the churn, the temporal coupling, and the trend.
 
 ### Gates
 
@@ -65,6 +65,10 @@ The gate of `score` applies only to the bare `score` command. `score trend` refu
 - `graph`: the flags page the `nodes` list. An edge stays only if its two nodes stay. `nodes_omitted` and `edges_omitted` give the counts.
 - `all`: the flags apply to each analyzer section.
 - SARIF output: the flags do not apply.
+
+### Rule ids of SARIF
+
+A version after 5.1.0 gives each kind of finding its own rule id, for example `omen.satd.design` or `omen.clone`. Before that, each result had the id `omen.finding`, and `omen -f sarif security` used the category without a prefix, for example `command_execution`. A code scanning service identifies an alert by its rule id. Thus each alert with an old id closes and opens again with the new id, one time. A dismissed alert opens again too. `README.md` has the list of the ids.
 
 ### Output of `all`
 
@@ -116,7 +120,7 @@ The commands `symbol`, `impact`, `repomap`, and `context`, and the MCP tools wit
 | `src/git/log.rs:is_since_all` | `src/git/log.rs#is_since_all` |
 | `src/cli/mod.rs:from_str` | `src/cli/mod.rs#ChurnWindow.from_str` |
 
-The format is `path#Container.name`. A second definition of the same name in the same container has the suffix `~2`, then `~3`, and so on.
+The format is `path#Container.name`. A second definition of the same name in the same container has the suffix `~2`, then `~3`, and so on. A definition below containers whose names have more than 1,024 bytes together has 32 hexadecimal digits in parentheses in place of the names: `path#(<digits>).name`.
 
 - Do not parse the identifier. Give it back as it is.
 - The commands `symbol` and `impact`, and the MCP tools `get_symbol` and `task_context`, also accept the old `file:name` form as input. `task_context` is an MCP tool only. It has no CLI command.
@@ -473,7 +477,7 @@ Run the command again. Do not edit the repository while omen runs.
 
 `cohesion` reads the symbols, the calls, and the member facts of the shared index. It does not parse source. `--ref` selects the content of the metrics through the content source. Some values change, and each change is a correction:
 
-- WMC: WMC is the sum of the cyclomatic complexity of the methods, as `omen complexity` gives it. Omen counted each `if`, `for`, and `while` keyword two times. It now counts each keyword one time. It also counts `do` loops and the logical operators `&&`, `||`, `and`, and `or`. WMC uses the cyclomatic complexity rules of omen, so it counts each construct that `omen complexity` counts, for example a Python `with` statement.
+- WMC: WMC is the sum of the cyclomatic complexity of the methods, as `omen complexity` gives it. Omen counted each `if`, `for`, and `while` keyword two times. It now counts each keyword one time. It also counts `do` loops and the logical operators `&&`, `||`, `and`, and `or`. WMC uses the cyclomatic complexity rules of omen, so it counts each construct that `omen complexity` counts, for example a ternary or a `catch`. C# accessors, expression-bodied properties and indexers, operators, and conversions, and PHP property hooks, are now in WMC. They are not in `nom`, `rfc`, and `lcom`. See [Complexity](COMPLEXITY.md).
 - LCOM: the value is LCOM4. Two methods are connected when they share a field or when one calls the other on the object itself. A method name is not a field. Java, C#, C++, PHP, and Ruby had no field uses before. They have them now. A class without a declared field can connect methods through a field that it uses, as a Rust `self.0` does.
 - RFC: RFC is the size of the union of the methods of the class and the called methods. A call of a method of the same class does not count two times. Omen counts each called method one time, and it counts a call in all languages. A constructor call is a called method. Before, Java, Python, PHP, and Ruby calls were not counted.
 - CBO: a class does not couple to itself. Python counts the names in type annotations, the base classes, and the calls of classes of the repository. Before, it counted each identifier. C# and JavaScript now count type names and `new` expressions.

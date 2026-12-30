@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 use super::envelope::{Hint, IndexInfo, Truncation};
 use super::error::ToolError;
 use super::McpServer;
+use crate::core::NotAnalyzed;
 
 mod analysis;
 mod navigation;
@@ -216,13 +217,14 @@ impl ToolSpec {
 }
 
 /// The tools in the sequence that `tools/list` shows them.
-static TOOLS: [&ToolSpec; 26] = [
+static TOOLS: [&ToolSpec; 27] = [
     &navigation::CONTEXT,
     &navigation::OUTLINE,
     &analysis::COMPLEXITY,
     &analysis::SATD,
     &analysis::DEADCODE,
     &analysis::STUBS,
+    &analysis::WEAK_TESTS,
     &analysis::CHURN,
     &analysis::CLONES,
     &analysis::DEFECT,
@@ -382,6 +384,8 @@ pub(super) enum ToolOutput {
 pub(super) struct ToolData {
     pub result: Value,
     pub git_skipped_reason: Option<String>,
+    /// The source files that the tool did not read, or read with an error.
+    pub not_analyzed: Box<NotAnalyzed>,
     /// The lists that the tool cut. The envelope adds the lists that the
     /// pagination cut.
     pub truncated: Vec<Truncation>,
@@ -399,17 +403,12 @@ impl ToolData {
         Self {
             result,
             git_skipped_reason: None,
+            not_analyzed: Box::default(),
             truncated: Vec::new(),
             item_count: None,
             index: None,
             hints: Vec::new(),
         }
-    }
-}
-
-impl ToolOutput {
-    pub(super) fn data(result: Value) -> Self {
-        Self::Data(ToolData::new(result))
     }
 }
 

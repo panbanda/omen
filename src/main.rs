@@ -1,6 +1,6 @@
 //! Omen CLI - Multi-language code analysis for AI assistants.
 
-use std::io::stdout;
+use std::io::{stdout, IsTerminal};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -14,8 +14,8 @@ use omen::cli::MutationSubcommand;
 use omen::cli::{Cli, Command, ImpactDirection, McpSubcommand, OutputFormat, ScoreSubcommand};
 use omen::commands;
 use omen::commands::analyzers::{
-    self, ChurnRequest, ClonesRequest, DeadcodeRequest, FlagsRequest, Plain, WindowRequest,
-    WindowedRequest,
+    self, ChurnRequest, ClonesRequest, DeadcodeRequest, FlagsRequest, Plain, TemporalRequest,
+    WindowRequest, WindowedRequest,
 };
 use omen::commands::benchmark::BenchmarkRequest;
 use omen::commands::complexity::ComplexityRequest;
@@ -30,6 +30,7 @@ use omen::commands::score::{ScoreRequest, TrendRequest};
 use omen::commands::security::SecurityRequest;
 use omen::commands::stubs::StubsRequest;
 use omen::commands::symbol::SymbolRequest;
+use omen::commands::weak_tests::WeakTestsRequest;
 use omen::config::Config;
 use omen::mcp::McpServer;
 use omen::output::Format;
@@ -47,7 +48,12 @@ fn logging_filter(verbose: bool, rust_log: Option<&str>) -> EnvFilter {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     tracing_subscriber::registry()
-        .with(fmt::layer())
+        // Stdout holds only the report or the MCP protocol.
+        .with(
+            fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_ansi(std::io::stderr().is_terminal()),
+        )
         .with(logging_filter(
             cli.verbose,
             std::env::var("RUST_LOG").ok().as_deref(),
@@ -116,6 +122,7 @@ fn run_with_path(cli: &Cli, path: &PathBuf) -> omen::core::Result<()> {
         Some(config_path) => Config::from_file(config_path)?,
         None => Config::load_default(path)?,
     };
+    config.languages.h.set_for_process();
 
     let format = match (cli.format, cli.compact) {
         (OutputFormat::Json, true) => Format::JsonCompact,
@@ -156,6 +163,7 @@ fn run_with_path(cli: &Cli, path: &PathBuf) -> omen::core::Result<()> {
             let request = ComplexityRequest {
                 scope: scope_of(cli, &args.common),
                 gate: args.gate.mode,
+                coverage: args.coverage.clone(),
                 max_cyclomatic: args.max_cyclomatic,
                 max_cognitive: args.max_cognitive,
             };
@@ -169,14 +177,26 @@ fn run_with_path(cli: &Cli, path: &PathBuf) -> omen::core::Result<()> {
             };
             commands::stubs::run(path, &config, &request, format, &mut stdout())?;
         }
+        Command::WeakTests(args) => {
+            let request = WeakTestsRequest {
+                scope: scope_of(cli, &args.common),
+                gate: args.gate.mode,
+                gate_kinds: args.gate_kinds.clone(),
+            };
+            commands::weak_tests::run(path, &config, &request, format, &mut stdout())?;
+        }
         Command::Diff(args) => {
             let request = DiffRequest {
                 target: args.target.clone(),
+                worktree: args.worktree,
+                coverage: args.coverage.clone(),
                 top: args.pagination.top,
                 offset: args.pagination.offset,
                 max_bytes: args.max_bytes,
                 max_nodes: args.max_nodes,
                 max_callers: args.max_callers,
+                gate: args.gate.mode,
+                gate_kinds: args.gate_kind.clone(),
             };
             commands::diff::run(path, &config, &request, format, &mut stdout())?;
         }
@@ -245,11 +265,12 @@ fn run_with_path(cli: &Cli, path: &PathBuf) -> omen::core::Result<()> {
             )?;
         }
         Command::Temporal(args) => {
-            let request = WindowedRequest {
+            let request = TemporalRequest {
                 scope: scope_of(cli, &args.common),
                 window: WindowRequest {
                     since: args.since.clone(),
                 },
+                hidden_only: args.hidden_only,
             };
             analyzers::run_temporal(path, &config, format, &request, &mut stdout())?;
         }
@@ -360,7 +381,7 @@ fn run_with_path(cli: &Cli, path: &PathBuf) -> omen::core::Result<()> {
                 commands::mutation::run_train(path, args, &mut stdout())?;
             }
             None => {
-                commands::mutation::run(path, &config, &cmd.args, format, &mut stdout())?;
+                commands::mutation::run(path, &config, &cmd.args, cli.jobs, format, &mut stdout())?;
             }
         },
         Command::Outline(args) => {

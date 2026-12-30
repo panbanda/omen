@@ -1,7 +1,7 @@
 //! Git blame operations.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gix::Repository;
 use serde::{Deserialize, Serialize};
@@ -37,34 +37,100 @@ pub struct AuthorStats {
     pub last_commit: i64,
 }
 
-/// Get blame information for a file using git CLI (fast path).
-///
-/// Uses `git blame --line-porcelain` which is much faster than gix's pure-Rust
-/// blame implementation, especially on large repositories with deep history.
-pub fn get_blame(
-    _repo: &Repository,
-    root: &Path,
-    path: &Path,
-    shallow_boundary: &HashSet<String>,
-) -> Result<BlameInfo> {
-    let relative_path = path
-        .strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .to_string();
-
-    let output = std::process::Command::new("git")
-        .current_dir(root)
-        .args(["blame", "--line-porcelain", "--", &relative_path])
+/// Gives an error if the `git` program cannot start. An analyzer that blames
+/// many files ignores the error of one file, thus it must do this check first.
+pub fn check_git_program() -> Result<()> {
+    std::process::Command::new("git")
+        .arg("--version")
         .output()
-        .map_err(|e| Error::git(format!("Failed to run git blame: {e}")))?;
+        .map(|_| ())
+        .map_err(|error| Error::git(format!("Failed to run git: {error}")))
+}
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(Error::git(format!("git blame failed: {}", stderr)));
+/// Reads the blame of the files of one directory at `HEAD`, and not of the
+/// working tree. Threads can share it, because it has no handle of the
+/// repository.
+///
+/// It uses `git blame --line-porcelain`, which is much faster than gix's
+/// pure-Rust blame implementation, especially on large repositories with deep
+/// history.
+pub struct Blamer {
+    root: PathBuf,
+    /// The directory, relative to the root.
+    prefix: PathBuf,
+    /// The files of `HEAD`, relative to the root.
+    files: HashSet<PathBuf>,
+    shallow_boundary: HashSet<String>,
+}
+
+impl Blamer {
+    pub fn new(
+        repo: &Repository,
+        root: &Path,
+        prefix: &Path,
+        shallow_boundary: HashSet<String>,
+    ) -> Result<Self> {
+        Ok(Self {
+            root: root.to_path_buf(),
+            prefix: prefix.to_path_buf(),
+            files: files_of_head(repo)?,
+            shallow_boundary,
+        })
     }
 
-    parse_line_porcelain(&output.stdout, path, shallow_boundary)
+    /// The blame of a file, or `None` when `HEAD` does not have the file. The
+    /// path is relative to the directory, or absolute.
+    pub fn blame(&self, path: &Path) -> Result<Option<BlameInfo>> {
+        let file = match path.strip_prefix(&self.root) {
+            Ok(file) if path.is_absolute() => file.to_path_buf(),
+            _ => self.prefix.join(path),
+        };
+        if !self.files.contains(&file) {
+            return Ok(None);
+        }
+        let output = std::process::Command::new("git")
+            .current_dir(&self.root)
+            .args(["blame", "--line-porcelain", "HEAD", "--"])
+            .arg(&file)
+            .output()
+            .map_err(|e| Error::git(format!("Failed to run git blame: {e}")))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(Error::git(format!("git blame failed: {stderr}")));
+        }
+
+        parse_line_porcelain(&output.stdout, path, &self.shallow_boundary).map(Some)
+    }
+}
+
+/// The files of the tree of `HEAD`. A repository without a commit has none.
+fn files_of_head(repo: &Repository) -> Result<HashSet<PathBuf>> {
+    let error =
+        |e: &dyn std::fmt::Display| Error::git(format!("Failed to read the tree of HEAD: {e}"));
+    let mut head = repo.head().map_err(|e| error(&e))?;
+    if head.is_unborn() {
+        return Ok(HashSet::new());
+    }
+    let tree = head
+        .peel_to_commit()
+        .map_err(|e| error(&e))?
+        .tree()
+        .map_err(|e| error(&e))?;
+    let entries = tree
+        .traverse()
+        .breadthfirst
+        .files()
+        .map_err(|e| error(&e))?;
+    entries
+        .into_iter()
+        .filter(|entry| entry.mode.is_blob_or_symlink())
+        .map(|entry| {
+            gix::path::from_byte_slice(&entry.filepath)
+                .map(Path::to_path_buf)
+                .map_err(|e| error(&e))
+        })
+        .collect()
 }
 
 /// The commit hash at the start of the header of a blame entry.
@@ -142,8 +208,8 @@ fn parse_line_porcelain(
 }
 
 impl BlameInfo {
-    /// Calculate the bus factor (number of significant contributors).
-    pub fn bus_factor(&self) -> usize {
+    /// The number of authors that own more than 5% of the lines.
+    pub fn significant_contributors(&self) -> usize {
         self.authors
             .values()
             .filter(|stats| stats.percentage > 5.0)
@@ -154,7 +220,7 @@ impl BlameInfo {
     pub fn primary_owner(&self) -> Option<(&str, f64)> {
         self.authors
             .iter()
-            .max_by(|a, b| a.1.lines.cmp(&b.1.lines))
+            .max_by(|a, b| a.1.lines.cmp(&b.1.lines).then_with(|| b.0.cmp(a.0)))
             .map(|(name, stats)| (name.as_str(), stats.percentage))
     }
 
@@ -205,18 +271,18 @@ mod tests {
     }
 
     #[test]
-    fn test_bus_factor_empty() {
+    fn test_significant_contributors_empty() {
         let info = BlameInfo {
             path: "test.rs".to_string(),
             total_lines: 0,
             authors: HashMap::new(),
             boundary_lines: 0,
         };
-        assert_eq!(info.bus_factor(), 0);
+        assert_eq!(info.significant_contributors(), 0);
     }
 
     #[test]
-    fn test_bus_factor_with_authors() {
+    fn test_significant_contributors_with_authors() {
         let mut authors = HashMap::new();
         authors.insert(
             "Alice".to_string(),
@@ -253,7 +319,7 @@ mod tests {
             boundary_lines: 0,
         };
 
-        assert_eq!(info.bus_factor(), 2); // Alice and Bob have >5%
+        assert_eq!(info.significant_contributors(), 2); // Alice and Bob have >5%
     }
 
     #[test]
@@ -334,6 +400,11 @@ mod tests {
         assert_eq!(stats.last_commit, 0);
     }
 
+    fn blame_of(repo: &Repository, root: &Path, file: &Path) -> Result<BlameInfo> {
+        let blamer = Blamer::new(repo, root, Path::new(""), HashSet::new())?;
+        Ok(blamer.blame(file)?.expect("a file of HEAD"))
+    }
+
     fn init_test_repo(path: &Path) {
         Command::new("git")
             .args(["init"])
@@ -373,7 +444,7 @@ mod tests {
 
         // Open repo and get blame
         let repo = gix::open(temp.path()).unwrap();
-        let result = get_blame(&repo, temp.path(), &file_path, &HashSet::new());
+        let result = blame_of(&repo, temp.path(), &file_path);
 
         assert!(result.is_ok());
         let blame = result.unwrap();
@@ -431,7 +502,7 @@ mod tests {
 
         // Open repo and get blame
         let repo = gix::open(temp.path()).unwrap();
-        let result = get_blame(&repo, temp.path(), &file_path, &HashSet::new());
+        let result = blame_of(&repo, temp.path(), &file_path);
 
         assert!(result.is_ok());
         let blame = result.unwrap();

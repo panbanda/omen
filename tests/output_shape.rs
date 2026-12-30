@@ -283,6 +283,7 @@ const ALL_DYNAMIC_KEY_OBJECTS: &[&str] = &[
     "/analyzers/satd/by_category",
     "/analyzers/stubs/by_category",
     "/analyzers/tdg/grade_distribution",
+    "/analyzers/weak-tests/summary/not_known_reasons",
     "/analyzers/tdg/language_distribution",
 ];
 
@@ -290,6 +291,11 @@ const CLI_CASES: &[CliCase] = &[
     cli("complexity", &["complexity"]),
     cli_keyed("satd", &["satd"], &["/by_category"]),
     cli_keyed("stubs", &["stubs"], &["/by_category"]),
+    cli_keyed(
+        "weak_tests",
+        &["weak-tests"],
+        &["/summary/not_known_reasons"],
+    ),
     cli_keyed("deadcode", &["deadcode"], &["/summary/by_kind"]),
     cli_keyed(
         "churn",
@@ -388,6 +394,7 @@ const MCP_CASES: &[McpCase] = &[
     mcp("complexity", "{}"),
     mcp_keyed("satd", "{}", &["/result/by_category"]),
     mcp_keyed("stubs", "{}", &["/result/by_category"]),
+    mcp_keyed("weak_tests", "{}", &["/result/summary/not_known_reasons"]),
     mcp_keyed("deadcode", "{}", &["/result/summary/by_kind"]),
     mcp_keyed("churn", "{}", &["/result/summary/author_contributions"]),
     mcp("clones", "{}"),

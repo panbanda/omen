@@ -13,7 +13,7 @@ use crate::parser::ParseResult;
 
 use super::super::operator::MutationOperator;
 use super::super::Mutant;
-use super::generate_binary_operator_mutants;
+use super::{generate_binary_operator_mutants, operator_changes};
 
 /// AOR (Arithmetic Operator Replacement) operator.
 pub struct ArithmeticOperator;
@@ -35,7 +35,7 @@ impl MutationOperator for ArithmeticOperator {
             self.name(),
             node_types,
             is_arithmetic_operator,
-            get_arithmetic_replacements,
+            |_, op| operator_changes(get_arithmetic_replacements(op)),
         )
     }
 

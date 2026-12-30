@@ -37,6 +37,8 @@ pub fn is_manifest(path: &Path) -> bool {
     name.is_some_and(|name| {
         ["go.mod", "Cargo.toml", "package.json"].contains(&name)
             || name.ends_with(".gemspec")
+            || super::imports::msbuild::is_csharp_project(name)
+            || super::imports::msbuild::is_build_properties(name)
             || super::imports::typescript::is_project_file(name)
     })
 }
@@ -310,6 +312,18 @@ impl CodeIndex {
         let manifests = read_manifests(root, files, read, list);
         resolve_imports(&mut facts, &manifests);
         super::test_code::link_files(&mut facts);
+        resolve_references_with(&mut facts, &manifests);
+        Self { files: facts }
+    }
+
+    /// Builds the index of one file from its tree. The index has no fact of a
+    /// different file: a name of a different file has no definition here.
+    pub fn of_file(parsed: &crate::parser::ParseResult) -> Self {
+        let file = parsed.path.to_string_lossy().replace('\\', "/");
+        let mut facts = vec![extract_file(parsed, &file)];
+        link_files(&mut facts);
+        let manifests = Manifests::default();
+        resolve_imports(&mut facts, &manifests);
         resolve_references_with(&mut facts, &manifests);
         Self { files: facts }
     }

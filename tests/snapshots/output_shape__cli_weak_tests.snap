@@ -1,0 +1,18 @@
+---
+source: tests/output_shape.rs
+expression: "shape(&output, case.dynamic_key_objects)"
+---
+{
+  "summary": {
+    "can_fail": "number",
+    "conditional_skip": "number",
+    "disabled": "number",
+    "findings": "number",
+    "no_assertion": "number",
+    "not_known": "number",
+    "not_known_reasons": {},
+    "tautology": "number",
+    "total_tests": "number"
+  },
+  "weak_tests": []
+}

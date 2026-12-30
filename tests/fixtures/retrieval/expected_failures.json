@@ -10,16 +10,6 @@
     "tracking": "phase-4-search"
   },
   {
-    "id": "bash/i-part-receiver/hit@1",
-    "reason": "expected one of main.sh:wrong_receiver:74 in the first 1, got no result",
-    "tracking": "phase-4-search"
-  },
-  {
-    "id": "bash/i-part-receiver/hit@10",
-    "reason": "expected one of main.sh:wrong_receiver:74 in the first 10, got no result",
-    "tracking": "phase-4-search"
-  },
-  {
     "id": "bash/n-call-command/hit@1",
     "reason": "expected one of main.sh:apply:22 in the first 1, got no result",
     "tracking": "phase-4-search"
@@ -90,16 +80,6 @@
     "tracking": "phase-4-search"
   },
   {
-    "id": "c/i-part-area/hit@1",
-    "reason": "expected one of shapes.c:circle_area:8, shapes.h:circle_area:19, shapes.c:square_area:12, shapes.h:square_area:20 in the first 1, got no result",
-    "tracking": "phase-4-search"
-  },
-  {
-    "id": "c/i-part-area/hit@10",
-    "reason": "expected one of shapes.c:circle_area:8, shapes.h:circle_area:19, shapes.c:square_area:12, shapes.h:square_area:20 in the first 10, got no result",
-    "tracking": "phase-4-search"
-  },
-  {
     "id": "c/i-table/hit@1",
     "reason": "expected one of main.c:Table:10 in the first 1, got main.c:external:54",
     "tracking": "phase-4-search"
@@ -160,16 +140,6 @@
     "tracking": "phase-4-search"
   },
   {
-    "id": "cpp/i-part-overload/hit@1",
-    "reason": "expected one of main.cpp:overload_one:35, main.cpp:overload_two:39 in the first 1, got no result",
-    "tracking": "phase-4-search"
-  },
-  {
-    "id": "cpp/i-part-overload/hit@10",
-    "reason": "expected one of main.cpp:overload_one:35, main.cpp:overload_two:39 in the first 10, got no result",
-    "tracking": "phase-4-search"
-  },
-  {
     "id": "cpp/i-point/hit@1",
     "reason": "expected one of shapes.hpp:Point:13 in the first 1, got no result",
     "tracking": "phase-4-search"
@@ -220,11 +190,6 @@
     "tracking": "phase-4-search"
   },
   {
-    "id": "cpp/n-times/hit@1",
-    "reason": "expected one of sub/util.cpp:twice:11, sub/util.hpp:twice:8 in the first 1, got sub/util.hpp:largest:11",
-    "tracking": "phase-4-search"
-  },
-  {
     "id": "csharp/c-record/hit@1",
     "reason": "expected one of Shapes/Shapes.cs:Size:101 in the first 1, got Shapes/Shapes.cs:Total:103",
     "tracking": "phase-4-search"
@@ -242,16 +207,6 @@
   {
     "id": "csharp/i-ishape/hit@10",
     "reason": "expected one of Shapes/Shapes.cs:IShape:5 in the first 10, got no result",
-    "tracking": "phase-4-search"
-  },
-  {
-    "id": "csharp/i-part-real/hit@1",
-    "reason": "expected one of Program.cs:DoubledReal:89 in the first 1, got no result",
-    "tracking": "phase-4-search"
-  },
-  {
-    "id": "csharp/i-part-real/hit@10",
-    "reason": "expected one of Program.cs:DoubledReal:89 in the first 10, got no result",
     "tracking": "phase-4-search"
   },
   {
@@ -277,16 +232,6 @@
   {
     "id": "csharp/n-twice-radius/hit@1",
     "reason": "expected one of Shapes/Shapes.cs:Diameter:35 in the first 1, got no result",
-    "tracking": "phase-4-search"
-  },
-  {
-    "id": "go/i-part-here/hit@1",
-    "reason": "expected one of other/other.go:OnlyHere:7 in the first 1, got no result",
-    "tracking": "phase-4-search"
-  },
-  {
-    "id": "go/i-part-here/hit@10",
-    "reason": "expected one of other/other.go:OnlyHere:7 in the first 10, got no result",
     "tracking": "phase-4-search"
   },
   {
@@ -337,16 +282,6 @@
   {
     "id": "java/i-counter/hit@10",
     "reason": "expected one of Main.java:Counter:79 in the first 10, got Main.java:tally:88",
-    "tracking": "phase-4-search"
-  },
-  {
-    "id": "java/i-part-real/hit@1",
-    "reason": "expected one of Main.java:doubledReal:75 in the first 1, got no result",
-    "tracking": "phase-4-search"
-  },
-  {
-    "id": "java/i-part-real/hit@10",
-    "reason": "expected one of Main.java:doubledReal:75 in the first 10, got no result",
     "tracking": "phase-4-search"
   },
   {
@@ -412,16 +347,6 @@
   {
     "id": "javascript/n-unit-circle/hit@1",
     "reason": "expected one of shapes.js:unit:31 in the first 1, got shapes.js:constructor:14",
-    "tracking": "phase-4-search"
-  },
-  {
-    "id": "jsx/i-part-click/hit@1",
-    "reason": "expected one of components.jsx:handleClick:17 in the first 1, got no result",
-    "tracking": "phase-4-search"
-  },
-  {
-    "id": "jsx/i-part-click/hit@10",
-    "reason": "expected one of components.jsx:handleClick:17 in the first 10, got no result",
     "tracking": "phase-4-search"
   },
   {
@@ -595,16 +520,6 @@
     "tracking": "phase-4-search"
   },
   {
-    "id": "ruby/i-part-parens/hit@1",
-    "reason": "expected one of main.rb:bare_parens:13, main.rb:bare_no_parens:17, main.rb:imported_no_parens:25 in the first 1, got no result",
-    "tracking": "phase-4-search"
-  },
-  {
-    "id": "ruby/i-part-parens/hit@10",
-    "reason": "expected one of main.rb:bare_parens:13, main.rb:bare_no_parens:17, main.rb:imported_no_parens:25 in the first 10, got no result",
-    "tracking": "phase-4-search"
-  },
-  {
     "id": "ruby/n-add-one-lambda/hit@1",
     "reason": "expected one of main.rb:closure:61, main.rb:add:62 in the first 1, got no result",
     "tracking": "phase-4-search"
@@ -680,11 +595,6 @@
     "tracking": "phase-4-search"
   },
   {
-    "id": "rust/i-part-here/hit@10",
-    "reason": "expected one of other.rs:only_here:5 in the first 10, got no result",
-    "tracking": "phase-4-search"
-  },
-  {
     "id": "rust/n-circle-area/hit@1",
     "reason": "expected one of shapes.rs:area:27, shapes.rs:area:47 in the first 1, got no result",
     "tracking": "phase-4-search"
@@ -757,16 +667,6 @@
   {
     "id": "tsx/i-badge-props/hit@10",
     "reason": "expected one of components.tsx:BadgeProps:4 in the first 10, got no result",
-    "tracking": "phase-4-search"
-  },
-  {
-    "id": "tsx/i-part-click/hit@1",
-    "reason": "expected one of components.tsx:handleClick:21 in the first 1, got no result",
-    "tracking": "phase-4-search"
-  },
-  {
-    "id": "tsx/i-part-click/hit@10",
-    "reason": "expected one of components.tsx:handleClick:21 in the first 10, got no result",
     "tracking": "phase-4-search"
   },
   {

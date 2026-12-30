@@ -1,16 +1,12 @@
 //! The language of a header with the extension `.h`.
 //!
-//! `Language::detect` gives C for each `.h` file. Many C++ projects also use
-//! this extension. The C grammar does not read a namespace or a class, so the
-//! index then has no symbol for them.
+//! `crate::parser::header` gives the language of a `.h` file from its content,
+//! for each analyzer. The index knows more: it has the files that include the
+//! header. A header that the C grammar reads without an error is also C++ when
+//! a C++ file of the repository includes it, directly or through a header that
+//! is C++. Its functions then have C++ linkage.
 //!
-//! Only the index uses these rules. A `.h` file is C++ in these conditions:
-//!
-//! - A C++ file of the repository includes it, directly or through a header
-//!   that is C++.
-//! - The C grammar finds a syntax error in it, and the C++ grammar finds none.
-//!
-//! In each other condition, the file is C.
+//! The key `h` of the `[languages]` table replaces the two rules.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -18,25 +14,12 @@ use std::path::{Path, PathBuf};
 use super::build::ReadFile;
 use super::extract::{extract_file, FileSymbols};
 use super::model::{ImportKind, ImportTarget};
-use crate::core::Language;
+use crate::core::{is_dot_h, HeaderLanguage, Language};
 use crate::parser::{ParseResult, Parser};
 
-fn is_dot_h(path: &str) -> bool {
-    path.ends_with(".h")
-}
-
-/// Parses a file for the index. A `.h` file that is not correct C, and that is
-/// correct C++, gets the C++ grammar.
+/// Parses a file for the index.
 pub fn parse(path: &Path, language: Language, content: &[u8]) -> Option<ParseResult> {
-    let parsed = Parser::new().parse(content, language, path).ok()?;
-    let header = language == Language::C && is_dot_h(&path.to_string_lossy());
-    if !header || !parsed.tree.root_node().has_error() {
-        return Some(parsed);
-    }
-    match Parser::new().parse(content, Language::Cpp, path) {
-        Ok(as_cpp) if !as_cpp.tree.root_node().has_error() => Some(as_cpp),
-        _ => Some(parsed),
-    }
+    Parser::new().parse(content, language, path).ok()
 }
 
 /// Reads and parses a file again for an analysis of the index.
@@ -95,7 +78,7 @@ fn included_headers(
     facts: &[FileSymbols],
 ) -> Vec<usize> {
     let is_c_header = |position: &usize| {
-        facts[*position].language == Language::C && is_dot_h(&facts[*position].file)
+        facts[*position].language == Language::C && is_dot_h(Path::new(&facts[*position].file))
     };
     let directory = includer
         .rsplit_once('/')
@@ -125,6 +108,9 @@ pub fn reparse_headers_of_cpp_files(
     read: ReadFile<'_>,
     facts: &mut [FileSymbols],
 ) {
+    if HeaderLanguage::of_process() != HeaderLanguage::Auto {
+        return;
+    }
     let mut found: BTreeSet<usize> = BTreeSet::new();
     {
         let positions: BTreeMap<&str, usize> = facts

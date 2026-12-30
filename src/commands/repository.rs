@@ -3,14 +3,18 @@
 use std::path::PathBuf;
 
 use crate::cli::{Cli, Command, McpSubcommand, ReportSubcommand};
-use crate::git::{clone_remote, is_remote_repo, CloneOptions};
+use crate::git::{clone_remote, is_remote_repo, without_user_information, CloneOptions};
+
 /// Resolve the repository path, cloning if it's a remote reference.
 /// Returns (resolved_path, cleanup_path) where cleanup_path is Some if we cloned a temp repo.
 pub fn resolve_repo_path(cli: &Cli) -> crate::core::Result<(PathBuf, Option<PathBuf>)> {
     let path_str = cli.path.to_string_lossy();
 
     if is_remote_repo(&path_str) {
-        eprintln!("Cloning remote repository: {}", path_str);
+        eprintln!(
+            "Cloning remote repository: {}",
+            without_user_information(&path_str)
+        );
 
         let options = CloneOptions {
             shallow: cli.shallow,
@@ -57,6 +61,7 @@ pub fn reads_repository(command: &Command) -> bool {
         Command::Complexity(_)
         | Command::Satd(_)
         | Command::Stubs(_)
+        | Command::WeakTests(_)
         | Command::Security(_)
         | Command::Deadcode(_)
         | Command::Churn(_)
@@ -105,6 +110,7 @@ pub fn ref_support(command: &Command) -> RefSupport {
         Command::Complexity(_)
         | Command::Satd(_)
         | Command::Stubs(_)
+        | Command::WeakTests(_)
         | Command::Security(_)
         | Command::Deadcode(_)
         | Command::Clones(_)

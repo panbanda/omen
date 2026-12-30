@@ -1,19 +1,22 @@
 //! C++ symbols.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use tree_sitter::Node;
 
 use super::c;
 use crate::index::extract::{
-    Context, DefinitionRule, Draft, LanguageSpec, Linked, NameRule, Scope, ScopeRole,
+    type_argument_names, Context, DefinitionRule, Draft, LanguageSpec, Linked, NameRule, Scope,
+    ScopeRole, ScopedName,
 };
 use crate::index::model::{Exported, Span, SymbolKind};
 
 use crate::index::model::ImportBinding;
 
-use crate::index::calls::{Argument, Call, CallSyntax, Callee, LocalName};
+use crate::index::calls::{value_range, Argument, Call, CallSyntax, Callee, LocalName};
 use crate::index::model::ReferenceKind;
+use crate::index::name_path::NamePath;
 
 const NAMESPACE_ALIAS_DEFINITION: &str = "namespace_alias_definition";
 const USING_DECLARATION: &str = "using_declaration";
@@ -21,6 +24,7 @@ const OPTIONAL_PARAMETER_DECLARATION: &str = "optional_parameter_declaration";
 const ARGUMENT_LIST: &str = "argument_list";
 const INITIALIZER_LIST: &str = "initializer_list";
 const FOR_RANGE_LOOP: &str = "for_range_loop";
+const CATCH_CLAUSE: &str = "catch_clause";
 const COMPOUND_STATEMENT: &str = "compound_statement";
 const DECLARATION_LIST: &str = "declaration_list";
 const TRANSLATION_UNIT: &str = "translation_unit";
@@ -41,6 +45,7 @@ const CALL_SYNTAX: CallSyntax = CallSyntax {
 
 pub struct Cpp;
 
+const ALIAS_DECLARATION: &str = "alias_declaration";
 const CLASS_SPECIFIER: &str = "class_specifier";
 const NAMESPACE_DEFINITION: &str = "namespace_definition";
 const ATTRIBUTE_DECLARATION: &str = "attribute_declaration";
@@ -51,6 +56,10 @@ const FIELD_IDENTIFIER: &str = "field_identifier";
 const DESTRUCTOR_NAME: &str = "destructor_name";
 const OPERATOR_NAME: &str = "operator_name";
 const TEMPLATE_TYPE: &str = "template_type";
+const TEMPLATE_FUNCTION: &str = "template_function";
+const TEMPLATE_METHOD: &str = "template_method";
+const DEPENDENT_NAME: &str = "dependent_name";
+const OPERATOR_CAST: &str = "operator_cast";
 const TEMPLATE_ARGUMENT_LIST: &str = "template_argument_list";
 const ACCESS_SPECIFIER: &str = "access_specifier";
 const FRIEND_DECLARATION: &str = "friend_declaration";
@@ -71,7 +80,7 @@ const DEFINITIONS: &[DefinitionRule] = &[
         NameRule::Field("name"),
     ),
     DefinitionRule::new(
-        "alias_declaration",
+        ALIAS_DECLARATION,
         SymbolKind::TypeAlias,
         NameRule::Field("name"),
     ),
@@ -88,7 +97,54 @@ const FUNCTION_NAME_KINDS: &[&str] = &[
     DESTRUCTOR_NAME,
     OPERATOR_NAME,
     QUALIFIED_IDENTIFIER,
+    TEMPLATE_FUNCTION,
 ];
+
+/// The last name of a qualified name: `S::operator bool` gives the node of `operator bool`.
+fn last_name(mut name: Node<'_>) -> Node<'_> {
+    while name.kind() == QUALIFIED_IDENTIFIER {
+        match name.child_by_field_name("name") {
+            Some(inner) => name = inner,
+            None => break,
+        }
+    }
+    name
+}
+
+/// The parameters of a conversion operator: `operator const int*() const` has them in the
+/// function declarator below its pointer declarator.
+fn cast_parameters(cast: Node<'_>) -> Option<Node<'_>> {
+    let mut declarator = cast.child_by_field_name("declarator")?;
+    loop {
+        if let Some(parameters) = declarator.child_by_field_name("parameters") {
+            return Some(parameters);
+        }
+        declarator = declarator.child_by_field_name("declarator")?;
+    }
+}
+
+/// The name of a conversion operator: its text before the parameters, with each run of spaces
+/// as one space. `operator const int*() const` gives `operator const int*`. The name of the
+/// function in `complexity` is the same.
+fn cast_name(cast: Node<'_>, context: &Context<'_, '_>) -> Option<String> {
+    let parameters = cast_parameters(cast)?;
+    let text = std::str::from_utf8(
+        context
+            .source
+            .get(cast.start_byte()..parameters.start_byte())?,
+    )
+    .ok()?;
+    Some(text.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// The parameters of the function whose name is `name`.
+fn function_parameters(name: Node<'_>) -> Option<Node<'_>> {
+    let last = last_name(name);
+    if last.kind() == OPERATOR_CAST {
+        return cast_parameters(last);
+    }
+    name.parent()?.child_by_field_name("parameters")
+}
 
 fn is_function(node: Node<'_>) -> bool {
     [c::FUNCTION_DEFINITION, c::FUNCTION_DECLARATOR].contains(&node.kind())
@@ -108,7 +164,7 @@ fn has_c_linkage(context: &Context<'_, '_>) -> bool {
 /// `a::B::run` gives `["a", "B"]` and the node of `run`.
 fn split_qualified_name<'tree>(
     mut name: Node<'tree>,
-    context: &Context<'_, 'tree>,
+    context: &Context<'_, '_>,
 ) -> (Vec<String>, Node<'tree>) {
     let mut scopes = Vec::new();
     while name.kind() == QUALIFIED_IDENTIFIER {
@@ -127,6 +183,77 @@ fn split_qualified_name<'tree>(
     (scopes, name)
 }
 
+/// The name that `using scope::name;` declares in a block of a function. It
+/// hides the name in the scopes around the block, also the members of the
+/// class. A declaration in a namespace or in a class does not.
+fn block_using(
+    declaration: Node<'_>,
+    target: Node<'_>,
+    context: &Context<'_, '_>,
+) -> Option<LocalName> {
+    if target.kind() != QUALIFIED_IDENTIFIER {
+        return None;
+    }
+    let end = block_end(context)?;
+    let (scopes, name) = split_qualified_name(target, context);
+    Some(LocalName {
+        visible: Some(declaration.start_byte()..end),
+        using_scope: Some(scopes.join("::")),
+        ..LocalName::untyped(context.text(name))
+    })
+}
+
+/// The full name that a type or a `using` declaration gives, without template
+/// arguments. The names are `None` when the syntax does not name one definition.
+fn target_path(node: Node<'_>, context: &Context<'_, '_>) -> Option<Vec<String>> {
+    match node.kind() {
+        c::TYPE_IDENTIFIER | c::IDENTIFIER => Some(vec![context.text(node)]),
+        TEMPLATE_TYPE => target_path(node.child_by_field_name("name")?, context),
+        QUALIFIED_IDENTIFIER => {
+            let (mut names, last) = split_qualified_name(node, context);
+            // `::Base` starts at the global scope.
+            if node.child_by_field_name("scope").is_none() {
+                names.insert(0, String::new());
+            }
+            names.extend(target_path(last, context)?);
+            Some(names)
+        }
+        "struct_specifier" | "class_specifier" | "union_specifier" | "enum_specifier" => {
+            target_path(node.child_by_field_name("name")?, context)
+        }
+        _ => None,
+    }
+}
+
+/// The end of the function block that contains a declaration. The result is
+/// `None` for a declaration in a namespace, in a class, or in no scope.
+fn block_end(context: &Context<'_, '_>) -> Option<usize> {
+    let block = context.ancestors.iter().rev().find(|found| {
+        let kind = found.kind();
+        kind == FIELD_DECLARATION_LIST || ALIAS_BLOCKS.contains(&kind)
+    })?;
+    (block.kind() == COMPOUND_STATEMENT).then(|| block.end_byte())
+}
+
+/// The names at the template arguments of the last scope of a qualified name:
+/// `K` and `T` of `Map<K, T>::get`.
+fn scope_arguments(mut name: Node<'_>, context: &Context<'_, '_>) -> Vec<String> {
+    let mut arguments = None;
+    while name.kind() == QUALIFIED_IDENTIFIER {
+        arguments = name
+            .child_by_field_name("scope")
+            .filter(|scope| scope.kind() == TEMPLATE_TYPE)
+            .and_then(|scope| scope.child_by_field_name("arguments"));
+        match name.child_by_field_name("name") {
+            Some(inner) => name = inner,
+            None => break,
+        }
+    }
+    arguments
+        .map(|arguments| type_argument_names(arguments, context))
+        .unwrap_or_default()
+}
+
 /// The child of a class body that contains `node`.
 fn class_member<'tree>(
     node: Node<'tree>,
@@ -141,13 +268,23 @@ fn class_member<'tree>(
     Some(member)
 }
 
-/// The start byte and the visibility of each access specifier in a class body.
-struct AccessSections(Vec<(usize, bool)>);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Public,
+    Protected,
+    Private,
+}
+
+/// The start byte and the access of each access specifier in a class body.
+struct AccessSections(Vec<(usize, Access)>);
 
 /// The members of a `class` are private until an access specifier. The
 /// members of a `struct` or a `union` are public.
-fn is_public_member(member: Node<'_>, class: Node<'_>, context: &Context<'_, '_>) -> bool {
-    let default = class.kind() != CLASS_SPECIFIER;
+fn member_access(member: Node<'_>, class: Node<'_>, context: &Context<'_, '_>) -> Access {
+    let default = match class.kind() {
+        CLASS_SPECIFIER => Access::Private,
+        _ => Access::Public,
+    };
     let Some(body) = class.child_by_field_name("body") else {
         return default;
     };
@@ -157,14 +294,19 @@ fn is_public_member(member: Node<'_>, class: Node<'_>, context: &Context<'_, '_>
         Some(sections) => sections,
         None => {
             let mut cursor = body.walk();
-            let found: Vec<(usize, bool)> = body
+            let found: Vec<(usize, Access)> = body
                 .children(&mut cursor)
                 .filter(|child| child.kind() == ACCESS_SPECIFIER)
                 .map(|child| {
-                    (
-                        child.start_byte(),
-                        context.text(child).starts_with("public"),
-                    )
+                    let text = context.text(child);
+                    let access = if text.starts_with("public") {
+                        Access::Public
+                    } else if text.starts_with("protected") {
+                        Access::Protected
+                    } else {
+                        Access::Private
+                    };
+                    (child.start_byte(), access)
                 })
                 .collect();
             let sections = Rc::new(AccessSections(found));
@@ -207,6 +349,10 @@ fn collect_base_names<'tree>(
                     TEMPLATE_TYPE => last.child_by_field_name("name").unwrap_or(last),
                     _ => last,
                 };
+                // `::Base` starts at the global scope.
+                if child.child_by_field_name("scope").is_none() {
+                    names.insert(0, String::new());
+                }
                 names.push(context.text(last));
                 out.push(names.join("::"));
             }
@@ -228,25 +374,28 @@ enum Owner {
     Namespace,
 }
 
+/// The types and the namespaces by their full path, as the number of
+/// definitions of each.
+fn scopes_by_path(symbols: &[Linked<'_>]) -> HashMap<NamePath, (usize, usize)> {
+    let mut scopes: HashMap<NamePath, (usize, usize)> = HashMap::new();
+    for candidate in symbols {
+        let (types, namespaces) = match candidate.symbol.kind {
+            SymbolKind::Class | SymbolKind::Struct => (1, 0),
+            SymbolKind::Module => (0, 1),
+            _ => continue,
+        };
+        let path = candidate.facts.container_path.child(&candidate.symbol.name);
+        let found = scopes.entry(path).or_default();
+        found.0 += types;
+        found.1 += namespaces;
+    }
+    scopes
+}
+
 /// Finds the scope that has this full path. Many files can open one
 /// namespace, but a type has one definition.
-fn owner(symbols: &[Linked<'_>], scope_path: &[String]) -> Owner {
-    let Some((name, container_path)) = scope_path.split_last() else {
-        return Owner::Missing;
-    };
-    let mut types = 0;
-    let mut namespaces = 0;
-    for candidate in symbols {
-        if candidate.symbol.name != *name || candidate.facts.container_path != container_path {
-            continue;
-        }
-        match candidate.symbol.kind {
-            SymbolKind::Class | SymbolKind::Struct => types += 1,
-            SymbolKind::Module => namespaces += 1,
-            _ => {}
-        }
-    }
-    match (types, namespaces) {
+fn owner(scopes: &HashMap<NamePath, (usize, usize)>, scope_path: &NamePath) -> Owner {
+    match scopes.get(scope_path).copied().unwrap_or_default() {
         (0, 0) => Owner::Missing,
         (1, 0) => Owner::Type,
         (0, _) => Owner::Namespace,
@@ -254,38 +403,56 @@ fn owner(symbols: &[Linked<'_>], scope_path: &[String]) -> Owner {
     }
 }
 
-/// Finds the kind and the visibility on which the declarations of the
-/// definition at `position` agree. The error is the start of a reason.
-fn declaration(
-    symbols: &[Linked<'_>],
-    position: usize,
-    in_namespace: bool,
-) -> Result<(SymbolKind, Exported), &'static str> {
-    let definition = &symbols[position];
-    let mut found: Option<(SymbolKind, &Exported)> = None;
-    for (other, candidate) in symbols.iter().enumerate() {
+/// The container path, the name, and the number of parameters of a function.
+type FunctionKey<'a> = (&'a NamePath, &'a str, Option<usize>);
+
+fn function_key<'a>(function: &'a Linked<'_>) -> FunctionKey<'a> {
+    (
+        &function.facts.container_path,
+        function.symbol.name.as_str(),
+        function.facts.parameter_count,
+    )
+}
+
+/// The kind and the visibility on which the declarations of each function
+/// agree, or `None` when they do not agree. A definition that names its scope
+/// is not a declaration.
+fn declarations<'a>(
+    symbols: &'a [Linked<'_>],
+) -> HashMap<FunctionKey<'a>, Option<(SymbolKind, &'a Exported)>> {
+    let mut declarations = HashMap::new();
+    for candidate in symbols {
         let callable = matches!(
             candidate.symbol.kind,
             SymbolKind::Function | SymbolKind::Method | SymbolKind::Constructor
         );
-        if other == position
-            || !callable
-            || candidate.symbol.receiver_type.is_some()
-            || candidate.symbol.name != definition.symbol.name
-            || candidate.facts.container_path != definition.facts.container_path
-            || candidate.facts.parameter_count != definition.facts.parameter_count
-        {
+        if !callable || candidate.symbol.receiver_type.is_some() {
             continue;
         }
         let fact = (candidate.symbol.kind, &candidate.symbol.exported);
-        match found {
-            None => found = Some(fact),
-            Some(first) if first == fact => {}
-            Some(_) => return Err("the declarations do not agree for"),
-        }
+        declarations
+            .entry(function_key(candidate))
+            .and_modify(|found| {
+                if *found != Some(fact) {
+                    *found = None;
+                }
+            })
+            .or_insert(Some(fact));
     }
-    let Some((kind, exported)) = found else {
-        return Err("the index has no declaration of");
+    declarations
+}
+
+/// Finds the kind and the visibility on which the declarations of
+/// `definition` agree. The error is the start of a reason.
+fn declaration(
+    declarations: &HashMap<FunctionKey<'_>, Option<(SymbolKind, &Exported)>>,
+    definition: &Linked<'_>,
+    in_namespace: bool,
+) -> Result<(SymbolKind, Exported), &'static str> {
+    let (kind, exported) = match declarations.get(&function_key(definition)) {
+        None => return Err("the index has no declaration of"),
+        Some(None) => return Err("the declarations do not agree for"),
+        Some(Some(found)) => *found,
     };
     if (kind == SymbolKind::Function) != in_namespace {
         return Err("the declaration has an unexpected kind for");
@@ -516,6 +683,19 @@ impl LanguageSpec for Cpp {
         kinds
     }
 
+    /// A parameter of a lambda and of a `catch` clause is visible in it only.
+    /// The parameter list of a lambda is in a declarator.
+    fn parameter_block(
+        &self,
+        node: Node<'_>,
+        ancestors: &[Node<'_>],
+    ) -> Option<std::ops::Range<usize>> {
+        std::iter::once(node)
+            .chain(ancestors.iter().rev().take(3).copied())
+            .find(|candidate| [LAMBDA_EXPRESSION, CATCH_CLAUSE].contains(&candidate.kind()))
+            .map(|scope| scope.byte_range())
+    }
+
     fn local_kinds(&self) -> Vec<&'static str> {
         vec![
             c::DECLARATION,
@@ -538,6 +718,12 @@ impl LanguageSpec for Cpp {
             ARGUMENT_LIST,
             INITIALIZER_LIST,
             FOR_RANGE_LOOP,
+            CATCH_CLAUSE,
+            TEMPLATE_FUNCTION,
+            TEMPLATE_METHOD,
+            TEMPLATE_TYPE,
+            DEPENDENT_NAME,
+            c::STRUCTURED_BINDING,
             FIELD_EXPRESSION,
         ]
     }
@@ -582,7 +768,7 @@ impl LanguageSpec for Cpp {
                 qualifier: None,
             },
             kind: ReferenceKind::Construct,
-            arguments: vec![Argument::Other; arguments.named_child_count()],
+            arguments: vec![Argument::Other; crate::index::extract::item_count(arguments)],
         })
     }
 
@@ -590,13 +776,8 @@ impl LanguageSpec for Cpp {
     /// `using namespace name;` is the local name `*` with that namespace as its type.
     fn locals(&self, node: Node<'_>, context: &Context<'_, '_>, out: &mut Vec<LocalName>) {
         let namespace = |name: String, target: Node<'_>| LocalName {
-            name,
             type_name: Some(context.text(target)),
-            value_start: None,
-            is_parameter: false,
-            element: false,
-            result_index: None,
-            visible: None,
+            ..LocalName::untyped(name)
         };
         match node.kind() {
             NAMESPACE_ALIAS_DEFINITION => {
@@ -618,8 +799,10 @@ impl LanguageSpec for Cpp {
             }
             USING_DECLARATION => {
                 let directive = context.text(node).starts_with("using namespace");
-                if let (true, Some(target)) = (directive, node.named_child(0)) {
-                    out.push(namespace("*".to_string(), target));
+                match node.named_child(0) {
+                    Some(target) if directive => out.push(namespace("*".to_string(), target)),
+                    Some(target) => out.extend(block_using(node, target, context)),
+                    None => {}
                 }
             }
             FOR_RANGE_LOOP => {
@@ -631,18 +814,25 @@ impl LanguageSpec for Cpp {
                 {
                     name = wrapper.named_child(0);
                 }
-                let name = name.filter(|name| name.kind() == c::IDENTIFIER);
-                if let (Some(name), Some(values)) = (name, field("right")) {
-                    out.push(LocalName {
-                        name: context.text(name),
-                        type_name: field("type")
-                            .map(|declared| declared_type(&context.text(declared), false)),
-                        value_start: Some(values.start_byte()),
-                        is_parameter: false,
-                        element: true,
-                        result_index: None,
-                        visible: None,
-                    });
+                let visible = field("body").map(|body| body.byte_range());
+                let first = out.len();
+                match (name, field("right")) {
+                    (Some(name), Some(values)) if name.kind() == c::IDENTIFIER => {
+                        out.push(LocalName {
+                            type_name: field("type")
+                                .map(|declared| declared_type(&context.text(declared), false)),
+                            value: Some(value_range(values)),
+                            element: true,
+                            ..LocalName::untyped(context.text(name))
+                        });
+                    }
+                    (Some(name), _) if name.kind() == c::STRUCTURED_BINDING => {
+                        c::structured_names(name, context, out);
+                    }
+                    _ => {}
+                }
+                for local in &mut out[first..] {
+                    local.visible = visible.clone();
                 }
             }
             _ => {
@@ -655,6 +845,76 @@ impl LanguageSpec for Cpp {
                         .map(|declared| declared_type(&declared, false));
                 }
             }
+        }
+    }
+
+    fn scoped_name_kinds(&self) -> Vec<&'static str> {
+        vec![
+            ALIAS_DECLARATION,
+            c::TYPE_DEFINITION,
+            USING_DECLARATION,
+            NAMESPACE_DEFINITION,
+        ]
+    }
+
+    fn scoped_names(&self, node: Node<'_>, context: &Context<'_, '_>, out: &mut Vec<ScopedName>) {
+        let mut add = |name: String, target: Option<Vec<String>>| {
+            out.push(ScopedName {
+                name,
+                container_path: context.path(),
+                target: target.map(|names| names.join("::")),
+                start: node.start_byte(),
+                block_end: block_end(context),
+            });
+        };
+        let field = |field| node.child_by_field_name(field);
+        match node.kind() {
+            ALIAS_DECLARATION => {
+                let Some((name, declared)) = field("name").zip(field("type")) else {
+                    return;
+                };
+                // A pointer or a reference to a type is a different type.
+                let is_plain = declared.child_by_field_name("declarator").is_none();
+                let target = declared
+                    .child_by_field_name("type")
+                    .filter(|_| is_plain)
+                    .and_then(|target| target_path(target, context));
+                add(context.text(name), target);
+            }
+            c::TYPE_DEFINITION => {
+                let target = field("type").and_then(|target| target_path(target, context));
+                let mut cursor = node.walk();
+                for name in node.children_by_field_name("declarator", &mut cursor) {
+                    if name.kind() == c::TYPE_IDENTIFIER {
+                        add(context.text(name), target.clone());
+                    }
+                }
+            }
+            USING_DECLARATION => {
+                let Some(target) = node.named_child(0) else {
+                    return;
+                };
+                let target = target_path(target, context);
+                if context.text(node).starts_with("using namespace") {
+                    add("*".to_string(), target);
+                } else if let Some(names) = target.filter(|names| names.len() > 1) {
+                    let last = names[names.len() - 1].clone();
+                    // `using Base::Base;` gives constructors and no name.
+                    if names[names.len() - 2] != last {
+                        add(last, Some(names));
+                    }
+                }
+            }
+            NAMESPACE_DEFINITION => {
+                let mut cursor = node.walk();
+                let is_inline = node
+                    .children(&mut cursor)
+                    .any(|child| child.kind() == "inline");
+                if let Some(name) = field("name").filter(|_| is_inline) {
+                    add("*".to_string(), Some(vec![context.text(name)]));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -730,6 +990,14 @@ impl LanguageSpec for Cpp {
                 return None;
             }
         }
+        // A conversion operator has no function declarator: the operator is the declarator.
+        let cast = (node.kind() == c::FUNCTION_DEFINITION)
+            .then(|| node.child_by_field_name("declarator"))
+            .flatten()
+            .filter(|declarator| last_name(*declarator).kind() == OPERATOR_CAST);
+        if cast.is_some() {
+            return cast;
+        }
         c::name_node(node, FUNCTION_NAME_KINDS, context)
     }
 
@@ -791,17 +1059,23 @@ impl LanguageSpec for Cpp {
             return true;
         }
         draft.c_linkage = has_c_linkage(context);
-        draft.parameter_count = draft
-            .name_node
-            .parent()
-            .and_then(|declarator| declarator.child_by_field_name("parameters"))
-            .map(|parameters| parameter_count(parameters, context));
-        draft.parameter_types = draft
-            .name_node
-            .parent()
-            .and_then(|declarator| declarator.child_by_field_name("parameters"))
-            .map(|parameters| crate::index::extract::parameter_types(parameters, context.source));
+        let parameters = function_parameters(draft.name_node);
+        draft.parameter_count = parameters.map(|parameters| parameter_count(parameters, context));
+        let list = parameters
+            .map(|parameters| crate::index::extract::parameter_list(parameters, context.source));
+        draft.arity = list.as_ref().map(|list| list.arity);
+        draft.parameter_types = list.map(|list| list.types);
+        // `free<int>` is named `free`, as `complexity` names it. A qualified name such as
+        // `Out<int>::g<char>` keeps its template arguments.
+        if draft.name_node.kind() == TEMPLATE_FUNCTION {
+            if let Some(name) = draft.name_node.child_by_field_name("name") {
+                draft.name_node = name;
+                draft.name = context.text(name);
+                draft.specialization = true;
+            }
+        }
         if draft.name_node.kind() == QUALIFIED_IDENTIFIER {
+            draft.owner_parameters = scope_arguments(draft.name_node, context).into();
             // The definition is not in the body of its class or its namespace.
             // The kind is `Method` until `link` finds that the scope is a namespace.
             let (scopes, name) = split_qualified_name(draft.name_node, context);
@@ -822,7 +1096,43 @@ impl LanguageSpec for Cpp {
                 draft.kind = SymbolKind::Constructor;
             }
         }
+        if let Some(class) = context
+            .scopes
+            .last()
+            .filter(|scope| scope.role == ScopeRole::Type)
+        {
+            let holder = c::function_holder(node, context);
+            let member = class_member(holder, class.node, context);
+            draft.open_member = !c::has_storage_class(holder, "static", context)
+                && member.is_some_and(|member| {
+                    member_access(member, class.node, context) != Access::Private
+                });
+        }
+        if draft.name_node.kind() == OPERATOR_CAST {
+            match cast_name(draft.name_node, context) {
+                Some(name) => draft.name = name,
+                None => return false,
+            }
+        }
         true
+    }
+
+    /// The parameters of a class template are in the template around the class.
+    fn owner_parameters<'tree>(
+        &self,
+        draft: &Draft<'tree>,
+        context: &Context<'_, 'tree>,
+    ) -> Vec<String> {
+        if draft.receiver_type.is_some() {
+            return draft.owner_parameters.to_vec();
+        }
+        context
+            .container()
+            .and_then(|scope| context.parent(scope.node))
+            .filter(|template| template.kind() == "template_declaration")
+            .and_then(|template| template.child_by_field_name("parameters"))
+            .map(|list| type_argument_names(list, context))
+            .unwrap_or_default()
     }
 
     fn exported<'tree>(&self, draft: &Draft<'tree>, context: &Context<'_, 'tree>) -> Exported {
@@ -850,8 +1160,9 @@ impl LanguageSpec for Cpp {
         };
         match context.scopes.last() {
             Some(scope) if scope.role == ScopeRole::Type => {
-                let public = class_member(holder, scope.node, context)
-                    .is_some_and(|member| is_public_member(member, scope.node, context));
+                let public = class_member(holder, scope.node, context).is_some_and(|member| {
+                    member_access(member, scope.node, context) == Access::Public
+                });
                 if public {
                     scope.exported.clone()
                 } else {
@@ -899,6 +1210,8 @@ impl LanguageSpec for Cpp {
     /// give one answer, the definition keeps its kind and its unknown visibility.
     fn link(&self, symbols: &mut [Linked<'_>]) {
         let mut updates = Vec::new();
+        let scopes = scopes_by_path(symbols);
+        let declarations = declarations(symbols);
         for (position, definition) in symbols.iter().enumerate() {
             let symbol = &definition.symbol;
             if symbol.receiver_type.is_none() || !matches!(symbol.exported, Exported::Unknown(_)) {
@@ -906,7 +1219,7 @@ impl LanguageSpec for Cpp {
             }
             let scope_path = &definition.facts.container_path;
             let name = format!("{}::{}", scope_path.join("::"), symbol.name);
-            let outcome = match owner(symbols, scope_path) {
+            let outcome = match owner(&scopes, scope_path) {
                 Owner::Missing => Err(format!(
                     "the index has no scope `{}`",
                     scope_path.join("::")
@@ -915,9 +1228,9 @@ impl LanguageSpec for Cpp {
                     "more than one definition has the name `{}`",
                     scope_path.join("::")
                 )),
-                Owner::Type => declaration(symbols, position, false)
+                Owner::Type => declaration(&declarations, definition, false)
                     .map_err(|problem| format!("{problem} `{name}`")),
-                Owner::Namespace => declaration(symbols, position, true)
+                Owner::Namespace => declaration(&declarations, definition, true)
                     .map_err(|problem| format!("{problem} `{name}`")),
             };
             updates.push((position, outcome));
@@ -1014,6 +1327,74 @@ mod tests {
                 "Method go Local 3-3 not_exported",
             ]
         );
+    }
+
+    fn parameter_counts(source: &str) -> Vec<Option<usize>> {
+        let parsed = crate::parser::Parser::new()
+            .parse(
+                source.as_bytes(),
+                Language::Cpp,
+                std::path::Path::new("file.cpp"),
+            )
+            .unwrap();
+        crate::index::extract::extract_file(&parsed, "file.cpp")
+            .link_facts
+            .iter()
+            .map(|facts| facts.parameter_count)
+            .collect()
+    }
+
+    /// An explicit specialization of a function template is a definition of its own. Its name is
+    /// the name of the template, as `complexity` gives it, without the template arguments.
+    #[test]
+    fn test_an_explicit_specialization_of_a_function_template_is_a_symbol() {
+        let source = "template <typename T> T free_template(T v) { return v; }\ntemplate <> int free_template<int>(int v) { return v + 1; }\n";
+        assert_eq!(
+            rows(Language::Cpp, source),
+            [
+                "Function free_template - 1-1 exported",
+                "Function free_template - 2-2 exported",
+            ]
+        );
+        assert_eq!(
+            symbols(Language::Cpp, source)[1].signature,
+            "int free_template<int>(int v)"
+        );
+        assert_eq!(parameter_counts(source), [Some(1), Some(1)]);
+    }
+
+    /// A conversion operator is named by its text before the parameters, with each run of spaces
+    /// as one space, as `complexity` gives it.
+    #[test]
+    fn test_a_conversion_operator_is_a_symbol_with_its_full_type() {
+        let source = "struct S {\n  operator int() { return 0; }\n  operator const int*() const { return 0; }\n  operator   unsigned\n    long() { return 0; }\n};\nS::operator bool() const { return true; }\n";
+        assert_eq!(
+            rows_in(Language::Cpp, "s.hpp", source),
+            [
+                "Struct S - 1-6 exported",
+                "Method operator int S 2-2 exported",
+                "Method operator const int* S 3-3 exported",
+                "Method operator unsigned long S 4-5 exported",
+                "Method operator bool S 7-7 unknown",
+            ]
+        );
+        assert_eq!(parameter_counts(source)[1..], [Some(0); 4]);
+    }
+
+    /// A specialization of a member template outside its class keeps its name with the template
+    /// arguments.
+    #[test]
+    fn test_a_qualified_specialization_of_a_member_template_keeps_its_name() {
+        let source = "template <typename T> struct Out { template <typename U> void g(); };\ntemplate <> template <> void Out<int>::g<char>() {}\n";
+        assert_eq!(
+            rows(Language::Cpp, source),
+            [
+                "Struct Out - 1-1 not_exported",
+                "Method g Out 1-1 not_exported",
+                "Method g<char> Out 2-2 unknown",
+            ]
+        );
+        assert_eq!(keys(Language::Cpp, source)[2], "file#Out.g<char>");
     }
 
     #[test]

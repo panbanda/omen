@@ -2,10 +2,12 @@
 
 use tree_sitter::Node;
 
-use crate::index::extract::{Context, DefinitionRule, Draft, LanguageSpec, NameRule, ScopeRole};
+use crate::index::extract::{
+    item_count, Context, DefinitionRule, Draft, LanguageSpec, NameRule, ScopeRole,
+};
 use crate::index::model::{Exported, Span, SymbolKind};
 
-use crate::index::model::{ImportBinding, ImportKind};
+use crate::index::model::{ImportBinding, ImportKind, ReferenceKind};
 
 const IMPORT_DECLARATION: &str = "import_declaration";
 const PACKAGE_DECLARATION: &str = "package_declaration";
@@ -13,12 +15,27 @@ const SCOPED_IDENTIFIER: &str = "scoped_identifier";
 const IDENTIFIER: &str = "identifier";
 const ASTERISK: &str = "asterisk";
 
-use crate::index::calls::{CallSyntax, LocalName};
+use crate::index::calls::{
+    value_range, Argument, Call, CallSyntax, Callee, ConstructionTarget, LocalName,
+};
+
+const ENUM_CONSTANT: &str = "enum_constant";
+const ENUM_BODY_DECLARATIONS: &str = "enum_body_declarations";
+const CONSTRUCTOR_DECLARATION: &str = "constructor_declaration";
+/// The tag of the memo entries with the constructor of an enum.
+const CONSTRUCTORS_MEMO: u8 = 1;
 
 const LOCAL_VARIABLE_DECLARATION: &str = "local_variable_declaration";
 const FIELD_DECLARATION: &str = "field_declaration";
 const ENHANCED_FOR_STATEMENT: &str = "enhanced_for_statement";
 const SPREAD_PARAMETER: &str = "spread_parameter";
+const CATCH_FORMAL_PARAMETER: &str = "catch_formal_parameter";
+const CATCH_TYPE: &str = "catch_type";
+const RESOURCE: &str = "resource";
+const TRY_WITH_RESOURCES: &str = "try_with_resources_statement";
+const INSTANCEOF_EXPRESSION: &str = "instanceof_expression";
+const TYPE_PATTERN: &str = "type_pattern";
+const RECORD_PATTERN_COMPONENT: &str = "record_pattern_component";
 
 /// The dimensions after a name, as `[][]` in `Item values[][]`, without white space.
 fn dimensions_text(text: &str) -> String {
@@ -171,6 +188,65 @@ fn collect_type_names(node: Node<'_>, context: &Context<'_, '_>, out: &mut Vec<S
     }
 }
 
+/// The name that `value instanceof Type name`, `case Type name`, or a part of
+/// a record pattern binds.
+fn pattern_name(node: Node<'_>, context: &Context<'_, '_>, out: &mut Vec<LocalName>) {
+    let mut cursor = node.walk();
+    let (type_node, name) = if node.kind() == INSTANCEOF_EXPRESSION {
+        (
+            node.child_by_field_name("right"),
+            node.child_by_field_name("name"),
+        )
+    } else {
+        let parts: Vec<Node<'_>> = node
+            .named_children(&mut cursor)
+            .filter(|part| !part.is_extra())
+            .collect();
+        match parts.as_slice() {
+            [.., type_node, name] => (Some(*type_node), Some(*name)),
+            _ => return,
+        }
+    };
+    let Some(name) = name.filter(|name| name.kind() == IDENTIFIER) else {
+        return;
+    };
+    out.push(LocalName {
+        type_name: type_node
+            .map(|declared| context.text(declared))
+            .filter(|declared| declared != "var"),
+        visible: Some(pattern_block(node, context)),
+        ..LocalName::untyped(context.text(name))
+    });
+}
+
+/// The bytes in which a name of a pattern is visible. The name of a condition
+/// is visible in the rest of the condition and in the statement that runs when
+/// the pattern matches. After `if (!(value instanceof Type name)) return;` the
+/// name is visible in the rest of the block.
+fn pattern_block(node: Node<'_>, context: &Context<'_, '_>) -> std::ops::Range<usize> {
+    let start = node.start_byte();
+    let mut negated = false;
+    for scope in context.ancestors.iter().rev() {
+        let end = match scope.kind() {
+            "unary_expression" => {
+                negated = true;
+                continue;
+            }
+            "switch_rule" | "switch_block_statement_group" => return scope.byte_range(),
+            "if_statement" | "ternary_expression" if !negated => {
+                scope.child_by_field_name("consequence")
+            }
+            "while_statement" | "for_statement" if !negated => scope.child_by_field_name("body"),
+            "block" | "constructor_body" | LAMBDA_EXPRESSION => Some(*scope),
+            kind if !negated && kind.ends_with("_statement") => Some(*scope),
+            LOCAL_VARIABLE_DECLARATION | FIELD_DECLARATION => Some(*scope),
+            _ => continue,
+        };
+        return start..end.map_or(node.end_byte(), |end| end.end_byte());
+    }
+    node.byte_range()
+}
+
 impl LanguageSpec for Java {
     fn value_syntax(&self) -> crate::index::calls::ValueSyntax {
         super::values::JAVA
@@ -217,8 +293,58 @@ impl LanguageSpec for Java {
             ENHANCED_FOR_STATEMENT,
             SPREAD_PARAMETER,
             LAMBDA_EXPRESSION,
+            CATCH_FORMAL_PARAMETER,
+            RESOURCE,
+            INSTANCEOF_EXPRESSION,
+            TYPE_PATTERN,
+            RECORD_PATTERN_COMPONENT,
         ]);
         kinds
+    }
+
+    fn call_kinds(&self) -> Vec<&'static str> {
+        let mut kinds = self.call_syntax().call_kinds();
+        kinds.push(ENUM_CONSTANT);
+        kinds
+    }
+
+    /// The enum constant `RED(1)` calls a constructor of the enum. A constant
+    /// without arguments calls it too when the enum declares one.
+    fn call<'tree>(&self, node: Node<'tree>, context: &Context<'_, 'tree>) -> Option<Call<'tree>> {
+        if node.kind() != ENUM_CONSTANT {
+            return self.call_syntax().call(node, context);
+        }
+        let body = context.parent(node)?;
+        let name = context.parent(body)?.child_by_field_name("name")?;
+        let constructors = context.memoized_nodes((body.id(), CONSTRUCTORS_MEMO), || {
+            let children = |node: Node<'tree>, kind: &str| -> Vec<Node<'tree>> {
+                let mut cursor = node.walk();
+                node.named_children(&mut cursor)
+                    .filter(|child| child.kind() == kind)
+                    .collect()
+            };
+            children(body, ENUM_BODY_DECLARATIONS)
+                .into_iter()
+                .flat_map(|declarations| children(declarations, CONSTRUCTOR_DECLARATION))
+                .collect()
+        });
+        if constructors.is_empty() {
+            return None;
+        }
+        let arguments = node.child_by_field_name("arguments");
+        Some(Call {
+            callee: Callee {
+                name_node: node.child_by_field_name("name")?,
+                receiver: None,
+                qualifier: None,
+                target: Some(ConstructionTarget {
+                    name: context.text(name),
+                    nullable: false,
+                }),
+            },
+            kind: ReferenceKind::Construct,
+            arguments: vec![Argument::Other; arguments.map_or(0, item_count)],
+        })
     }
 
     fn call_hook_kinds(&self) -> Vec<&'static str> {
@@ -226,6 +352,13 @@ impl LanguageSpec for Java {
             LOCAL_VARIABLE_DECLARATION,
             ENHANCED_FOR_STATEMENT,
             SPREAD_PARAMETER,
+            CATCH_FORMAL_PARAMETER,
+            CATCH_TYPE,
+            RESOURCE,
+            TRY_WITH_RESOURCES,
+            INSTANCEOF_EXPRESSION,
+            TYPE_PATTERN,
+            RECORD_PATTERN_COMPONENT,
         ]
     }
 
@@ -238,15 +371,57 @@ impl LanguageSpec for Java {
             let field = |field| node.child_by_field_name(field);
             if let (Some(name), Some(values)) = (field("name"), field("value")) {
                 out.push(LocalName {
-                    name: context.text(name),
                     type_name: field("type").map(|declared| context.text(declared)),
-                    value_start: Some(values.start_byte()),
-                    is_parameter: false,
+                    value: Some(value_range(values)),
                     element: true,
-                    result_index: None,
-                    visible: None,
+                    visible: field("body").map(|body| body.byte_range()),
+                    ..LocalName::untyped(context.text(name))
                 });
             }
+            return;
+        }
+        if [CATCH_FORMAL_PARAMETER, RESOURCE].contains(&node.kind()) {
+            // `catch (Type name)` and `try (Type name = value)`. A name for two
+            // or more types has no known type.
+            let field = |field| node.child_by_field_name(field);
+            let Some(name) = field("name").filter(|name| name.kind() == IDENTIFIER) else {
+                return;
+            };
+            let mut cursor = node.walk();
+            let caught = node
+                .named_children(&mut cursor)
+                .find(|child| child.kind() == CATCH_TYPE)
+                .filter(|types| types.named_child_count() == 1)
+                .and_then(|types| types.named_child(0));
+            let statement = context
+                .ancestors
+                .iter()
+                .rev()
+                .take(2)
+                .find(|scope| ["catch_clause", TRY_WITH_RESOURCES].contains(&scope.kind()));
+            let end = statement
+                .and_then(|statement| statement.child_by_field_name("body"))
+                .map_or(node.end_byte(), |body| body.end_byte());
+            let value = field("value");
+            let local = LocalName {
+                type_name: caught
+                    .or(field("type"))
+                    .map(|declared| context.text(declared)),
+                value: value.map(value_range),
+                visible: Some(node.start_byte()..end),
+                ..LocalName::untyped(context.text(name))
+            };
+            out.push(local.with_cast(value, context));
+            return;
+        }
+        if [
+            INSTANCEOF_EXPRESSION,
+            TYPE_PATTERN,
+            RECORD_PATTERN_COMPONENT,
+        ]
+        .contains(&node.kind())
+        {
+            pattern_name(node, context, out);
             return;
         }
         if node.kind() == LAMBDA_EXPRESSION {
@@ -267,13 +442,8 @@ impl LanguageSpec for Java {
             }
             for name in names {
                 out.push(LocalName {
-                    name: context.text(name),
-                    type_name: None,
-                    value_start: None,
                     is_parameter: true,
-                    element: false,
-                    result_index: None,
-                    visible: None,
+                    ..LocalName::untyped(context.text(name))
                 });
             }
             return;
@@ -291,13 +461,9 @@ impl LanguageSpec for Java {
                 .find(|child| ![VARIABLE_DECLARATOR, "modifiers"].contains(&child.kind()));
             if let (Some(name), Some(element)) = (name, element) {
                 out.push(LocalName {
-                    name: context.text(name),
                     type_name: Some(format!("{}[]", context.text(*element))),
-                    value_start: None,
                     is_parameter: true,
-                    element: false,
-                    result_index: None,
-                    visible: None,
+                    ..LocalName::untyped(context.text(name))
                 });
             }
             return;
@@ -317,6 +483,12 @@ impl LanguageSpec for Java {
         let type_name = node
             .child_by_field_name("type")
             .map(|type_name| context.text(type_name));
+        // A variable of `for (Type name = value; ...)` is visible in the loop.
+        let visible = context
+            .ancestors
+            .last()
+            .filter(|parent| parent.kind() == "for_statement")
+            .map(|statement| statement.byte_range());
         let mut cursor = node.walk();
         for declarator in node.children_by_field_name("declarator", &mut cursor) {
             let Some(name) = declarator.child_by_field_name("name") else {
@@ -326,17 +498,14 @@ impl LanguageSpec for Java {
                 .child_by_field_name("dimensions")
                 .map(|dimensions| dimensions_text(&context.text(dimensions)))
                 .unwrap_or_default();
-            out.push(LocalName {
-                name: context.text(name),
+            let value = declarator.child_by_field_name("value");
+            let local = LocalName {
                 type_name: type_name.clone().map(|declared| declared + &dimensions),
-                value_start: declarator
-                    .child_by_field_name("value")
-                    .map(|value| value.start_byte()),
-                is_parameter: false,
-                element: false,
-                result_index: None,
-                visible: None,
-            });
+                value: value.map(value_range),
+                visible: visible.clone(),
+                ..LocalName::untyped(context.text(name))
+            };
+            out.push(local.with_cast(value, context));
         }
     }
 

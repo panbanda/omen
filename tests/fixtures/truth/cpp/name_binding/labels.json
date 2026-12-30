@@ -1,0 +1,222 @@
+{
+  "version": 1,
+  "language": "cpp",
+  "split": "development",
+  "oracle": "Author-reviewed. `g++ -std=c++17 -fsyntax-only` accepts the file. The harness does not run the code. The case checks which definition a name names at a call.",
+  "closed_world": false,
+  "symbols": [
+    {
+      "label": "pick_int",
+      "category": "free_function",
+      "file": "main.cpp",
+      "name": "pick",
+      "kind": "function",
+      "container": null,
+      "start_line": 7,
+      "end_line": 9,
+      "exported": true
+    },
+    {
+      "label": "pick_pointer",
+      "category": "free_function",
+      "file": "main.cpp",
+      "name": "pick",
+      "kind": "function",
+      "container": null,
+      "start_line": 11,
+      "end_line": 13,
+      "exported": true
+    },
+    {
+      "label": "make",
+      "category": "free_function",
+      "file": "main.cpp",
+      "name": "make",
+      "kind": "function",
+      "container": null,
+      "start_line": 15,
+      "end_line": 17,
+      "exported": true
+    },
+    {
+      "label": "scale",
+      "category": "free_function",
+      "file": "main.cpp",
+      "name": "scale",
+      "kind": "function",
+      "container": null,
+      "start_line": 19,
+      "end_line": 21,
+      "exported": true
+    },
+    {
+      "label": "helper",
+      "category": "free_function",
+      "file": "main.cpp",
+      "name": "helper",
+      "kind": "function",
+      "container": null,
+      "start_line": 23,
+      "end_line": 25,
+      "exported": true
+    },
+    {
+      "label": "help",
+      "category": "method",
+      "file": "main.cpp",
+      "name": "help",
+      "kind": "method",
+      "container": "Outer",
+      "start_line": 29,
+      "end_line": 31,
+      "exported": false
+    },
+    {
+      "label": "callsOuter",
+      "category": "method",
+      "file": "main.cpp",
+      "name": "callsOuter",
+      "kind": "method",
+      "container": "Inner",
+      "start_line": 35,
+      "end_line": 37,
+      "exported": false
+    },
+    {
+      "label": "valueArgument",
+      "category": "free_function",
+      "file": "main.cpp",
+      "name": "valueArgument",
+      "kind": "function",
+      "container": null,
+      "start_line": 41,
+      "end_line": 43,
+      "exported": true
+    },
+    {
+      "label": "pointerArgument",
+      "category": "free_function",
+      "file": "main.cpp",
+      "name": "pointerArgument",
+      "kind": "function",
+      "container": null,
+      "start_line": 45,
+      "end_line": 47,
+      "exported": true
+    },
+    {
+      "label": "typeArguments",
+      "category": "free_function",
+      "file": "main.cpp",
+      "name": "typeArguments",
+      "kind": "function",
+      "container": null,
+      "start_line": 49,
+      "end_line": 51,
+      "exported": true
+    },
+    {
+      "label": "defaultValue",
+      "category": "free_function",
+      "file": "main.cpp",
+      "name": "defaultValue",
+      "kind": "function",
+      "container": null,
+      "start_line": 53,
+      "end_line": 55,
+      "exported": true
+    },
+    {
+      "label": "structuredBinding",
+      "category": "free_function",
+      "file": "main.cpp",
+      "name": "structuredBinding",
+      "kind": "function",
+      "container": null,
+      "start_line": 57,
+      "end_line": 60,
+      "exported": true
+    },
+    {
+      "label": "cast",
+      "category": "free_function",
+      "file": "main.cpp",
+      "name": "cast",
+      "kind": "function",
+      "container": null,
+      "start_line": 62,
+      "end_line": 64,
+      "exported": true
+    }
+  ],
+  "calls": [
+    {
+      "label": "specialization_for_a_value",
+      "category": "ambiguous",
+      "caller": "valueArgument",
+      "line": 42,
+      "callee_text": "pick",
+      "expected": [
+        "pick_int"
+      ]
+    },
+    {
+      "label": "specialization_for_a_pointer",
+      "category": "ambiguous",
+      "caller": "pointerArgument",
+      "line": 46,
+      "callee_text": "pick",
+      "expected": [
+        "pick_pointer"
+      ]
+    },
+    {
+      "label": "function_template",
+      "category": "bare_local",
+      "caller": "typeArguments",
+      "line": 50,
+      "callee_text": "make",
+      "expected": [
+        "make"
+      ]
+    },
+    {
+      "label": "default_argument",
+      "category": "bare_local",
+      "caller": "defaultValue",
+      "line": 54,
+      "callee_text": "scale",
+      "expected": [
+        "scale"
+      ]
+    },
+    {
+      "label": "structured_binding",
+      "category": "shadowing",
+      "caller": "structuredBinding",
+      "line": 59,
+      "callee_text": "helper",
+      "expected": []
+    },
+    {
+      "label": "member_of_the_outer_class",
+      "category": "bare_local",
+      "caller": "callsOuter",
+      "line": 36,
+      "callee_text": "help",
+      "expected": [
+        "help"
+      ]
+    },
+    {
+      "label": "cast_receiver",
+      "category": "declared_type_receiver",
+      "caller": "cast",
+      "line": 63,
+      "callee_text": "help",
+      "expected": [
+        "help"
+      ]
+    }
+  ]
+}

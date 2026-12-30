@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "language": "python",
+  "split": "development",
+  "oracle": "Author-reviewed. The harness does not run the code. CPython 3 accepts the files. `app/patch.py` assigns `builtins.print`, thus after an import of `app.patch` the bare `print` in `app/main.py` calls `quiet`, and before it the builtin. The source does not show which, so the call must not be External. No file changes `len`, thus `len` is the builtin.",
+  "closed_world": false,
+  "symbols": [
+    {"label": "quiet", "category": "free_function", "file": "app/patch.py", "name": "quiet", "kind": "function", "container": null, "start_line": 4, "end_line": 5, "exported": true},
+    {"label": "run", "category": "free_function", "file": "app/main.py", "name": "run", "kind": "function", "container": null, "start_line": 1, "end_line": 3, "exported": true}
+  ],
+  "calls": [
+    {"label": "patched_builtin", "category": "ambiguous", "caller": "run", "line": 2, "callee_text": "print", "expected": [], "status": "not_external"},
+    {"label": "builtin_that_no_file_changes", "category": "external", "caller": "run", "line": 3, "callee_text": "len", "expected": [], "status": "external"}
+  ]
+}

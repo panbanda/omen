@@ -27,6 +27,7 @@ expression: "shape(&response, &dynamic_key_objects)"
                 "commits_a": "number",
                 "commits_b": "number",
                 "coupling_strength": "number",
+                "dependency": "string",
                 "file_a": "string",
                 "file_b": "string",
                 "is_test": "bool"
@@ -37,10 +38,12 @@ expression: "shape(&response, &dynamic_key_objects)"
             "period_days": "number",
             "summary": {
               "avg_coupling_strength": "number",
+              "hidden_couplings": "number",
               "max_coupling_strength": "number",
               "strong_couplings": "number",
               "total_couplings": "number",
-              "total_files_analyzed": "number"
+              "total_files_analyzed": "number",
+              "unknown_dependencies": "number"
             }
           },
           "returned": "number",

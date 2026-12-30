@@ -1,5 +1,8 @@
 use std::path::Path;
 
+use jiff::tz::Offset;
+use jiff::Timestamp;
+
 /// Return the percentile at the rounded `p / 100 * (len - 1)` index.
 ///
 /// This definition selects the nearest observed value without interpolation.
@@ -49,4 +52,20 @@ pub fn is_test_file(path: impl AsRef<Path>) -> bool {
                 .rev()
                 .nth(1)
                 .is_some_and(|segment| segment == "test" || segment == "spec"))
+}
+
+/// The RFC 3339 text of `time` in UTC, with the numeric offset `+00:00`.
+pub fn rfc3339(time: Timestamp) -> String {
+    time.display_with_offset(Offset::UTC).to_string()
+}
+
+/// The number of full days of 24 hours from `start` to `end`. It is negative when `end` is
+/// before `start`.
+pub fn full_days(start: Timestamp, end: Timestamp) -> i64 {
+    end.duration_since(start).as_hours() / 24
+}
+
+/// The lowercase hexadecimal text of `bytes`, for a digest.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }

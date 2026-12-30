@@ -2241,14 +2241,15 @@ impl<'a> Context<'a> {
         };
         // The first `main` of each container path. A later `main` that is the
         // same item under a different `cfg` condition is not a second entry point.
-        let mut first_mains: std::collections::HashMap<&[String], usize> = Default::default();
+        let mut first_mains: std::collections::HashMap<&crate::index::name_path::NamePath, usize> =
+            Default::default();
         for (position, symbol) in self.file.symbols.iter().enumerate() {
             if symbol.name != main_name
                 || !matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method)
             {
                 continue;
             }
-            let path = self.file.link_facts[position].container_path.as_slice();
+            let path = &self.file.link_facts[position].container_path;
             let first = *first_mains.entry(path).or_insert(position);
             if self.file.are_condition_twins(&[first, position]) {
                 continue;
@@ -3270,7 +3271,7 @@ pub(super) mod tests {
     use crate::index::extract::{extract_file, link_files};
     use crate::index::imports::{resolve_imports, Manifests};
     use crate::index::resolve::resolve_references;
-    pub(super) use crate::index::timing::{assert_scales_linearly, assert_scales_linearly_above};
+    pub(super) use crate::index::timing::{assert_scales_linearly, assert_scales_linearly_at};
     use crate::parser::Parser;
 
     /// The entry points of one file, found on a thread with a small stack.
@@ -4220,11 +4221,11 @@ func makeHandler(callback func(error)) http.Handler { return nil }
         assert!(!small.is_empty());
     }
 
-    /// `eval`, `call_function`, and `walk_declared` read a chain of more factories than the
-    /// limit of the evaluation.
+    /// `call_function` and `walk_declared` read a chain of more factories than the limit of the
+    /// recursion.
     #[test]
     fn go_routes_from_a_chain_of_factories_longer_than_the_limit() {
-        let count = super::go_routes::EVAL_DEPTH_LIMIT + 100;
+        let count = super::go_routes::FACTORY_DEPTH_LIMIT + 100;
         let mut body = String::new();
         for index in 0..count {
             body.push_str(&format!(
@@ -4237,6 +4238,7 @@ func makeHandler(callback func(error)) http.Handler { return nil }
         ));
         let (small, large) = go_routes_on_small_and_large_stack(go_source(&[CHI], &body));
         assert_eq!(small, large);
+        assert_eq!(small, ["chi GET /x [] list"]);
     }
     const ECHO: &str = "\"github.com/labstack/echo/v4\"";
     const MUX: &str = "\"github.com/gorilla/mux\"";
@@ -4365,7 +4367,10 @@ func subRouter() chi.Router {
         );
         assert_eq!(
             go_routes(&[("main.go", &source)]),
-            ["chi GET /inline/ [logger] show"]
+            [
+                "chi GET /inline/ [logger] show",
+                "chi GET /sub/ [logger] list"
+            ]
         );
     }
 
@@ -4931,7 +4936,7 @@ func routes() {
     }
 
     #[test]
-    fn a_call_in_another_file_that_mounts_a_factory_removes_its_routes() {
+    fn a_call_in_another_file_that_mounts_a_factory_leaves_its_path_unresolved() {
         let router = factory_file("NewRouter", "/x");
         let main = go_file(
             &[CHI],
@@ -4939,7 +4944,7 @@ func routes() {
         );
         assert_eq!(
             go_routes(&[("router.go", &router), ("main.go", &main)]),
-            Vec::<String>::new()
+            ["chi GET <unresolved>/x [] list"]
         );
     }
     #[test]
@@ -4954,7 +4959,7 @@ func routes() {
         );
         assert_eq!(
             go_routes(&[("a_main.go", &main), ("b_router.go", &router)]),
-            Vec::<String>::new()
+            ["chi GET <unresolved>/x [] list"]
         );
     }
 
@@ -4970,7 +4975,10 @@ func routes() {
         );
         assert_eq!(
             go_routes(&[("a_main.go", &main), ("b_router.go", &router)]),
-            Vec::<String>::new()
+            [
+                "chi GET <unresolved>/a [] list",
+                "chi GET <unresolved>/b [] list"
+            ]
         );
     }
 
@@ -5013,7 +5021,7 @@ func routes() {
     }
 
     #[test]
-    fn a_caller_that_adds_middleware_to_the_result_of_a_factory_blocks_its_routes() {
+    fn a_caller_that_adds_middleware_to_the_result_of_a_factory_leaves_its_routes_unresolved() {
         let source = go_source(
             &[CHI, ECHO, GIN, MUX],
             r#"func NewEcho() *echo.Echo {
@@ -5052,7 +5060,15 @@ func serve() {
 }
 "#,
         );
-        assert_eq!(go_routes(&[("main.go", &source)]), Vec::<String>::new());
+        assert_eq!(
+            go_routes(&[("main.go", &source)]),
+            [
+                "echo GET <unresolved>/e [] show",
+                "gin GET <unresolved>/g [] show",
+                "chi GET <unresolved>/c [] show",
+                "gorilla/mux ANY <unresolved>/m [] show"
+            ]
+        );
     }
 
     #[test]
@@ -5112,7 +5128,7 @@ func outside() {
         );
         assert_eq!(
             go_routes(&[("a_main.go", &main), ("b_server.go", &server)]),
-            Vec::<String>::new()
+            ["chi GET <unresolved>/x [] list"]
         );
     }
 
@@ -5280,7 +5296,7 @@ func routes() {
     }
 
     #[test]
-    fn a_wrapper_type_with_a_method_of_the_framework_gives_no_entry_for_its_factory() {
+    fn a_wrapper_type_with_a_method_of_the_framework_leaves_the_path_of_its_factory_unresolved() {
         let source = go_source(
             &[CHI],
             r#"type Server struct{ *chi.Mux }
@@ -5322,7 +5338,11 @@ func serve() {
         );
         assert_eq!(
             go_routes(&[("main.go", &source)]),
-            ["chi GET /real [] list"]
+            [
+                "chi GET <unresolved>/ghost [] list",
+                "chi GET /real [] list",
+                "chi GET <unresolved>/hidden [] list"
+            ]
         );
     }
 
@@ -5474,7 +5494,7 @@ func routes() {
     }
 
     #[test]
-    fn a_generic_wrapper_type_with_a_serve_method_gives_no_entry_for_its_factory() {
+    fn a_generic_wrapper_type_with_a_serve_method_leaves_the_path_of_its_factory_unresolved() {
         let source = go_source(
             &[CHI],
             r#"type Server[T any] struct{ *chi.Mux }
@@ -5505,7 +5525,10 @@ func serve() {
         );
         assert_eq!(
             go_routes(&[("main.go", &source)]),
-            ["chi GET /real [] list"]
+            [
+                "chi GET <unresolved>/ghost [] list",
+                "chi GET /real [] list"
+            ]
         );
     }
 
@@ -5628,7 +5651,12 @@ func serve() {
         );
         assert_eq!(
             go_routes(&[("main.go", &source)]),
-            ["chi GET /real [] list"]
+            [
+                "chi GET <unresolved>/ghost-a [] list",
+                "chi GET <unresolved>/ghost-b [] list",
+                "chi GET /real [] list",
+                "chi GET <unresolved>/ghost-c [] list"
+            ]
         );
     }
 
@@ -5647,7 +5675,11 @@ func serve() {
                 ("c/twice.go", twice),
                 ("c/again.go", twice_again),
             ]),
-            ["chi GET /real [] show"]
+            [
+                "chi GET <unresolved>/ghost [] show",
+                "chi GET /real [] show",
+                "chi GET <unresolved>/twice [] show"
+            ]
         );
     }
 
@@ -6361,7 +6393,7 @@ func routes() {
     }
 
     #[test]
-    fn a_caller_that_registers_on_the_result_of_a_factory_has_no_known_order_with_it() {
+    fn a_caller_that_registers_on_the_result_of_a_factory_comes_after_it() {
         let chi = go_source(
             &[CHI],
             r#"func newAPI() *chi.Mux { r := chi.NewRouter(); r.Get("/x", show); return r }
@@ -6373,12 +6405,9 @@ func main() {
 }
 "#,
         );
-        // chi keeps the last registration of a key. The walk reads `newAPI` where the file
-        // declares it, and the order of two bodies is not known, so both routes stay.
-        assert_eq!(
-            go_routes(&[("main.go", &chi)]),
-            ["chi GET /x [] show", "chi GET /x [] list"]
-        );
+        // chi keeps the last registration of a key, and `newAPI` returns before `main` has the
+        // router.
+        assert_eq!(go_routes(&[("main.go", &chi)]), ["chi GET /x [] list"]);
         let api = go_source(
             &[CHI],
             "func newAPI() *chi.Mux { r := chi.NewRouter(); r.Get(\"/x\", show); return r }\n",
@@ -6389,7 +6418,7 @@ func main() {
         );
         assert_eq!(
             go_routes(&[("api.go", &api), ("main.go", &main)]),
-            Vec::<String>::new()
+            ["chi GET <unresolved>/x [] show"]
         );
         let mux = go_source(
             &[MUX],
@@ -6402,11 +6431,10 @@ func main() {
 }
 "#,
         );
-        // gorilla/mux takes the first route that matches, and the order of two bodies is not
-        // known.
+        // gorilla/mux takes the first route that matches.
         assert_eq!(
             go_routes(&[("main.go", &mux)]),
-            ["gorilla/mux ANY /x [] show", "gorilla/mux ANY /x [] list"]
+            ["gorilla/mux ANY /x [] show"]
         );
         let echo = go_source(
             &[ECHO],
@@ -6422,7 +6450,6 @@ func main() {
         assert_eq!(
             go_routes(&[("main.go", &echo)]),
             [
-                "echo GET /x [] show",
                 "echo GET /keep [] show",
                 "echo GET /x [] list",
                 "echo GET /other [] list"
@@ -6440,7 +6467,13 @@ func main() {
 }
 "#,
         );
-        assert_eq!(go_routes(&[("main.go", &twice)]), Vec::<String>::new());
+        assert_eq!(
+            go_routes(&[("main.go", &twice)]),
+            [
+                "chi GET <unresolved>/x [] show",
+                "chi GET <unresolved>/y [] list"
+            ]
+        );
     }
 
     #[test]
@@ -6692,8 +6725,35 @@ func routes() {
 
     // The ratio check runs only in the release timing step: a debug or coverage
     // build on a shared runner is too slow and too noisy for a ratio of times.
+    // `$small` is the size of the count test in the debug build. `start` is the
+    // small size of the ratio check, so that its time is above the floor of the
+    // check from the start. A scenario that is fast at each size that it can
+    // have runs `repeat` times for each measure.
     macro_rules! go_timing {
         ($scenario:ident, $small_test:ident, $large_test:ident, $small:expr, $large:expr, $expected:expr) => {
+            go_timing!(
+                $scenario,
+                $small_test,
+                $large_test,
+                $small,
+                $large,
+                $expected,
+                start = $small
+            );
+        };
+        ($scenario:ident, $small_test:ident, $large_test:ident, $small:expr, $large:expr, $expected:expr, start = $start:expr) => {
+            go_timing!(
+                $scenario,
+                $small_test,
+                $large_test,
+                $small,
+                $large,
+                $expected,
+                start = $start,
+                repeat = 1
+            );
+        };
+        ($scenario:ident, $small_test:ident, $large_test:ident, $small:expr, $large:expr, $expected:expr, start = $start:expr, repeat = $repeat:expr) => {
             #[test]
             fn $small_test() {
                 assert_found_counts($small, $scenario, $expected);
@@ -6702,13 +6762,10 @@ func routes() {
             #[test]
             #[ignore = "timing: run in release"]
             fn $large_test() {
-                assert_scales_linearly_above(
-                    stringify!($scenario),
-                    $small,
-                    std::time::Duration::from_millis(300),
-                    |size| $scenario(size).1,
-                );
-                let (_, took) = $scenario($large);
+                assert_scales_linearly(stringify!($scenario), $start, |size| {
+                    (0..$repeat).map(|_| $scenario(size).1).sum()
+                });
+                let (_, took) = crate::index::timing::on_one_thread(|| $scenario($large));
                 assert!(took < std::time::Duration::from_secs(20), "took {took:?}");
             }
         };
@@ -6735,7 +6792,8 @@ func routes() {
         timing_ten_thousand_handlers_and_registrations_are_read_in_linear_time,
         1_000,
         10_000,
-        |count| count
+        |count| count,
+        start = 8_000
     );
 
     fn scenario_returned_routers(count: usize) -> Search {
@@ -6756,7 +6814,8 @@ func routes() {
         timing_a_function_with_many_returned_routers_is_read_in_linear_time,
         600,
         5_000,
-        |_| 0
+        |_| 0,
+        start = 4_800
     );
 
     fn scenario_mount_chain(count: usize) -> Search {
@@ -6856,7 +6915,8 @@ func routes() {
         timing_ten_thousand_wrapped_handlers_are_read_in_linear_time,
         1_250,
         10_000,
-        |count| count
+        |count| count,
+        start = 10_000
     );
 
     fn scenario_mentioned_factories(count: usize) -> Search {
@@ -6880,7 +6940,8 @@ func routes() {
         timing_many_factories_with_one_name_that_are_mentioned_are_read_in_linear_time,
         600,
         5_000,
-        |_| 0
+        |count| count,
+        start = 2_400
     );
 
     fn scenario_parents_of_one_router(count: usize) -> Search {
@@ -6906,7 +6967,8 @@ func routes() {
         timing_one_router_that_many_parents_mount_is_read_in_linear_time,
         600,
         5_000,
-        |_| 0
+        |_| 0,
+        start = 2_400
     );
 
     fn scenario_servemux_variables(count: usize) -> Search {
@@ -6927,7 +6989,8 @@ func routes() {
         timing_ten_thousand_servemux_variables_are_read_in_linear_time,
         1_250,
         10_000,
-        |count| count
+        |count| count,
+        start = 10_000
     );
 
     fn scenario_group_chain(count: usize) -> Search {
@@ -6949,7 +7012,8 @@ func routes() {
         timing_a_chain_of_twenty_thousand_groups_is_read_in_linear_time,
         2_500,
         20_000,
-        |count| count
+        |count| count,
+        start = 10_000
     );
 
     fn scenario_wildcard_pattern(count: usize) -> Search {
@@ -6968,7 +7032,9 @@ func routes() {
         timing_a_pattern_with_a_hundred_thousand_wildcards_is_read_in_linear_time,
         12_500,
         100_000,
-        |_| 1
+        |_| 1,
+        start = 100_000,
+        repeat = 24
     );
 
     fn scenario_conditional_group_returns(count: usize) -> Search {
@@ -7009,7 +7075,8 @@ func routes() {
         timing_two_long_method_lists_are_intersected_in_linear_time,
         12_500,
         100_000,
-        |count| count
+        |count| count,
+        start = 25_000
     );
 
     fn scenario_nested_gin_groups(count: usize) -> Search {
@@ -7031,7 +7098,8 @@ func routes() {
         timing_ten_thousand_nested_gin_groups_join_paths_in_linear_time,
         7_500,
         60_000,
-        |_| 1
+        |_| 1,
+        start = 15_000
     );
 
     fn scenario_alias_chain(count: usize) -> Search {
@@ -7055,7 +7123,8 @@ func routes() {
         timing_a_chain_of_forty_thousand_aliases_is_resolved_in_linear_time,
         12_500,
         100_000,
-        |_| 1
+        |_| 1,
+        start = 25_000
     );
 
     fn scenario_gorilla_routes(count: usize) -> Search {
@@ -7074,7 +7143,8 @@ func routes() {
         timing_many_gorilla_routes_are_ordered_in_near_linear_time,
         7_500,
         60_000,
-        |count| count
+        |count| count,
+        start = 15_000
     );
 
     fn scenario_slash_groups(count: usize) -> Search {
@@ -7115,7 +7185,8 @@ func routes() {
         timing_many_package_variables_and_functions_cost_linear_time,
         2_500,
         20_000,
-        |_| 1
+        |_| 1,
+        start = 20_000
     );
 
     fn scenario_functions_in_one_file(count: usize) -> Search {
@@ -7135,7 +7206,8 @@ func routes() {
         timing_ten_thousand_functions_in_one_file_are_read_in_linear_time,
         1_250,
         10_000,
-        |_| 0
+        |_| 0,
+        start = 5_000
     );
 
     fn scenario_files_that_call_one_factory(count: usize) -> Search {
@@ -7162,7 +7234,8 @@ func routes() {
         timing_five_thousand_files_that_call_one_factory_are_read_in_linear_time,
         600,
         5_000,
-        |_| 1
+        |_| 1,
+        start = 9_600
     );
 
     fn scenario_calls_of_one_factory(count: usize) -> Search {
@@ -7190,7 +7263,8 @@ func routes() {
         timing_ten_thousand_calls_of_one_factory_are_read_in_linear_time,
         1_250,
         10_000,
-        |count| count
+        |count| count,
+        start = 5_000
     );
 
     fn scenario_factory_chain(steps: usize) -> Search {
@@ -7214,7 +7288,9 @@ func routes() {
         timing_a_chain_of_factories_that_call_each_other_twice_is_read_in_linear_time,
         10,
         30,
-        |_| 1
+        |_| 1,
+        start = 320,
+        repeat = 8
     );
 
     fn scenario_nested_blocks(depth: usize) -> Search {
@@ -7236,7 +7312,8 @@ func routes() {
         timing_many_nested_blocks_with_net_http_routes_cost_linear_time,
         1_000,
         20_000,
-        |depth| depth
+        |depth| depth,
+        start = 16_000
     );
 
     fn scenario_deep_expression(count: usize) -> Search {
@@ -7255,7 +7332,8 @@ func routes() {
         timing_a_deep_expression_costs_linear_time,
         12_500,
         200_000,
-        |_| 1
+        |_| 1,
+        start = 200_000
     );
 
     fn scenario_method_chain(count: usize) -> Search {
@@ -7268,17 +7346,22 @@ func routes() {
         (found.len(), took)
     }
 
+    // The index of a long method chain, outside the measure, takes time that grows with the
+    // square of the chain (#641). The case thus starts small and repeats.
     go_timing!(
         scenario_method_chain,
         a_long_method_chain_costs_linear_time,
         timing_a_long_method_chain_costs_linear_time,
         1_250,
         40_000,
-        |_| 0
+        |_| 0,
+        start = 5_000,
+        repeat = 3
     );
 
     #[test]
-    fn documented_gap_a_caller_in_another_file_that_registers_on_a_factory_result_gives_no_entry() {
+    fn documented_gap_a_caller_in_another_file_that_registers_on_a_factory_result_has_no_entry_of_its_own(
+    ) {
         let router = factory_file("NewRouter", "/x");
         let main = go_file(
             &["\"net/http\"", CHI],
@@ -7286,12 +7369,12 @@ func routes() {
         );
         assert_eq!(
             go_routes(&[("router.go", &router), ("main.go", &main)]),
-            Vec::<String>::new()
+            ["chi GET <unresolved>/x [] list"]
         );
     }
 
     #[test]
-    fn a_call_in_another_file_that_passes_the_result_on_gives_no_entry() {
+    fn a_call_in_another_file_that_passes_the_result_on_leaves_the_path_unresolved() {
         let router = factory_file("NewRouter", "/x");
         let other = factory_file("OtherRouter", "/z");
         let main = go_file(
@@ -7304,7 +7387,10 @@ func routes() {
                 ("other.go", &other),
                 ("router.go", &router)
             ]),
-            Vec::<String>::new()
+            [
+                "chi GET <unresolved>/z [] list",
+                "chi GET <unresolved>/x [] list"
+            ]
         );
     }
 
@@ -7328,7 +7414,10 @@ func routes() {
                 ("b_alias.go", &alias),
                 ("c_wrapper.go", &wrapper)
             ]),
-            Vec::<String>::new()
+            [
+                "chi GET <unresolved>/x [] list",
+                "chi GET <unresolved>/y [] list"
+            ]
         );
         let served = go_file(
             &["\"net/http\"", CHI],
@@ -7345,7 +7434,7 @@ func routes() {
     }
 
     #[test]
-    fn a_mention_of_a_factory_that_is_not_a_call_blocks_its_routes() {
+    fn a_mention_of_a_factory_that_is_not_a_call_leaves_its_path_unresolved() {
         let router = factory_file("NewRouter", "/x");
         let other = factory_file("OtherRouter", "/z");
         let main = go_file(
@@ -7358,7 +7447,10 @@ func routes() {
                 ("b_router.go", &router),
                 ("c_other.go", &other)
             ]),
-            Vec::<String>::new()
+            [
+                "chi GET <unresolved>/x [] list",
+                "chi GET <unresolved>/z [] list"
+            ]
         );
     }
 
@@ -7371,7 +7463,7 @@ func routes() {
         );
         assert_eq!(
             go_routes(&[("api/router.go", &router), ("main.go", &main)]),
-            Vec::<String>::new()
+            ["chi GET <unresolved>/x [] list"]
         );
     }
 
@@ -7397,7 +7489,7 @@ func routes() {
         );
         assert_eq!(
             go_routes(&[("server.go", &server), ("main.go", &main)]),
-            Vec::<String>::new()
+            ["chi GET <unresolved>/m [] list"]
         );
     }
 
@@ -7424,11 +7516,17 @@ func never() {
 }
 "#,
         );
-        assert_eq!(go_routes(&[("main.go", &source)]), Vec::<String>::new());
+        assert_eq!(
+            go_routes(&[("main.go", &source)]),
+            [
+                "chi GET <unresolved>/root [] list",
+                "chi GET <unresolved>/extra [] show"
+            ]
+        );
     }
 
     #[test]
-    fn the_routes_of_a_factory_give_no_entry_when_a_call_attaches_the_result() {
+    fn the_routes_of_a_factory_have_no_resolved_path_when_a_call_attaches_the_result() {
         let source = go_source(
             &[CHI],
             r#"type holder struct{ router chi.Router }
@@ -7488,11 +7586,21 @@ func routes() {
 }
 "#,
         );
-        assert_eq!(go_routes(&[("main.go", &source)]), Vec::<String>::new());
+        assert_eq!(
+            go_routes(&[("main.go", &source)]),
+            [
+                "chi GET <unresolved>/a [] list",
+                "chi GET <unresolved>/b [] list",
+                "chi GET <unresolved>/c [] list",
+                "chi GET <unresolved>/d [] list",
+                "chi GET <unresolved>/e [] list",
+                "chi GET <unresolved>/f [] list"
+            ]
+        );
     }
 
     #[test]
-    fn a_factory_that_is_called_twice_gives_no_entry_when_one_call_mounts_it() {
+    fn a_factory_that_is_called_twice_has_no_resolved_path_when_one_call_mounts_it() {
         let source = go_source(
             &[CHI],
             r#"func api() chi.Router {
@@ -7509,11 +7617,17 @@ func routes() {
 }
 "#,
         );
-        assert_eq!(go_routes(&[("main.go", &source)]), Vec::<String>::new());
+        assert_eq!(
+            go_routes(&[("main.go", &source)]),
+            [
+                "chi GET <unresolved>/x [] list",
+                "chi GET <unresolved>/own [] show"
+            ]
+        );
     }
 
     #[test]
-    fn a_factory_without_a_summary_that_returns_a_router_gives_no_entry() {
+    fn a_factory_without_a_summary_that_returns_a_router_has_no_resolved_path() {
         let source = go_source(
             &[CHI],
             r#"var shared = chi.NewRouter()
@@ -7530,7 +7644,10 @@ func routes() {
 }
 "#,
         );
-        assert_eq!(go_routes(&[("main.go", &source)]), Vec::<String>::new());
+        assert_eq!(
+            go_routes(&[("main.go", &source)]),
+            ["chi GET <unresolved>/x [] list"]
+        );
     }
 
     #[test]
@@ -8904,8 +9021,12 @@ func routes() {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_many_openings_of_a_superclass_resolve_in_linear_time() {
-        let many_routes = many_openings_of_a_superclass_resolve_in_linear_time_at(10_000, 1_000);
-        let many_openings = many_openings_of_a_superclass_resolve_in_linear_time_at(10, 10_000);
+        let many_routes = crate::index::timing::on_one_thread(|| {
+            many_openings_of_a_superclass_resolve_in_linear_time_at(10_000, 1_000)
+        });
+        let many_openings = crate::index::timing::on_one_thread(|| {
+            many_openings_of_a_superclass_resolve_in_linear_time_at(10, 10_000)
+        });
         assert!(many_routes.as_secs() < 30, "{many_routes:?}");
         assert!(many_openings.as_secs() < 30, "{many_openings:?}");
     }
@@ -8990,7 +9111,9 @@ func routes() {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_many_actions_with_many_empty_openings_resolve_in_linear_time() {
-        let elapsed = many_actions_with_many_empty_openings_resolve_in_linear_time_at(10_000);
+        let elapsed = crate::index::timing::on_one_thread(|| {
+            many_actions_with_many_empty_openings_resolve_in_linear_time_at(10_000)
+        });
         assert!(elapsed.as_secs() < 30, "{elapsed:?}");
     }
 
@@ -9035,7 +9158,9 @@ func routes() {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_a_deep_chain_of_superclasses_resolves_in_linear_time() {
-        let elapsed = a_deep_chain_of_superclasses_resolves_in_linear_time_at(10_000);
+        let elapsed = crate::index::timing::on_one_thread(|| {
+            a_deep_chain_of_superclasses_resolves_in_linear_time_at(10_000)
+        });
         assert!(elapsed.as_secs() < 30, "{elapsed:?}");
     }
 
@@ -9183,7 +9308,9 @@ func routes() {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_many_callbacks_for_other_actions_resolve_in_linear_time() {
-        let elapsed = many_callbacks_for_other_actions_resolve_in_linear_time_at(10_000);
+        let elapsed = crate::index::timing::on_one_thread(|| {
+            many_callbacks_for_other_actions_resolve_in_linear_time_at(10_000)
+        });
         assert!(elapsed.as_secs() < 30, "{elapsed:?}");
     }
 
@@ -9219,7 +9346,8 @@ func routes() {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_many_engines_resolve_in_linear_time() {
-        let elapsed = many_engines_resolve_in_linear_time_at(5_000);
+        let elapsed =
+            crate::index::timing::on_one_thread(|| many_engines_resolve_in_linear_time_at(5_000));
         assert!(elapsed.as_secs() < 30, "{elapsed:?}");
     }
 
@@ -9410,7 +9538,9 @@ func routes() {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_many_children_of_one_parent_resolve_in_linear_time() {
-        let elapsed = many_children_of_one_parent_resolve_in_linear_time_at(10_000);
+        let elapsed = crate::index::timing::on_one_thread(|| {
+            many_children_of_one_parent_resolve_in_linear_time_at(10_000)
+        });
         assert!(elapsed.as_secs() < 30, "{elapsed:?}");
     }
 
@@ -9551,7 +9681,9 @@ func routes() {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_many_nested_blocks_resolve_in_linear_time() {
-        let elapsed = many_nested_blocks_resolve_in_linear_time_at(2_000);
+        let elapsed = crate::index::timing::on_one_thread(|| {
+            many_nested_blocks_resolve_in_linear_time_at(2_000)
+        });
         assert!(elapsed.as_secs() < 30, "{elapsed:?}");
     }
 
@@ -9585,7 +9717,9 @@ func routes() {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_a_chain_without_the_action_resolves_in_linear_time() {
-        let elapsed = a_chain_without_the_action_resolves_in_linear_time_at(10_000);
+        let elapsed = crate::index::timing::on_one_thread(|| {
+            a_chain_without_the_action_resolves_in_linear_time_at(10_000)
+        });
         assert!(elapsed.as_secs() < 30, "{elapsed:?}");
     }
 
@@ -9707,7 +9841,9 @@ func routes() {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_many_nested_conditions_resolve_in_linear_time() {
-        let elapsed = many_nested_conditions_resolve_in_linear_time_at(2_000);
+        let elapsed = crate::index::timing::on_one_thread(|| {
+            many_nested_conditions_resolve_in_linear_time_at(2_000)
+        });
         assert!(elapsed.as_secs() < 30, "{elapsed:?}");
     }
 
@@ -9851,7 +9987,9 @@ func routes() {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_many_literal_when_branches_resolve_in_linear_time() {
-        let elapsed = many_literal_when_branches_resolve_in_linear_time_at(10_000);
+        let elapsed = crate::index::timing::on_one_thread(|| {
+            many_literal_when_branches_resolve_in_linear_time_at(10_000)
+        });
         assert!(elapsed.as_secs() < 30, "{elapsed:?}");
     }
 
@@ -9890,7 +10028,9 @@ func routes() {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_a_chain_of_never_callbacks_resolves_in_linear_time() {
-        let elapsed = a_chain_of_never_callbacks_resolves_in_linear_time_at(10_000);
+        let elapsed = crate::index::timing::on_one_thread(|| {
+            a_chain_of_never_callbacks_resolves_in_linear_time_at(10_000)
+        });
         assert!(elapsed.as_secs() < 30, "{elapsed:?}");
     }
 
@@ -9929,7 +10069,9 @@ func routes() {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_a_chain_of_show_callbacks_resolves_in_linear_time() {
-        let elapsed = a_chain_of_show_callbacks_resolves_in_linear_time_at(10_000);
+        let elapsed = crate::index::timing::on_one_thread(|| {
+            a_chain_of_show_callbacks_resolves_in_linear_time_at(10_000)
+        });
         assert!(elapsed.as_secs() < 30, "{elapsed:?}");
     }
 
@@ -10033,7 +10175,9 @@ func routes() {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_many_prepend_callbacks_resolve_in_linear_time() {
-        let elapsed = many_prepend_callbacks_resolve_in_linear_time_at(10_000);
+        let elapsed = crate::index::timing::on_one_thread(|| {
+            many_prepend_callbacks_resolve_in_linear_time_at(10_000)
+        });
         assert!(elapsed.as_secs() < 30, "{elapsed:?}");
     }
 
@@ -10105,7 +10249,9 @@ func routes() {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_an_alternating_chain_resolves_in_linear_time() {
-        let elapsed = an_alternating_chain_resolves_in_linear_time_at(10_000);
+        let elapsed = crate::index::timing::on_one_thread(|| {
+            an_alternating_chain_resolves_in_linear_time_at(10_000)
+        });
         assert!(elapsed.as_secs() < 30, "{elapsed:?}");
     }
 
@@ -10136,7 +10282,8 @@ func routes() {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_nested_scopes_resolve_in_linear_time() {
-        let elapsed = nested_scopes_resolve_in_linear_time_at(2_000);
+        let elapsed =
+            crate::index::timing::on_one_thread(|| nested_scopes_resolve_in_linear_time_at(2_000));
         assert!(elapsed.as_secs() < 30, "{elapsed:?}");
     }
 
@@ -10360,8 +10507,8 @@ func routes() {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_nested_scopes_without_routes_resolve_in_linear_time() {
-        for segment in ["/a", "/a(x)"] {
-            assert_scales_linearly(segment, 15_000, |size| {
+        for (segment, start) in [("/a", 30_000), ("/a(x)", 60_000)] {
+            assert_scales_linearly(segment, start, |size| {
                 nested_scopes_without_routes_at(size, segment)
             });
         }
@@ -10400,8 +10547,9 @@ func routes() {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_nested_blocks_of_each_kind_resolve_in_linear_time() {
-        for open in NESTING_OPENERS {
-            assert_scales_linearly(open, 15_000, |size| {
+        let starts = [60_000, 60_000, 30_000, 120_000];
+        for (open, start) in NESTING_OPENERS.into_iter().zip(starts) {
+            assert_scales_linearly(open, start, |size| {
                 nested_blocks_with_one_route_at(size, open).1
             });
         }
@@ -10425,11 +10573,11 @@ func routes() {
     #[ignore = "timing: run in release"]
     fn timing_deep_blocks_and_chains_resolve_in_linear_time() {
         for (kind, depth) in [
-            ("constraints", 2_000),
-            ("module", 2_000),
-            ("unique", 4_000),
-            ("plain", 4_000),
-            ("alternating", 4_000),
+            ("constraints", 32_000),
+            ("module", 32_000),
+            ("unique", 8_000),
+            ("plain", 8_000),
+            ("alternating", 8_000),
         ] {
             assert_scales_linearly(kind, depth, |size| {
                 deep_blocks_and_chains_resolve_in_linear_time(kind, size)
@@ -10952,7 +11100,7 @@ func routes() {
     #[ignore = "timing: run in release"]
     fn timing_one_callback_with_many_names_and_actions_resolves_in_linear_time() {
         for shape in 0..3 {
-            assert_scales_linearly(&format!("shape {shape}"), 10_000, |size| {
+            assert_scales_linearly(&format!("shape {shape}"), 20_000, |size| {
                 one_big_callback_at(size, shape)
             });
         }
@@ -11059,13 +11207,13 @@ func routes() {
     fn timing_many_actions_over_a_chain_resolve_in_linear_time() {
         assert_scales_linearly(
             "empty chain",
-            4_000,
+            8_000,
             chain_of_empty_classes_with_many_actions,
         );
-        assert_scales_linearly("one class", 4_000, |size| listed_callbacks_at(size, false));
+        assert_scales_linearly("one class", 8_000, |size| listed_callbacks_at(size, false));
         assert_scales_linearly("chain", 4_000, |size| listed_callbacks_at(size, true));
         for in_module in [true, false] {
-            assert_scales_linearly("long names", 2_000, |size| {
+            assert_scales_linearly("long names", 32_000, |size| {
                 long_names_at(size, 400_000, in_module)
             });
         }
@@ -11164,7 +11312,9 @@ func routes() {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_routes_from_the_deepest_class_resolve_in_linear_time() {
-        let elapsed = routes_from_the_deepest_class_resolve_in_linear_time_at(10_000);
+        let elapsed = crate::index::timing::on_one_thread(|| {
+            routes_from_the_deepest_class_resolve_in_linear_time_at(10_000)
+        });
         assert!(elapsed.as_secs() < 30, "{elapsed:?}");
     }
 
@@ -11249,7 +11399,9 @@ func routes() {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_same_named_controllers_in_one_file_resolve_in_linear_time() {
-        let elapsed = same_named_controllers_in_one_file_resolve_in_linear_time_at(10_000);
+        let elapsed = crate::index::timing::on_one_thread(|| {
+            same_named_controllers_in_one_file_resolve_in_linear_time_at(10_000)
+        });
         assert!(elapsed.as_secs() < 30, "{elapsed:?}");
     }
 
@@ -11330,7 +11482,9 @@ func routes() {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_many_methods_of_one_controller_resolve_in_linear_time() {
-        let elapsed = many_methods_of_one_controller_resolve_in_linear_time_at(10_000);
+        let elapsed = crate::index::timing::on_one_thread(|| {
+            many_methods_of_one_controller_resolve_in_linear_time_at(10_000)
+        });
         assert!(elapsed.as_secs() < 30, "{elapsed:?}");
     }
 
@@ -11374,7 +11528,9 @@ func routes() {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_many_routes_and_controllers_resolve_in_linear_time() {
-        let elapsed = many_routes_and_controllers_resolve_in_linear_time_at(10_000);
+        let elapsed = crate::index::timing::on_one_thread(|| {
+            many_routes_and_controllers_resolve_in_linear_time_at(10_000)
+        });
         assert!(elapsed.as_secs() < 30, "{elapsed:?}");
     }
 

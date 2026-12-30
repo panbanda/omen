@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use super::accepted::RankRegression;
 use super::truth::{Assertion, Labels, LedgerEntry, Location};
+use crate::semantic::search::SearchKind;
 use crate::semantic::tokenize::{lowercase, tokenize};
 
 pub const CORPUS_VERSION: u32 = 1;
@@ -131,6 +132,10 @@ pub struct Query {
     pub id: String,
     #[serde(rename = "type")]
     pub query_type: QueryType,
+    /// The list in which the engine searches. Omen gives the functions and the
+    /// types in two lists.
+    #[serde(default)]
+    pub kind: SearchKind,
     pub query: String,
     /// The `label` ids of the acceptable symbols in the `labels.json` of the
     /// case. An empty list makes a negative query.
@@ -599,9 +604,10 @@ fn returned_queries(corpus: &Corpus, labels: &BTreeMap<String, Labels>) -> Vec<S
     problems
 }
 
-/// Tell if a query has a different type, text, or set of expected labels.
+/// Tell if a query has a different type, kind, text, or set of expected labels.
 fn is_changed(base: &Query, current: &Query) -> bool {
     base.query_type != current.query_type
+        || base.kind != current.kind
         || base.query != current.query
         || label_set(&base.expected) != label_set(&current.expected)
 }

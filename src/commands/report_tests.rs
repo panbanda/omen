@@ -732,3 +732,278 @@ fn test_generate_writes_the_one_window_into_metadata() {
     let value: serde_json::Value = serde_json::from_str(&text).expect("JSON");
     assert_eq!(value["since"], "6m");
 }
+
+/// A data directory with each file that `report validate` expects, and an
+/// empty directory `insights`.
+fn complete_data() -> (tempfile::TempDir, std::path::PathBuf) {
+    let directory = tempfile::tempdir().expect("directory");
+    let data = directory.path().join("data");
+    std::fs::create_dir_all(data.join("insights")).expect("directories");
+    let write = |name: &str, text: &str| {
+        std::fs::write(data.join(format!("{name}.json")), text).expect("write");
+    };
+    for name in ["deadcode", "defect", "changes", "repomap"] {
+        write(name, "{}");
+    }
+    write(
+        "metadata",
+        r#"{"repository":"shop","generated_at":"2026-01-01T00:00:00Z","since":"1y","omen_version":"test"}"#,
+    );
+    write(
+        "score",
+        r#"{"overall_score":61.0,"components":{},"summary":{"files_analyzed":3}}"#,
+    );
+    write(
+        "complexity",
+        r#"{"summary":{"avg_cyclomatic":1.0,"avg_cognitive":1.0}}"#,
+    );
+    for (name, key) in [
+        ("satd", "items"),
+        ("stubs", "stubs"),
+        ("churn", "files"),
+        ("tdg", "files"),
+        ("hotspot", "hotspots"),
+        ("graph", "nodes"),
+        ("temporal", "couplings"),
+        ("cohesion", "classes"),
+        ("smells", "smells"),
+        ("flags", "flags"),
+        ("trend", "points"),
+    ] {
+        write(name, &format!(r#"{{"{key}":[]}}"#));
+    }
+    write("clones", r#"{"clones":[],"summary":{}}"#);
+    write(
+        "ownership",
+        r#"{"files":[],"summary":{"total_files":0,"bus_factor":0}}"#,
+    );
+    let security = serde_json::to_string(&crate::analyzers::security::Report::from_analysis(
+        crate::index::security::analysis::analyze_sources(
+            &[],
+            crate::index::view::DEFAULT_MIN_BASIS,
+        ),
+    ))
+    .expect("JSON");
+    write("security", &security);
+    (directory, data)
+}
+
+fn report(arguments: &[&str]) -> crate::core::Result<()> {
+    run(
+        &PathBuf::from("."),
+        &Config::default(),
+        &subcommand(arguments),
+        None,
+    )
+}
+
+fn render_text(data: &std::path::Path, extra: &[&str]) -> Result<String, String> {
+    let output = data.with_file_name("report.html");
+    let mut arguments = vec![
+        "render",
+        "--data",
+        data.to_str().expect("utf-8"),
+        "--output",
+        output.to_str().expect("utf-8"),
+    ];
+    arguments.extend(extra);
+    report(&arguments).map_err(|error| error.to_string())?;
+    std::fs::read_to_string(output).map_err(|error| error.to_string())
+}
+
+fn validate_text(data: &std::path::Path) -> Result<(), String> {
+    report(&["validate", "--data", data.to_str().expect("utf-8")])
+        .map_err(|error| error.to_string())
+}
+
+#[test]
+fn test_render_reads_the_directory_of_the_insights_option() {
+    let (directory, data) = complete_data();
+    std::fs::write(
+        data.join("insights/summary.json"),
+        r#"{"executive_summary":"from the data directory"}"#,
+    )
+    .expect("write");
+    let other = directory.path().join("other");
+    std::fs::create_dir(&other).expect("directory");
+    std::fs::write(
+        other.join("summary.json"),
+        r#"{"executive_summary":"from the option"}"#,
+    )
+    .expect("write");
+
+    let html = render_text(&data, &[]).expect("render");
+    assert!(html.contains("from the data directory"));
+    let html = render_text(&data, &["--insights", other.to_str().expect("utf-8")]).expect("render");
+    assert!(html.contains("from the option"));
+    assert!(!html.contains("from the data directory"));
+
+    let absent = directory.path().join("absent");
+    let error = render_text(&data, &["--insights", absent.to_str().expect("utf-8")])
+        .expect_err("the directory does not exist");
+    assert!(error.contains("absent"), "{error}");
+}
+
+#[test]
+fn test_an_incorrect_insight_file_is_an_error_of_validate_and_render() {
+    let (_directory, data) = complete_data();
+    assert_eq!(validate_text(&data), Ok(()));
+    let insight = data.join("insights/churn.json");
+    for text in [r#"{"section_insight": 5}"#, "not JSON"] {
+        std::fs::write(&insight, text).expect("write");
+        let error = validate_text(&data).expect_err("validate finds the file");
+        assert!(error.contains("insights/churn.json"), "{error}");
+        let error = render_text(&data, &[]).expect_err("render finds the file");
+        assert!(error.contains("insights/churn.json"), "{error}");
+    }
+}
+
+#[test]
+fn test_a_data_file_with_a_different_form_is_an_error_of_validate_and_render() {
+    let (_directory, data) = complete_data();
+    std::fs::write(data.join("churn.json"), r#"{"files": 3}"#).expect("write");
+    let error = validate_text(&data).expect_err("validate finds the file");
+    assert!(error.contains("churn.json"), "{error}");
+    let error = render_text(&data, &[]).expect_err("render finds the file");
+    assert!(error.contains("churn.json"), "{error}");
+}
+
+/// An analyzer that failed writes its error. The report has no section for it.
+#[test]
+fn test_a_data_file_with_the_error_of_its_analyzer_renders() {
+    let (_directory, data) = complete_data();
+    std::fs::write(data.join("ownership.json"), r#"{"error": "no history"}"#).expect("write");
+    render_text(&data, &[]).expect("render");
+}
+
+#[test]
+fn test_validate_with_a_schema_directory_is_an_error() {
+    let (directory, data) = complete_data();
+    let error = report(&[
+        "validate",
+        "--data",
+        data.to_str().expect("utf-8"),
+        "--schema",
+        directory.path().to_str().expect("utf-8"),
+    ])
+    .expect_err("the option has no function");
+    assert!(error.to_string().contains("--schema"), "{error}");
+}
+
+/// Starts `report serve` on a free port. The thread ends with the process.
+fn serve(data: &std::path::Path) -> u16 {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("a free port")
+        .port();
+    let data = data.to_path_buf();
+    std::thread::spawn(move || {
+        report(&[
+            "serve",
+            "--data",
+            data.to_str().expect("utf-8"),
+            "--port",
+            &port.to_string(),
+        ])
+    });
+    port
+}
+
+/// The status line and the body of the response.
+fn get(port: u16, path: &str) -> (String, String) {
+    use std::io::{Read, Write};
+    let mut stream = (0..200)
+        .find_map(|_| {
+            std::net::TcpStream::connect(("127.0.0.1", port))
+                .map_err(|_| std::thread::sleep(std::time::Duration::from_millis(25)))
+                .ok()
+        })
+        .expect("the server starts");
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(60)))
+        .expect("timeout");
+    write!(stream, "GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").expect("request");
+    let mut response = String::new();
+    stream.read_to_string(&mut response).expect("response");
+    let (head, body) = response.split_once("\r\n\r\n").expect("a header");
+    (
+        head.lines().next().unwrap_or_default().to_string(),
+        body.to_string(),
+    )
+}
+
+#[test]
+fn test_serve_renders_the_data_directory_for_each_request() {
+    let (_directory, data) = complete_data();
+    let summary = data.join("insights/summary.json");
+    std::fs::write(&summary, r#"{"executive_summary":"the first text"}"#).expect("write");
+    let port = serve(&data);
+
+    let (status, body) = get(port, "/");
+    assert_eq!(status, "HTTP/1.1 200 OK", "{body}");
+    assert!(body.contains("the first text"));
+
+    std::fs::write(&summary, r#"{"executive_summary":"the second text"}"#).expect("write");
+    let (status, body) = get(port, "/index.html?time=1");
+    assert_eq!(status, "HTTP/1.1 200 OK", "{body}");
+    assert!(body.contains("the second text"));
+
+    let (status, _) = get(port, "/other");
+    assert_eq!(status, "HTTP/1.1 404 Not Found");
+
+    std::fs::write(&summary, "not JSON").expect("write");
+    let (status, body) = get(port, "/");
+    assert_eq!(status, "HTTP/1.1 500 Internal Server Error");
+    assert!(body.contains("insights/summary.json"), "{body}");
+}
+
+/// A client that sends nothing does not stop the server.
+#[test]
+fn test_serve_answers_while_a_different_client_is_silent() {
+    let (_directory, data) = complete_data();
+    let port = serve(&data);
+    assert_eq!(get(port, "/").0, "HTTP/1.1 200 OK");
+    let _silent = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    assert_eq!(get(port, "/").0, "HTTP/1.1 200 OK");
+}
+
+#[test]
+fn test_each_history_file_of_generate_has_the_window_of_its_command() {
+    let repo = crate::git::test_repo::TestRepo::new();
+    repo.write("shop.py", "def helper():\n    return 1\n");
+    repo.commit("feat: start");
+    let directory = tempfile::tempdir().expect("directory");
+    let data = directory.path().join("data");
+    let mut config = Config::default();
+    config.changes.since = crate::config::HistoryWindow::parse("7d").expect("a window");
+    config.hotspot.since = crate::config::HistoryWindow::parse("14d").expect("a window");
+    run(
+        &repo.path().to_path_buf(),
+        &config,
+        &subcommand(&[
+            "generate",
+            "--data",
+            data.to_str().expect("utf-8"),
+            "--since",
+            "60d",
+            "--skip",
+            "trend,ownership,defect,tdg,security,clones,deadcode",
+        ]),
+        None,
+    )
+    .expect("generate");
+    let days = |name: &str| {
+        let text = std::fs::read_to_string(data.join(format!("{name}.json"))).expect("read");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+        value["churn_window"]["days"].clone()
+    };
+    assert_eq!(days("churn"), 60);
+    assert_eq!(days("temporal"), 60);
+    assert_eq!(days("changes"), 7);
+    assert_eq!(days("hotspot"), 14);
+
+    // The report names the window of each section.
+    let html = render_text(&data, &[]).expect("render");
+    assert!(html.contains("History window: 60 days"), "{html}");
+    assert!(html.contains("History window: 14 days"), "{html}");
+}

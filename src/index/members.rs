@@ -12,11 +12,13 @@ use tree_sitter::Node;
 
 use super::extract::{Local, Scope, ScopeRole};
 use super::model::{SharedStr, SymbolKind};
+use super::name_path::NamePath;
 use crate::core::Language;
 use crate::parser::queries::{
-    get_decision_node_types, get_nested_scope_node_types, get_operator, is_default_branch,
+    get_constant_node_types, get_decision_node_types, get_logical_expression_types,
+    is_default_branch, is_guard_of_case, is_logical_operator,
 };
-use crate::parser::Walk;
+use crate::parser::{get_function_node_types, is_function_node, Walk};
 
 /// The syntax of the classes of one language.
 #[derive(Debug, Clone, Copy)]
@@ -93,15 +95,18 @@ pub fn class_model(language: Language) -> ClassModel {
         Language::Ruby => ClassModel::Classes(ClassSyntax {
             classes: &[Class, Module],
             references: &["constant", "scope_resolution"],
-            declarations: &["instance_variable"],
-            accesses: &["instance_variable"],
+            declarations: &["instance_variable", "class_variable"],
+            accesses: &["instance_variable", "class_variable"],
             implicit: &[],
         }),
         Language::Php => ClassModel::Classes(ClassSyntax {
             classes: &[Class, Interface, Trait, Enum],
             references: &["named_type"],
             declarations: &["property_declaration", "property_promotion_parameter"],
-            accesses: &["member_access_expression"],
+            accesses: &[
+                "member_access_expression",
+                "scoped_property_access_expression",
+            ],
             implicit: &[],
         }),
         Language::Rust => ClassModel::Classes(ClassSyntax {
@@ -219,21 +224,23 @@ fn first_identifier(node: Node<'_>) -> Option<Node<'_>> {
 /// one name, sorted by start, a scope contains a range when its start is not
 /// after the range and its end is not before it. The largest end of the
 /// scopes that start before a position tells that, in one binary search.
-struct TypeParameterScopes<'a> {
-    by_name: HashMap<&'a [u8], Vec<ScopeEntry>>,
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TypeParameterScopes {
+    by_name: HashMap<Box<[u8]>, Vec<ScopeEntry>>,
 }
 
 type ByteRange = (usize, usize);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ScopeEntry {
     start: usize,
     /// The largest end of this scope and of the scopes before it.
     farthest_end: usize,
 }
 
-impl<'a> TypeParameterScopes<'a> {
-    fn new(declared: &[(ByteRange, ByteRange)], source: &'a [u8]) -> Self {
-        let mut ranges: HashMap<&'a [u8], Vec<ByteRange>> = HashMap::new();
+impl TypeParameterScopes {
+    fn new(declared: &[(ByteRange, ByteRange)], source: &[u8]) -> Self {
+        let mut ranges: HashMap<&[u8], Vec<ByteRange>> = HashMap::new();
         for ((from, to), scope) in declared {
             ranges.entry(&source[*from..*to]).or_default().push(*scope);
         }
@@ -252,14 +259,14 @@ impl<'a> TypeParameterScopes<'a> {
                         }
                     })
                     .collect();
-                (name, entries)
+                (name.into(), entries)
             })
             .collect();
         Self { by_name }
     }
 
     /// Tells if a type parameter with the name is in scope over the bytes.
-    fn hides(&self, name: &[u8], start: usize, end: usize) -> bool {
+    pub fn hides(&self, name: &[u8], start: usize, end: usize) -> bool {
         let Some(entries) = self.by_name.get(name) else {
             return false;
         };
@@ -321,16 +328,17 @@ fn receiver_type_parameters(method: Node<'_>) -> Vec<(usize, usize)> {
     names
 }
 
-/// The kinds of the expressions whose operator can add a decision point.
-const LOGICAL_KINDS: &[&str] = &["binary_expression", "logical_expression"];
-
 /// The roles of a node kind, as a set of bits.
 pub fn kind_bits(language: Language, syntax: &ClassSyntax, kind: &str) -> u8 {
     let mut bits = 0;
-    if get_decision_node_types(language).contains(&kind) || LOGICAL_KINDS.contains(&kind) {
+    if get_decision_node_types(language).contains(&kind)
+        || get_logical_expression_types(language).contains(&kind)
+    {
         bits |= DECISION;
     }
-    if get_nested_scope_node_types(language).contains(&kind) {
+    if get_function_node_types(language).contains(&kind)
+        || get_constant_node_types(language).contains(&kind)
+    {
         bits |= BOUNDARY;
     }
     if syntax.references.contains(&kind) {
@@ -393,6 +401,8 @@ pub struct MemberFacts {
     /// For each symbol, the count of the decision points in its range. A file
     /// of a language that has no class has an empty list.
     pub decision_points: Vec<u32>,
+    /// The functions of the types that are not symbols, in source order.
+    pub accessors: Vec<Accessor>,
     /// The declared fields, in source order.
     pub declarations: Vec<MemberUse>,
     /// The fields that a definition reads or writes through the object itself.
@@ -400,22 +410,72 @@ pub struct MemberFacts {
     /// The names of types, as the syntax shows them.
     pub references: Vec<MemberUse>,
     pub blocks: Vec<TypeBlock>,
+    /// The type parameters of the file. Such a name is not a type of the repository.
+    pub type_parameters: TypeParameterScopes,
+}
+
+/// A function of a type that the complexity analysis reports and that is not a
+/// symbol: a C# accessor, expression body, operator, or conversion, or a PHP
+/// property hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Accessor {
+    /// The position of the type, or of the property that contains the function.
+    pub owner: u32,
+    pub decision_points: u32,
+}
+
+/// The node kinds of the functions that `Accessor` has.
+fn is_accessor(language: Language, kind: &str) -> bool {
+    match language {
+        Language::CSharp => matches!(
+            kind,
+            "accessor_declaration"
+                | "property_declaration"
+                | "indexer_declaration"
+                | "operator_declaration"
+                | "conversion_operator_declaration"
+        ),
+        Language::Php => kind == "property_hook",
+        _ => false,
+    }
 }
 
 /// A block of the file that adds members to a type. The finish step needs its path.
 #[derive(Debug, Clone)]
 pub struct PendingBlock {
     pub node: usize,
-    pub path: Vec<String>,
+    pub path: NamePath,
     pub end_line: u32,
+}
+
+/// A function, or a constant part of a function.
+struct Boundary {
+    start: usize,
+    end: usize,
+    /// The nearest boundary around this one.
+    parent: Option<usize>,
+    /// The decision points that are in no nearer boundary.
+    decisions: u32,
+}
+
+impl Boundary {
+    fn contains(&self, (start, end): (usize, usize)) -> bool {
+        self.start <= start && end <= self.end
+    }
 }
 
 /// Records the nodes that give member facts while the extraction walks the tree.
 pub struct Recorder {
     language: Language,
     pub syntax: ClassSyntax,
-    decisions: Vec<usize>,
-    boundaries: Vec<(usize, usize)>,
+    /// The functions that the complexity analysis reports, and the constant
+    /// parts of a function, in the order of the source.
+    boundaries: Vec<Boundary>,
+    /// The position in `boundaries` of the nearest one around the walk.
+    boundary: Option<usize>,
+    /// The position in `boundaries` of each accessor, and the node of the
+    /// scope that contains it.
+    accessors: Vec<(usize, usize)>,
     uses: Vec<RawUse>,
     /// The range of each type-parameter name, and the range of the
     /// declaration in which the parameter is in scope.
@@ -436,15 +496,26 @@ fn range_of(node: Node<'_>) -> (usize, usize) {
 }
 
 impl Recorder {
-    /// A node of a decision kind adds a decision point, but the default case of a `switch` does not. A logical expression adds one when its operator is a logical operator.
-    fn adds_decision(&self, node: Node<'_>, source: &[u8]) -> bool {
-        if !LOGICAL_KINDS.contains(&node.kind()) {
-            return !is_default_branch(&node, source, self.language);
+    /// The number of decision points that the node adds: 1 for a node of a decision kind that
+    /// is not the default case of a `switch`, and 1 for each logical operator of an expression.
+    /// `omen complexity` has the same rules.
+    fn decisions_of(&self, node: Node<'_>, source: &[u8], parent_kind: &str) -> u32 {
+        let kind = node.kind();
+        let mut count = 0;
+        if get_logical_expression_types(self.language).contains(&kind) {
+            let mut cursor = node.walk();
+            count += node
+                .children(&mut cursor)
+                .filter(|child| !child.is_named() && is_logical_operator(child.kind()))
+                .count() as u32;
         }
-        matches!(
-            get_operator(&node, source),
-            Some("&&" | "||" | "and" | "or")
-        )
+        if get_decision_node_types(self.language).contains(&kind)
+            && !is_guard_of_case(kind, parent_kind)
+            && !is_default_branch(&node, source, self.language)
+        {
+            count += 1;
+        }
+        count
     }
 
     pub fn new(language: Language) -> Option<Self> {
@@ -453,8 +524,9 @@ impl Recorder {
             ClassModel::Classes(syntax) => Some(Self {
                 language,
                 syntax,
-                decisions: Vec::new(),
                 boundaries: Vec::new(),
+                boundary: None,
+                accessors: Vec::new(),
                 uses: Vec::new(),
                 type_parameters: Vec::new(),
                 declared_ends: HashMap::new(),
@@ -480,11 +552,43 @@ impl Recorder {
         scopes: &[Scope<'_>],
         ancestors: &[Node<'_>],
     ) {
-        if bits & DECISION != 0 && self.adds_decision(node, source) {
-            self.decisions.push(node.start_byte());
+        if bits & (DECISION | BOUNDARY) != 0 {
+            // The walk is in pre-order, thus a boundary that does not contain
+            // this node has ended.
+            while let Some(current) = self.boundary {
+                if self.boundaries[current].contains(range_of(node)) {
+                    break;
+                }
+                self.boundary = self.boundaries[current].parent;
+            }
         }
-        if bits & BOUNDARY != 0 {
-            self.boundaries.push(range_of(node));
+        if bits & DECISION != 0 {
+            if let Some(current) = self.boundary {
+                let parent_kind = ancestors.last().map_or("", |parent| parent.kind());
+                self.boundaries[current].decisions += self.decisions_of(node, source, parent_kind);
+            }
+        }
+        if bits & BOUNDARY != 0
+            && (is_function_node(&node, source, self.language)
+                || get_constant_node_types(self.language).contains(&node.kind()))
+        {
+            let (start, end) = range_of(node);
+            self.boundaries.push(Boundary {
+                start,
+                end,
+                parent: self.boundary,
+                decisions: 0,
+            });
+            let boundary = self.boundaries.len() - 1;
+            self.boundary = Some(boundary);
+            if is_accessor(self.language, node.kind()) {
+                let scope = scopes
+                    .iter()
+                    .rev()
+                    .find(|scope| scope.role != ScopeRole::Namespace);
+                self.accessors
+                    .extend(scope.map(|scope| (boundary, scope.node.id())));
+            }
         }
         if bits & TYPE_PARAMETER != 0 {
             let declaration = match node.kind() {
@@ -520,7 +624,13 @@ impl Recorder {
             });
         };
         if bits & REFERENCE != 0 && is_reference(self.language, node, ancestors) {
-            push(UseKind::Reference, range_of(node));
+            let name = match self.language {
+                Language::Rust => rust_type_name(node, source, ancestors.last().copied()),
+                _ => Some(node),
+            };
+            if let Some(name) = name {
+                push(UseKind::Reference, range_of(name));
+            }
         }
         if bits & DECLARATION != 0 {
             for range in declared_names(self.language, node, source, ancestors) {
@@ -546,7 +656,7 @@ pub struct SymbolRow<'a> {
     pub node: usize,
     pub kind: SymbolKind,
     pub name: &'a str,
-    pub container_path: &'a [String],
+    pub container_path: &'a NamePath,
     pub start_byte: usize,
     pub end_byte: usize,
     /// The bytes of the body, when the definition has a body field.
@@ -570,10 +680,7 @@ impl Recorder {
         positions: &HashMap<usize, usize>,
     ) -> MemberFacts {
         let language = self.language;
-        let mut decisions = self.decisions;
-        decisions.sort_unstable();
-        let mut boundaries = self.boundaries;
-        boundaries.sort_unstable_by_key(|(from, to)| (*from, std::cmp::Reverse(*to)));
+        let boundaries = self.boundaries;
         let decision_points: Vec<u32> = symbols
             .iter()
             .map(|symbol| {
@@ -584,48 +691,45 @@ impl Recorder {
                 if !callable {
                     return 0;
                 }
-                let (start, end) = symbol.body.unwrap_or((symbol.start_byte, symbol.end_byte));
-                let in_range = |from: usize, to: usize| {
-                    let below = decisions.partition_point(|at| *at < from);
-                    let above = decisions.partition_point(|at| *at < to);
-                    above - below
+                let Some(body) = symbol.body else {
+                    // Without a body field, the function is the first one in
+                    // the range of the definition.
+                    let first =
+                        boundaries.partition_point(|boundary| boundary.start < symbol.start_byte);
+                    return boundaries
+                        .get(first)
+                        .filter(|boundary| boundary.end <= symbol.end_byte)
+                        .map_or(0, |boundary| boundary.decisions);
                 };
-                // A nested function has its own decision points. The body
-                // that is itself a function is a function value, and the
-                // function that holds it has none.
-                let first = boundaries.partition_point(|(from, _)| *from < start);
-                let mut count = in_range(start, end);
-                let mut next_free = start;
-                for (from, to) in &boundaries[first..] {
-                    if *from >= end {
-                        break;
+                // The nearest function around the body. A body that is itself
+                // a function is a function value with its own decision points.
+                let after = boundaries.partition_point(|boundary| boundary.start <= body.0);
+                let mut current = after.checked_sub(1);
+                while let Some(position) = current {
+                    let boundary = &boundaries[position];
+                    if boundary.contains(body) && (boundary.start, boundary.end) != body {
+                        return boundary.decisions;
                     }
-                    if *from < next_free || *to > end {
-                        continue;
-                    }
-                    if (*from, *to) == (start, end) {
-                        if symbol.body.is_some() {
-                            return 0;
-                        }
-                        continue;
-                    }
-                    count -= in_range(*from, *to);
-                    next_free = *to;
+                    current = boundary.parent;
                 }
-                count as u32
+                0
             })
             .collect();
 
         let mut block_owner: HashMap<usize, u32> = HashMap::new();
         let mut blocks = Vec::new();
+        // The first class with each path.
+        let mut classes: HashMap<NamePath, usize> = HashMap::new();
+        if !self.blocks.is_empty() {
+            for (position, symbol) in symbols.iter().enumerate() {
+                if self.syntax.classes.contains(&symbol.kind) {
+                    let path = symbol.container_path.child(symbol.name);
+                    classes.entry(path).or_insert(position);
+                }
+            }
+        }
         for block in &self.blocks {
-            let class = symbols.iter().position(|symbol| {
-                self.syntax.classes.contains(&symbol.kind)
-                    && symbol.container_path.len() + 1 == block.path.len()
-                    && symbol.container_path == &block.path[..block.path.len() - 1]
-                    && symbol.name == block.path[block.path.len() - 1]
-            });
-            if let Some(class) = class {
+            if let Some(class) = classes.get(&block.path).copied() {
                 block_owner.insert(block.node, class as u32);
                 blocks.push(TypeBlock {
                     class: class as u32,
@@ -655,8 +759,28 @@ impl Recorder {
         let type_parameters = TypeParameterScopes::new(&self.type_parameters, source);
         let mut pool: HashMap<&str, SharedStr> = HashMap::new();
         let mut seen: HashSet<(u8, u32, &str)> = HashSet::new();
+        // The members of an anonymous class have the function around the class
+        // as their scope. They are not members of the type of that function.
+        let is_callable = |owner: u32| {
+            matches!(
+                symbols[owner as usize].kind,
+                SymbolKind::Function | SymbolKind::Method | SymbolKind::Constructor
+            )
+        };
+        let accessors = self
+            .accessors
+            .iter()
+            .filter_map(|(boundary, scope)| {
+                let owner = owner_of(*scope).filter(|owner| !is_callable(*owner))?;
+                Some(Accessor {
+                    owner,
+                    decision_points: boundaries[*boundary].decisions,
+                })
+            })
+            .collect();
         let mut facts = MemberFacts {
             decision_points,
+            accessors,
             blocks,
             ..MemberFacts::default()
         };
@@ -701,6 +825,7 @@ impl Recorder {
                 UseKind::Access | UseKind::Implicit => facts.accesses.push(member),
             }
         }
+        facts.type_parameters = type_parameters;
         facts
     }
 }
@@ -749,13 +874,18 @@ fn declared_names(
         }
         Language::CSharp => {
             if node.kind() == "parameter" {
-                // A positional parameter of a record is a property of the record.
-                let in_record = ancestors
-                    .iter()
-                    .rev()
-                    .nth(1)
-                    .is_some_and(|owner| owner.kind() == "record_declaration");
-                if in_record {
+                // A positional parameter of a record is a property of the
+                // record. The members of a class or a struct use a parameter
+                // of the primary constructor as a field.
+                let in_primary_constructor = ancestors.iter().rev().nth(1).is_some_and(|owner| {
+                    [
+                        "record_declaration",
+                        "class_declaration",
+                        "struct_declaration",
+                    ]
+                    .contains(&owner.kind())
+                });
+                if in_primary_constructor {
                     names.extend(node.child_by_field_name("name").map(range_of));
                 }
             } else if node.kind() == "property_declaration" {
@@ -828,6 +958,20 @@ fn declared_names(
                     if object.is_some_and(|object| text(object, source) == "self") {
                         names.extend(left.child_by_field_name("attribute").map(range_of));
                     }
+                } else if is_in_class_body(ancestors) {
+                    let mut stack = vec![left];
+                    while let Some(target) = stack.pop() {
+                        match target.kind() {
+                            "identifier" => names.push(range_of(target)),
+                            "pattern_list" | "tuple_pattern" | "list_pattern"
+                            | "list_splat_pattern" => {
+                                let mut cursor = target.walk();
+                                stack.extend(target.named_children(&mut cursor));
+                            }
+                            _ => {}
+                        }
+                    }
+                    names.sort_unstable();
                 }
             }
         }
@@ -866,6 +1010,49 @@ fn declared_names(
     names
 }
 
+/// Tells if a Python assignment is a statement of the body of a class. In
+/// `a = b = 0`, the second assignment is the value of the first assignment.
+fn is_in_class_body(ancestors: &[Node<'_>]) -> bool {
+    let mut outer = ancestors
+        .iter()
+        .rev()
+        .map(|ancestor| ancestor.kind())
+        .skip_while(|kind| *kind == "assignment");
+    outer.next() == Some("expression_statement")
+        && outer.next() == Some("block")
+        && outer.next() == Some("class_definition")
+}
+
+/// The name of the type that a Rust reference names. A path names its last
+/// type: `Kind::V0`, `kinds::Kind::V0`, and `Kind::new` name `Kind`. The type
+/// itself, `Self`, is not a reference, and a path of modules names no type.
+fn rust_type_name<'tree>(
+    node: Node<'tree>,
+    source: &[u8],
+    parent: Option<Node<'tree>>,
+) -> Option<Node<'tree>> {
+    let type_of_path = |path: Node<'tree>| -> Option<Node<'tree>> {
+        let last = match path.kind() {
+            "scoped_identifier" | "scoped_type_identifier" => path.child_by_field_name("name")?,
+            _ => path,
+        };
+        let name = ["identifier", "type_identifier"].contains(&last.kind());
+        (name && text(last, source).starts_with(char::is_uppercase)).then_some(last)
+    };
+    let name = if node.kind() == "scoped_identifier" {
+        type_of_path(node.child_by_field_name("path")?)?
+    } else {
+        // `Kind::V0 { x }` names the type `Kind`, and `kinds::Kind` names `Kind`.
+        parent
+            .filter(|parent| parent.kind() == "scoped_type_identifier")
+            .filter(|parent| parent.child_by_field_name("name") == Some(node))
+            .and_then(|parent| parent.child_by_field_name("path"))
+            .and_then(type_of_path)
+            .unwrap_or(node)
+    };
+    (text(name, source) != "Self").then_some(name)
+}
+
 fn first_child_of_kind<'tree>(node: Node<'tree>, kind: &str) -> Option<Node<'tree>> {
     let mut cursor = node.walk();
     let found = node
@@ -881,24 +1068,49 @@ fn self_access(
     source: &[u8],
     scopes: &[Scope<'_>],
 ) -> Option<(usize, usize)> {
-    let through = |object: &str, name: &str, keyword: &str| -> Option<(usize, usize)> {
+    // The name of the class gives its static fields.
+    let class = || {
+        scopes
+            .iter()
+            .rev()
+            .find(|scope| scope.role == ScopeRole::Type)
+            .map(|scope| scope.name.as_str())
+    };
+    let through = |object: &str, name: &str, own: &dyn Fn(&str) -> bool| {
         let object = node.child_by_field_name(object)?;
-        if text(object, source) != keyword {
+        if !own(text(object, source)) {
             return None;
         }
         node.child_by_field_name(name).map(range_of)
     };
     match language {
-        Language::Python => through("object", "attribute", "self"),
+        Language::Python => through("object", "attribute", &|object| {
+            object == "self"
+                || object == "cls" && is_in_class_method(scopes, source)
+                || class() == Some(object)
+        }),
         Language::Ruby => Some(range_of(node)),
-        Language::Java => through("object", "field", "this"),
-        Language::CSharp => through("expression", "name", "this"),
-        Language::Cpp => through("argument", "field", "this"),
+        Language::Java => through("object", "field", &|object| {
+            object == "this" || class() == Some(object)
+        }),
+        Language::CSharp => through("expression", "name", &|object| {
+            object == "this" || class() == Some(object)
+        }),
+        Language::Cpp => through("argument", "field", &|object| object == "this"),
         Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
-            through("object", "property", "this")
+            through("object", "property", &|object| {
+                object == "this" || class() == Some(object)
+            })
         }
-        Language::Php => through("object", "name", "$this"),
-        Language::Rust => through("value", "field", "self"),
+        Language::Php if node.kind() == "scoped_property_access_expression" => {
+            through("scope", "name", &|scope| {
+                // The keywords and the class names of PHP have no case.
+                let is = |name: &str| scope.eq_ignore_ascii_case(name);
+                is("self") || is("static") || class().is_some_and(is)
+            })
+        }
+        Language::Php => through("object", "name", &|object| object == "$this"),
+        Language::Rust => through("value", "field", &|object| object == "self"),
         Language::Go => {
             let operand = node.child_by_field_name("operand")?;
             if operand.kind() != "identifier" {
@@ -912,6 +1124,17 @@ fn self_access(
         }
         Language::C | Language::Bash => None,
     }
+}
+
+/// Tells if the nearest Python method has `cls` as its first parameter.
+fn is_in_class_method(scopes: &[Scope<'_>], source: &[u8]) -> bool {
+    scopes
+        .iter()
+        .rposition(|scope| scope.role == ScopeRole::Type)
+        .and_then(|class| scopes.get(class + 1))
+        .and_then(|method| method.node.child_by_field_name("parameters"))
+        .and_then(|parameters| parameters.named_child(0))
+        .is_some_and(|first| text(first, source) == "cls")
 }
 
 /// The name of the receiver of the nearest Go method that contains the node.
@@ -1069,7 +1292,7 @@ pub fn bases(language: Language, node: Node<'_>, source: &[u8]) -> Vec<String> {
             let mut cursor = bases.walk();
             let names = bases
                 .named_children(&mut cursor)
-                .filter(|base| base.kind() != "argument_list")
+                .filter(|base| !["argument_list", "comment"].contains(&base.kind()))
                 .map(|base| simple_type_name(text(base, source)))
                 .filter(|name| !name.is_empty())
                 .collect();

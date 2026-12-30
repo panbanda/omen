@@ -22,6 +22,7 @@ use super::{
 use crate::core::Language;
 use crate::index::calls::{one_result, required_type};
 use crate::index::imports::TestRunners;
+use crate::index::lang::python_builtins::{ANY_BUILTIN, MODULE_GLOBAL};
 
 /// The resolution of the value of a Go local name stops at this depth.
 const MAXIMUM_DEPTH: usize = 4;
@@ -1009,7 +1010,7 @@ const BASH_BUILTINS: &[&str] = &[
 ];
 
 /// A builtin of Python, or `object`, which can be a base class.
-pub(super) fn is_python_builtin_class(name: &str) -> bool {
+pub(crate) fn is_python_builtin_class(name: &str) -> bool {
     name == "object" || PYTHON_BUILTINS.contains(&name)
 }
 
@@ -1106,7 +1107,11 @@ fn declared_head(text: &str) -> Option<(Option<String>, String)> {
     if let Some(element) = text.strip_suffix("[]") {
         return (!element.trim().is_empty()).then(|| (None, "Array".to_string()));
     }
-    let (qualifier, name) = split_type(text);
+    let (mut qualifier, name) = split_type(text);
+    // The name `\Type` of PHP starts at the global namespace.
+    if text.starts_with('\\') {
+        qualifier = Some(format!("\\{}", qualifier.unwrap_or_default()));
+    }
     (!name.is_empty()).then_some((qualifier, name))
 }
 
@@ -1165,12 +1170,18 @@ impl<'a> Resolver<'a> {
         evidence.then(|| Outcome::none(Status::External))
     }
 
+    /// The first import of `name` in the file, for a name without a scope.
     pub(super) fn binding_of(&self, file: usize, name: &str) -> Option<&'a ImportBinding> {
         self.imports_named(file, name).next()
     }
 
     pub(super) fn is_external_binding(&self, binding: &ImportBinding) -> bool {
         binding.target_file == ImportTarget::External && self.target_files(binding).is_empty()
+    }
+
+    /// The import of `name` that the call of the scope sees.
+    fn binding_in_scope(&self, scope: Scope<'_>, name: &str) -> Option<&'a ImportBinding> {
+        self.import_in_scope(scope.file, name, scope.chain, scope.start)
     }
 
     fn local_in_scope(&self, scope: Scope<'_>, name: &str) -> Option<&'a Local> {
@@ -1195,7 +1206,30 @@ impl<'a> Resolver<'a> {
     /// A file of the repository binds the name again with a macro, an alias,
     /// an assignment to the global object, or a singleton class.
     pub(super) fn is_rebound(&self, file: usize, name: &str) -> bool {
-        self.rebound.contains(&(self.family(file), name))
+        let family = self.family(file);
+        if self.rebound.contains(&(family, name)) {
+            return true;
+        }
+        let own = &self.files[file].rebound;
+        family == super::Family::Python
+            && (self.rebound.contains(&(family, ANY_BUILTIN))
+                || (!own.is_empty()
+                    && [name, ANY_BUILTIN]
+                        .iter()
+                        .any(|name| own.contains(&format!("{MODULE_GLOBAL}{name}")))))
+    }
+
+    /// The import names the module `builtins` of Python, and a file of the
+    /// repository binds the builtin `name` again.
+    pub(super) fn is_patched_builtin(
+        &self,
+        file: usize,
+        binding: &ImportBinding,
+        name: &str,
+    ) -> bool {
+        binding.module_path == "builtins"
+            && self.family(file) == super::Family::Python
+            && self.is_rebound(file, name)
     }
 
     /// A function or a method of the repository, in the language family of
@@ -1249,7 +1283,7 @@ impl<'a> Resolver<'a> {
     /// A class, a namespace, or an object that the language or an imported
     /// module provides, and that nothing in the repository replaces.
     fn is_external_name(&self, scope: Scope<'_>, name: &str, rules: Rules) -> bool {
-        if let Some(binding) = self.binding_of(scope.file, name) {
+        if let Some(binding) = self.binding_in_scope(scope, name) {
             return self.is_external_binding(binding);
         }
         self.is_free_name(scope, name)
@@ -1287,11 +1321,27 @@ impl<'a> Resolver<'a> {
         if self.is_ecma_global_in(file, name) || self.is_test_global(file, name) {
             self.named_in(name, file).next().is_some()
         } else if self.family(file) == super::Family::Python {
-            // Only a top-level definition of a module can hide a builtin. A
-            // member is in the scope of its class, and a nested function is
-            // in the scope of its function, where the lexical rules find it.
-            self.named(name, file)
-                .any(|id| self.symbol(id).container.is_none())
+            // By the LEGB rule, only a top-level definition of the same
+            // module hides a builtin. A definition of another module hides
+            // it only through an import, which `binding_of` finds. A member
+            // is in the scope of its class, and a nested function is in the
+            // scope of its function, where the lexical rules find it.
+            self.python_top_level
+                .get_or_init(|| {
+                    self.files
+                        .iter()
+                        .enumerate()
+                        .filter(|(file, _)| self.family(*file) == super::Family::Python)
+                        .flat_map(|(file, facts)| {
+                            facts
+                                .symbols
+                                .iter()
+                                .filter(|symbol| symbol.container.is_none())
+                                .map(move |symbol| (file, symbol.name.as_str()))
+                        })
+                        .collect()
+                })
+                .contains(&(file, name))
         } else {
             self.by_name.contains_key(name)
         }
@@ -1350,7 +1400,7 @@ impl<'a> Resolver<'a> {
         if self.files[scope.file].language == Language::Go {
             return rules.bare.contains(name)
                 && self.local_in_scope(scope, name).is_none()
-                && self.binding_of(scope.file, name).is_none()
+                && self.binding_in_scope(scope, name).is_none()
                 && !self.is_rebound(scope.file, name)
                 && !self.has_package_top_level(name, scope.file);
         }
@@ -1377,7 +1427,7 @@ impl<'a> Resolver<'a> {
         if self.local_in_scope(scope, head).is_some() || self.is_rebound(scope.file, head) {
             return false;
         }
-        if let Some(binding) = self.binding_of(scope.file, head) {
+        if let Some(binding) = self.binding_in_scope(scope, head) {
             return self.is_external_binding(binding);
         }
         if self.is_declared_for(scope.file, head) {
@@ -1403,7 +1453,7 @@ impl<'a> Resolver<'a> {
     fn unbound_qualifier_can_name(&self, scope: Scope<'_>, qualifier: &str, name: &str) -> bool {
         let head = segments(qualifier).first().copied().unwrap_or_default();
         self.files[scope.file].language != Language::Rust
-            && self.binding_of(scope.file, head).is_none()
+            && self.binding_in_scope(scope, head).is_none()
             && self.has_callable_named(name, scope.file)
     }
 
@@ -1444,12 +1494,14 @@ impl<'a> Resolver<'a> {
         if let Some((text, text_file)) = self.own_field(scope.file, scope.chain, receiver) {
             return self.is_external_type(text_file, text, name, rules);
         }
-        self.binding_of(scope.file, receiver)
-            .is_some_and(|binding| self.is_external_binding(binding))
-            || (self.is_external_name(scope, receiver, rules)
-                && (!self.has_callable_named(name, scope.file)
-                    || (self.is_ecma_global_in(scope.file, receiver)
-                        && is_standard_member(receiver, name))))
+        if let Some(binding) = self.binding_in_scope(scope, receiver) {
+            return self.is_external_binding(binding)
+                && !self.is_patched_builtin(scope.file, binding, name);
+        }
+        self.is_external_name(scope, receiver, rules)
+            && (!self.has_callable_named(name, scope.file)
+                || (self.is_ecma_global_in(scope.file, receiver)
+                    && is_standard_member(receiver, name)))
     }
 
     /// The text of the type of a Go local name and the file of the text: the
@@ -1463,7 +1515,8 @@ impl<'a> Resolver<'a> {
         if local.name.element || scope.depth > MAXIMUM_DEPTH {
             return None;
         }
-        let position = *self.references_at(file, local.name.value_start?).first()?;
+        let value = local.name.value.as_ref()?;
+        let position = self.reference_spanning(file, value.start, value.end)?;
         let outcome = self.resolve(file, position, scope.depth + 1);
         let [callee] = outcome.candidates.as_slice() else {
             return None;
@@ -1495,6 +1548,21 @@ impl<'a> Resolver<'a> {
     /// external type, a member of a trait or an interface, or a C# extension method.
     fn can_extend_external_type(&self, call: &str, file: usize) -> bool {
         let csharp = self.files[file].language == Language::CSharp;
+        let Some((call, _)) = self.by_name.get_key_value(call) else {
+            return false;
+        };
+        let key = (*call, csharp);
+        if let Some(found) = self.extends_external_cache.read().get(&key) {
+            return *found;
+        }
+        let found = self.has_external_member(call, csharp);
+        self.extends_external_cache.write().insert(key, found);
+        found
+    }
+
+    /// The result of `can_extend_external_type` for the files of C#, or for
+    /// the files of a different language.
+    fn has_external_member(&self, call: &str, csharp: bool) -> bool {
         self.by_name.get(call).is_some_and(|ids| {
             ids.iter().any(|id| {
                 let symbol = self.symbol(*id);
@@ -1545,13 +1613,13 @@ impl<'a> Resolver<'a> {
             return false;
         };
         if !self.types(&name, qualifier.as_deref(), file).is_empty()
-            || !self.methods_by_name(call, file).is_empty()
+            || self.has_method(call, file)
             || self.can_extend_external_type(call, file)
         {
             return false;
         }
         let language = self.files[file].language;
-        match qualifier {
+        match qualifier.filter(|qualifier| qualifier != "\\") {
             Some(qualifier) => {
                 let head = segments(&qualifier).first().copied().unwrap_or_default();
                 match self.binding_of(file, head) {
@@ -1726,7 +1794,7 @@ mod tests {
 
     #[test]
     fn test_python_builtin_and_shadowing() {
-        let app = "def run(items, len):\n    print(1)\n    max(1)\n    len(2)\n";
+        let app = "from util import max\n\n\ndef run(items, len):\n    print(1)\n    max(1)\n    len(2)\n";
         let files = [("app.py", app), ("util.py", "def max(a):\n    return a\n")];
         assert!(external(&files, "app.py", "print"));
         assert!(!external(&files, "app.py", "max"));
@@ -1734,12 +1802,126 @@ mod tests {
     }
 
     #[test]
-    fn test_python_builtin_hidden_by_a_definition_in_the_repository() {
+    fn test_python_builtin_is_hidden_only_in_the_module_that_defines_it() {
         let files = [
             ("app.py", "def run():\n    print(1)\n"),
-            ("util.py", "def print(a):\n    return a\n"),
+            (
+                "util.py",
+                "def print(a):\n    return a\n\n\ndef show():\n    print(2)\n",
+            ),
         ];
+        assert!(external(&files, "app.py", "print"));
+        assert!(!external(&files, "util.py", "print"));
+        let wildcard = (
+            "app.py",
+            "from util import *\n\n\ndef run():\n    print(1)\n",
+        );
+        assert!(!external(&[wildcard, files[1]], "app.py", "print"));
+    }
+
+    #[test]
+    fn test_python_builtin_patched_by_the_repository_is_not_external() {
+        let app = ("app.py", "def run():\n    print(1)\n    len([])\n");
+        for patch in [
+            "import builtins\n\nbuiltins.print = lambda *a: None\n",
+            "import builtins as b\n\nb.print = lambda *a: None\n",
+            "__builtins__.print = lambda *a: None\n",
+            "__builtins__['print'] = lambda *a: None\n",
+            "import builtins\n\nsetattr(builtins, 'print', lambda *a: None)\n",
+        ] {
+            let files = [app, ("patch.py", patch)];
+            assert!(!external(&files, "app.py", "print"), "{patch}");
+            assert!(external(&files, "app.py", "len"), "{patch}");
+        }
+        let dynamic =
+            "import builtins\n\n\ndef install(name, value):\n    setattr(builtins, name, value)\n";
+        let files = [app, ("patch.py", dynamic)];
         assert!(!external(&files, "app.py", "print"));
+        assert!(!external(&files, "app.py", "len"));
+    }
+
+    #[test]
+    fn test_python_builtin_patched_through_each_object_and_target_is_not_external() {
+        let app = (
+            "app.py",
+            "import builtins\nfrom builtins import print as show\n\n\ndef run():\n    print(1)\n    len([])\n    builtins.sorted([])\n    builtins.print(1)\n    show(1)\n",
+        );
+        for patch in [
+            "builtins.__dict__['print'] = f\n",
+            "vars(builtins)['print'] = f\n",
+            "builtins.print, x = f, 1\n",
+            "(x, [builtins.print, *y]) = g()\n",
+            "for builtins.print in g():\n    pass\n",
+            "with g() as builtins.print:\n    pass\n",
+            "b = builtins\nb.print = f\n",
+            "a, b = 1, builtins\nc = b\nc.print = f\n",
+            "names = vars(builtins)\nnames['print'] = f\n",
+            "def install(module=builtins):\n    module.print = f\n",
+            "def install(x):\n    global b\n    b = builtins\n\n\ndef later():\n    b.print = f\n",
+            "setattr(__import__('builtins'), 'print', f)\n",
+            "importlib.import_module('builtins').print = f\n",
+            "sys.modules['builtins'].print = f\n",
+            "(b := builtins).print = f\n",
+            "a = builtins.print = f\n",
+            // Each form of a string literal.
+            "vars(builtins)['''print'''] = f\n",
+            "vars(builtins)[r\"print\"] = f\n",
+            "vars(builtins)[u'pr' 'int'] = f\n",
+            "vars(builtins)['\\x70\\162\\u0069nt'] = f\n",
+        ] {
+            let source = format!("import builtins, importlib, sys\n\n{patch}");
+            let files = [app, ("patch.py", source.as_str())];
+            for name in ["print", "show"] {
+                assert!(!external(&files, "app.py", name), "{name}: {patch}");
+            }
+            for name in ["len", "sorted"] {
+                assert!(external(&files, "app.py", name), "{name}: {patch}");
+            }
+            let found = statuses(&files, "app.py", "print");
+            assert!(
+                !found.contains(&"External".to_string()),
+                "{patch}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_python_global_dictionary_hides_a_builtin_in_its_module_only() {
+        let app = ("app.py", "def run():\n    print(1)\n    len([])\n");
+        for (patch, all) in [
+            ("globals()['print'] = f\n", false),
+            ("names = globals()\nnames['print'] = f\n", false),
+            ("vars()['print'] = f\n", false),
+            ("def install():\n    globals()['print'] = f\n", false),
+            ("for name in g():\n    globals()[name] = f\n", true),
+        ] {
+            let source = format!("{patch}\n\ndef show():\n    print(2)\n    len([])\n");
+            let files = [app, ("patch.py", source.as_str())];
+            assert!(!external(&files, "patch.py", "print"), "{patch}");
+            assert_eq!(external(&files, "patch.py", "len"), !all, "{patch}");
+            assert!(external(&files, "app.py", "print"), "{patch}");
+        }
+    }
+
+    #[test]
+    fn test_python_name_that_is_not_the_builtins_module_patches_nothing() {
+        let app = ("app.py", "def run():\n    print(1)\n");
+        for patch in [
+            "def install(builtins):\n    builtins.print = f\n",
+            "def install(b):\n    b.print = f\n",
+            "def install():\n    b = object()\n    b.print = f\n",
+            "run = lambda b: setattr(b, 'print', f)\n",
+            "[setattr(b, 'print', f) for b in g()]\n",
+            "vars(b.other)['print'] = f\n",
+            "sys.modules['app'].print = f\n",
+            "vars(b)[b'print'] = f\n",
+            "text = \"builtins.print = f\"\n# builtins.print = f\n",
+            "class Holder:\n    c = b\n\n    def install(self):\n        c.print = f\n",
+        ] {
+            let source = format!("import builtins as b, sys\n\n{patch}");
+            let files = [app, ("patch.py", source.as_str())];
+            assert!(external(&files, "app.py", "print"), "{patch}");
+        }
     }
 
     #[test]
@@ -2441,5 +2623,50 @@ mod test_runner_timing_tests {
     #[ignore = "timing: run in release"]
     fn timing_matcher_chains_are_classified_in_linear_time() {
         assert_scales_linearly("matcher chains", 2_000, matcher_chains_at);
+    }
+}
+
+#[cfg(test)]
+mod python_builtin_timing_tests {
+    use crate::index::resolve::testing::rows;
+    use crate::index::timing::{assert_scales_linearly, Stopwatch};
+
+    /// One module with `size` classes that each have a method `next`, and a
+    /// different module with `size` calls of the builtin `next`.
+    fn builtin_calls_at(size: usize) -> std::time::Duration {
+        let mut models = String::new();
+        for position in 0..size {
+            models.push_str(&format!(
+                "class Items{position}:\n    def next(self):\n        return {position}\n\n\n"
+            ));
+        }
+        let mut app = String::new();
+        for position in 0..size {
+            app.push_str(&format!(
+                "def run{position}(items):\n    return next(items)\n\n\n"
+            ));
+        }
+        let files = [("models.py", models.as_str()), ("app.py", app.as_str())];
+        let started = Stopwatch::start();
+        let found = rows(&files, "app.py");
+        let elapsed = started.elapsed();
+        let external = found
+            .iter()
+            .filter(|row| row.contains(">next External"))
+            .count();
+        assert_eq!(external, size, "{:?}", found.last());
+        elapsed
+    }
+
+    #[test]
+    fn test_builtin_calls_beside_methods_of_the_name_are_external() {
+        builtin_calls_at(20);
+    }
+
+    /// A call of a builtin must not examine each symbol with its name.
+    #[test]
+    #[ignore = "timing: run in release"]
+    fn timing_builtin_calls_beside_methods_of_the_name_resolve_in_linear_time() {
+        assert_scales_linearly("builtins", 4_000, builtin_calls_at);
     }
 }

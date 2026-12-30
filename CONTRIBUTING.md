@@ -4,7 +4,7 @@ Thank you for your help with Omen. This page explains how the project is built, 
 
 ## Prerequisites
 
-- Rust 1.92 or later (`rustup update stable`)
+- Rust 1.95 or later (`rustup update stable`)
 - Git
 - [lefthook](https://github.com/evilmartians/lefthook) for the pre-push hooks (optional, but we recommend it)
 

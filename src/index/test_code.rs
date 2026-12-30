@@ -19,7 +19,7 @@
 //! - C and C++: the function that a test macro such as `TEST` defines.
 //! - Bash: the path of the file only. A Bats file is not a Bash file.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use tree_sitter::Node;
@@ -81,8 +81,14 @@ pub fn mark_kinds(language: Language) -> &'static [&'static str] {
         Language::CSharp => &["method_declaration", "class_declaration"],
         Language::Ruby => &["class", "method", "call"],
         Language::Php => &["class_declaration", "method_declaration"],
-        Language::C => &["function_definition", "compound_statement"],
-        Language::Cpp => &["function_definition"],
+        Language::C | Language::Cpp => &[
+            "function_definition",
+            "translation_unit",
+            "declaration_list",
+            "preproc_if",
+            "preproc_ifdef",
+            "preproc_else",
+        ],
         Language::Bash => &[],
     }
 }
@@ -200,14 +206,14 @@ pub fn marks<'tree>(node: Node<'tree>, context: &MarkContext<'_, 'tree>, out: &m
 }
 
 /// The last segment of a path such as `tokio::test`, `pytest.fixture`, or `NUnit.Framework.Test`.
-fn last_segment(path: &str) -> &str {
+pub(super) fn last_segment(path: &str) -> &str {
     path.rsplit([':', '.', '\\']).next().unwrap_or(path).trim()
 }
 
 // ----- Rust -----
 
 /// The last segment of the path of an attribute that makes a function a test.
-const RUST_TEST_ATTRIBUTES: [&str; 9] = [
+pub(crate) const RUST_TEST_ATTRIBUTES: [&str; 9] = [
     "test",
     "bench",
     "rstest",
@@ -220,7 +226,7 @@ const RUST_TEST_ATTRIBUTES: [&str; 9] = [
 ];
 
 /// The attributes that do not register a function with a test runner.
-const RUST_INERT_ATTRIBUTES: [&str; 31] = [
+pub(crate) const RUST_INERT_ATTRIBUTES: [&str; 31] = [
     "allow",
     "automatically_derived",
     "cfg",
@@ -394,7 +400,7 @@ impl CfgFrame {
 }
 
 /// The text names a path that ends in `::test`, outside a string.
-fn names_test_path(arguments: &str) -> bool {
+pub(super) fn names_test_path(arguments: &str) -> bool {
     let mut in_string = false;
     let mut escaped = false;
     let mut code = String::with_capacity(arguments.len());
@@ -456,7 +462,9 @@ fn is_rust_comment(node: Node<'_>) -> bool {
 /// One pass of a cursor reads the children. `Node::next_sibling` and `Node::prev_sibling` read
 /// the children of the parent from the first child, so a step from each attribute to its
 /// siblings takes time that grows with the square of the number of children.
-fn rust_attribute_runs<'tree>(parent: Node<'tree>) -> Vec<(Vec<Node<'tree>>, Node<'tree>)> {
+pub(super) fn rust_attribute_runs<'tree>(
+    parent: Node<'tree>,
+) -> Vec<(Vec<Node<'tree>>, Node<'tree>)> {
     let mut runs = Vec::new();
     let mut attributes = Vec::new();
     let mut run_end = 0;
@@ -769,6 +777,15 @@ const JAVA_TEST_ANNOTATIONS: [&str; 22] = [
     "DataProvider",
 ];
 
+/// The annotations of [`JAVA_TEST_ANNOTATIONS`] that make a method a test and not a hook.
+pub(super) const JAVA_TEST_METHODS: [&str; 5] = [
+    "Test",
+    "ParameterizedTest",
+    "RepeatedTest",
+    "TestFactory",
+    "TestTemplate",
+];
+
 fn java_marks(node: Node<'_>, context: &MarkContext<'_, '_>, out: &mut Vec<TestMark>) {
     let mut cursor = node.walk();
     let Some(modifiers) = node
@@ -816,6 +833,16 @@ const CSHARP_TEST_ATTRIBUTES: [&str; 17] = [
     "ClassCleanup",
     "AssemblyInitialize",
     "AssemblyCleanup",
+];
+/// The attributes of [`CSHARP_TEST_ATTRIBUTES`] that make a method a test and not a hook.
+pub(super) const CSHARP_TEST_METHODS: [&str; 7] = [
+    "Test",
+    "TestCase",
+    "TestCaseSource",
+    "Fact",
+    "Theory",
+    "TestMethod",
+    "DataTestMethod",
 ];
 const CSHARP_CLASS_ATTRIBUTES: [&str; 2] = ["TestFixture", "TestClass"];
 
@@ -1005,8 +1032,9 @@ fn php_marks(node: Node<'_>, context: &MarkContext<'_, '_>, out: &mut Vec<TestMa
 // ----- C and C++ -----
 
 /// The macros of GoogleTest, Catch2, Boost.Test, and Criterion that define a test function.
-const C_TEST_MACROS: [&str; 12] = [
+pub(super) const C_TEST_MACROS: [&str; 13] = [
     "TEST",
+    "IGNORE_TEST",
     "TEST_F",
     "TEST_P",
     "TYPED_TEST",
@@ -1021,25 +1049,30 @@ const C_TEST_MACROS: [&str; 12] = [
 ];
 
 fn c_marks(node: Node<'_>, context: &MarkContext<'_, '_>, out: &mut Vec<TestMark>) {
-    if node.kind() == "compound_statement" {
+    if node.kind() != "function_definition" {
         // The C grammar has no function without a result type. It gives the
         // use of the macro as a call statement, and then the body as a block
-        // of the file.
-        let at_top = context
-            .ancestors
-            .last()
-            .is_some_and(|parent| parent.kind() == "translation_unit");
-        // `Node::prev_sibling` searches from the root, so the test of the place comes first.
-        let macro_name = at_top
-            .then(|| node.prev_sibling())
-            .flatten()
-            .filter(|previous| previous.kind() == "expression_statement")
-            .and_then(|statement| statement.named_child(0))
-            .filter(|call| call.kind() == "call_expression")
-            .and_then(|call| call.child_by_field_name("function"))
-            .map_or("", |name| context.text(name));
-        if C_TEST_MACROS.contains(&macro_name) {
-            out.push(mark(node, MarkKind::Code));
+        // of the same parent. The C++ grammar does this too when an argument
+        // of the macro is a string. One pass over the children finds each pair.
+        let mut follows_macro = false;
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            match child.kind() {
+                "comment" => {}
+                "compound_statement" if follows_macro => {
+                    out.push(mark(child, MarkKind::Code));
+                    follows_macro = false;
+                }
+                "expression_statement" => {
+                    let macro_name = child
+                        .named_child(0)
+                        .filter(|call| call.kind() == "call_expression")
+                        .and_then(|call| call.child_by_field_name("function"))
+                        .map_or("", |name| context.text(name));
+                    follows_macro = C_TEST_MACROS.contains(&macro_name);
+                }
+                _ => follows_macro = false,
+            }
         }
         return;
     }
@@ -1255,6 +1288,62 @@ pub fn rust_module_file<T>(
     candidates.iter().find_map(|path| find(path))
 }
 
+/// A `mod name;` of a Rust file.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ModuleDeclaration {
+    pub name: String,
+    /// The declaration is in test code, or it has `#[cfg(test)]`.
+    pub is_test: bool,
+}
+
+/// The module declarations of one Rust file, by the path of the file.
+pub struct ModuleFile<'a> {
+    pub file: &'a str,
+    pub declarations: Vec<ModuleDeclaration>,
+}
+
+/// The `mod name;` declarations of a Rust file. The list is empty for a file
+/// of a different language.
+pub fn module_declarations(file: &FileSymbols) -> Vec<ModuleDeclaration> {
+    if file.language != Language::Rust {
+        return Vec::new();
+    }
+    file.imports
+        .iter()
+        .filter(|binding| binding.kind == ImportKind::ModuleDeclaration)
+        .map(|binding| ModuleDeclaration {
+            name: binding.module_path.clone(),
+            is_test: file.is_test_at(binding.range.start_byte),
+        })
+        .collect()
+}
+
+/// The module files that a declaration in test code names, and each module
+/// file below them. The result does not depend on the order of `files`.
+pub fn test_module_files<'a>(files: &'a [ModuleFile<'a>]) -> HashSet<&'a str> {
+    let by_path: HashMap<&str, &ModuleFile<'a>> =
+        files.iter().map(|file| (file.file, file)).collect();
+    let module_of = |declaring: &str, declaration: &ModuleDeclaration| {
+        rust_module_file(declaring, &declaration.name, |path| {
+            by_path.get(path).copied()
+        })
+    };
+    let mut queue: Vec<&ModuleFile<'a>> = files
+        .iter()
+        .flat_map(|file| file.declarations.iter().map(move |entry| (file, entry)))
+        .filter(|(_, declaration)| declaration.is_test)
+        .filter_map(|(file, declaration)| module_of(file.file, declaration))
+        .collect();
+    let mut found = HashSet::new();
+    while let Some(file) = queue.pop() {
+        if found.insert(file.file) {
+            let declarations = file.declarations.iter();
+            queue.extend(declarations.filter_map(|entry| module_of(file.file, entry)));
+        }
+    }
+    found
+}
+
 /// Completes the facts that need a different file.
 ///
 /// A Rust module file has no mark of its own when `#[cfg(test)] mod name;`
@@ -1262,40 +1351,23 @@ pub fn rust_module_file<T>(
 /// module file that it declares, test code. The result does not depend on
 /// the order of `files`.
 pub fn link_files(files: &mut [FileSymbols]) {
-    let positions: HashMap<String, usize> = files
+    let modules: Vec<ModuleFile<'_>> = files
         .iter()
-        .enumerate()
-        .filter(|(_, file)| file.language == Language::Rust)
-        .map(|(position, file)| (file.file.clone(), position))
+        .filter(|file| file.language == Language::Rust)
+        .map(|file| ModuleFile {
+            file: &file.file,
+            declarations: module_declarations(file),
+        })
         .collect();
-    let declared_modules = |file: &FileSymbols, only_in_test_code: bool| -> Vec<usize> {
-        file.imports
-            .iter()
-            .filter(|binding| binding.kind == ImportKind::ModuleDeclaration)
-            .filter(|binding| !only_in_test_code || file.is_test_at(binding.range.start_byte))
-            .filter_map(|binding| {
-                rust_module_file(&file.file, &binding.module_path, |path| {
-                    positions.get(path).copied()
-                })
-            })
-            .collect()
-    };
-    let mut queue: Vec<usize> = positions
-        .values()
-        .flat_map(|position| declared_modules(&files[*position], true))
+    let declared: HashSet<String> = test_module_files(&modules)
+        .into_iter()
+        .map(str::to_string)
         .collect();
-    queue.sort_unstable();
-    let mut found = Vec::new();
-    while let Some(position) = queue.pop() {
-        if files[position].test_file {
+    for file in files {
+        if file.language != Language::Rust || file.test_file || !declared.contains(&file.file) {
             continue;
         }
-        files[position].test_file = true;
-        found.push(position);
-        queue.extend(declared_modules(&files[position], false));
-    }
-    for position in found {
-        let file = &mut files[position];
+        file.test_file = true;
         for (symbol, facts) in file.symbols.iter_mut().zip(&file.link_facts) {
             if facts.test_entry_in_test_code {
                 symbol.test_role = TestRole::Entry;
@@ -1485,10 +1557,13 @@ mod tests {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_a_deeply_nested_cfg_predicate_is_read_in_linear_time() {
-        crate::index::timing::assert_scales_linearly("nested cfg", 400_000, |depth| {
+        // The predicate is read several times, so that a size of little memory takes enough time.
+        crate::index::timing::assert_scales_linearly("nested cfg", 1_600_000, |depth| {
             let predicate = nested_cfg(depth);
             let started = crate::index::timing::Stopwatch::start();
-            assert!(cfg_requires_test(&predicate));
+            for _ in 0..4 {
+                assert!(cfg_requires_test(&predicate));
+            }
             started.elapsed()
         });
     }
@@ -2350,7 +2425,7 @@ mod timing_tests {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_many_rust_attributes_before_one_test_are_read_in_linear_time() {
-        assert_scales_linearly("attributes", 20_000, |size| {
+        assert_scales_linearly("attributes", 80_000, |size| {
             let source = format!("{}#[test]\nfn check() {{}}\n", "#[inline]\n".repeat(size));
             time_of_marks(Language::Rust, "src/lib.rs", &source)
         });
@@ -2361,7 +2436,7 @@ mod timing_tests {
     fn timing_many_rust_tests_in_one_module_are_read_in_linear_time() {
         // A step from a node to its sibling in tree-sitter reads the children of the parent from
         // the first child. The module is large, so that a step for each attribute fails the check.
-        assert_scales_linearly("tests", 320_000, |size| {
+        assert_scales_linearly("tests", 80_000, |size| {
             let source: String = (0..size)
                 .map(|position| format!("#[test]\nfn check_{position}() {{}}\n"))
                 .collect();
@@ -2397,7 +2472,7 @@ mod timing_tests {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_many_c_test_macros_are_read_in_linear_time() {
-        assert_scales_linearly("macros", 20_000, |size| {
+        assert_scales_linearly("macros", 80_000, |size| {
             let source: String = (0..size)
                 .map(|position| format!("TEST(Suite, Name{position}) {{\n}}\n"))
                 .collect();
@@ -2408,7 +2483,7 @@ mod timing_tests {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_tests_in_deeply_nested_anonymous_classes_are_read_in_linear_time() {
-        assert_scales_linearly("java", 2_000, |depth| {
+        assert_scales_linearly("java", 128_000, |depth| {
             let source = format!(
                 "class A {{ void m() {{ {}{} }} }}\n",
                 "new Object() { @Test void t() { ".repeat(depth),
@@ -2421,7 +2496,7 @@ mod timing_tests {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_tests_in_deeply_nested_ruby_blocks_are_read_in_linear_time() {
-        assert_scales_linearly("ruby", 2_000, |depth| {
+        assert_scales_linearly("ruby", 128_000, |depth| {
             let source = format!(
                 "class ATest < Minitest::Test\n{}{}end\n",
                 "run do\ndef test_a\nend\n".repeat(depth),
@@ -2434,7 +2509,7 @@ mod timing_tests {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_tests_in_deeply_nested_structs_are_read_in_linear_time() {
-        assert_scales_linearly("csharp", 2_000, |depth| {
+        assert_scales_linearly("csharp", 64_000, |depth| {
             let source = format!(
                 "{}{}",
                 "struct S { [Test] void M() {} ".repeat(depth),
@@ -2447,7 +2522,7 @@ mod timing_tests {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_many_methods_of_a_class_with_many_bases_are_read_in_linear_time() {
-        assert_scales_linearly("python", 10_000, |size| {
+        assert_scales_linearly("python", 160_000, |size| {
             let bases: Vec<String> = (0..size)
                 .map(|position| format!("Base{position}"))
                 .collect();
@@ -2462,7 +2537,7 @@ mod timing_tests {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_many_methods_of_a_class_with_a_long_superclass_are_read_in_linear_time() {
-        assert_scales_linearly("ruby", 20_000, |size| {
+        assert_scales_linearly("ruby", 320_000, |size| {
             let methods: String = (0..size)
                 .map(|position| format!("def test_{position}\nend\n"))
                 .collect();

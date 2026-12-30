@@ -54,10 +54,10 @@ Watch these metrics:
 Run the temporal coupling analysis:
 
 ```bash
-omen -f json temporal
+omen -f json temporal --hidden-only
 ```
 
-Files that always change together but have no explicit imports show one of these problems:
+The command lists the pairs with the dependency `none`: omen resolves no import, no call, and no module declaration between the files. `summary.unknown_dependencies` counts the pairs for which omen cannot tell. Files that always change together without such an edge show one of these problems:
 - Shared global state.
 - Implicit contracts.
 - Missing abstractions.
@@ -128,7 +128,7 @@ Show the architecture review in this format:
 
 ### Temporal Coupling (> 0.8)
 - `config/settings.go` <-> `cache/redis.go` (0.92)
-  - No import relationship
+  - Dependency: `none`
   - Likely shares configuration assumptions
   - Fix: Explicit configuration injection
 

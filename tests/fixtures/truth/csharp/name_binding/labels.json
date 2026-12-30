@@ -1,0 +1,181 @@
+{
+  "version": 1,
+  "language": "csharp",
+  "split": "development",
+  "oracle": "Author-reviewed. The syntax is valid C#: the two `partial` declarations are in one namespace, `namespace Site;` and `namespace Site { }`, and are one class. The harness does not run the code. The case checks which definition a name names at a call.",
+  "closed_world": false,
+  "symbols": [
+    {
+      "label": "helper",
+      "category": "method",
+      "file": "Page.Parts.cs",
+      "name": "Helper",
+      "kind": "method",
+      "container": "Page",
+      "start_line": 5,
+      "end_line": 8,
+      "exported": false
+    },
+    {
+      "label": "shared",
+      "category": "method",
+      "file": "Page.Parts.cs",
+      "name": "Shared",
+      "kind": "method",
+      "container": "Page",
+      "start_line": 10,
+      "end_line": 13,
+      "exported": false
+    },
+    {
+      "label": "generic",
+      "category": "method",
+      "file": "Page.Parts.cs",
+      "name": "Generic",
+      "kind": "method",
+      "container": "Page",
+      "start_line": 15,
+      "end_line": 18,
+      "exported": false
+    },
+    {
+      "label": "log",
+      "category": "method",
+      "file": "Page.Parts.cs",
+      "name": "Log",
+      "kind": "method",
+      "container": "Page",
+      "start_line": 25,
+      "end_line": 28,
+      "exported": false
+    },
+    {
+      "label": "Run",
+      "category": "method",
+      "file": "Page.cs",
+      "name": "Run",
+      "kind": "method",
+      "container": "Page",
+      "start_line": 5,
+      "end_line": 8,
+      "exported": false
+    },
+    {
+      "label": "TypeArguments",
+      "category": "method",
+      "file": "Page.cs",
+      "name": "TypeArguments",
+      "kind": "method",
+      "container": "Page",
+      "start_line": 10,
+      "end_line": 13,
+      "exported": false
+    },
+    {
+      "label": "OutName",
+      "category": "method",
+      "file": "Page.cs",
+      "name": "OutName",
+      "kind": "method",
+      "container": "Page",
+      "start_line": 15,
+      "end_line": 19,
+      "exported": false
+    },
+    {
+      "label": "Conditional",
+      "category": "method",
+      "file": "Page.cs",
+      "name": "Conditional",
+      "kind": "method",
+      "container": "Page",
+      "start_line": 21,
+      "end_line": 24,
+      "exported": false
+    },
+    {
+      "label": "Optional",
+      "category": "method",
+      "file": "Page.cs",
+      "name": "Optional",
+      "kind": "method",
+      "container": "Page",
+      "start_line": 26,
+      "end_line": 29,
+      "exported": false
+    },
+    {
+      "label": "CallsOuter",
+      "category": "method",
+      "file": "Page.cs",
+      "name": "CallsOuter",
+      "kind": "method",
+      "container": "Nested",
+      "start_line": 33,
+      "end_line": 36,
+      "exported": false
+    }
+  ],
+  "calls": [
+    {
+      "label": "member_of_another_part",
+      "category": "bare_local",
+      "caller": "Run",
+      "line": 7,
+      "callee_text": "Helper",
+      "expected": [
+        "helper"
+      ]
+    },
+    {
+      "label": "generic_method",
+      "category": "bare_local",
+      "caller": "TypeArguments",
+      "line": 12,
+      "callee_text": "Generic",
+      "expected": [
+        "generic"
+      ]
+    },
+    {
+      "label": "out_declaration",
+      "category": "declared_type_receiver",
+      "caller": "OutName",
+      "line": 18,
+      "callee_text": "page.Helper",
+      "expected": [
+        "helper"
+      ]
+    },
+    {
+      "label": "conditional_access",
+      "category": "declared_type_receiver",
+      "caller": "Conditional",
+      "line": 23,
+      "callee_text": "page.Helper",
+      "expected": [
+        "helper"
+      ]
+    },
+    {
+      "label": "default_value",
+      "category": "bare_local",
+      "caller": "Optional",
+      "line": 28,
+      "callee_text": "Log",
+      "expected": [
+        "log"
+      ]
+    },
+    {
+      "label": "member_of_the_outer_class",
+      "category": "bare_local",
+      "caller": "CallsOuter",
+      "line": 35,
+      "callee_text": "Shared",
+      "expected": [
+        "shared"
+      ]
+    }
+  ]
+}

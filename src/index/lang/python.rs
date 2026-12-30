@@ -1,5 +1,6 @@
 //! Python symbols.
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use tree_sitter::Node;
@@ -8,20 +9,37 @@ use crate::index::extract::{
     field_of_type, find_descendant, Context, DefinitionRule, Draft, LanguageSpec, NameRule,
     ScopeRole,
 };
+use crate::index::flow::RegionKinds;
 use crate::index::model::{Exported, Span, SymbolKind};
 
 use crate::index::model::{ImportBinding, ImportKind};
 
+/// A name that this statement gives is a name of the file, also for an import.
+pub const GLOBAL_STATEMENT: &str = "global_statement";
 const IMPORT_STATEMENT: &str = "import_statement";
 const IMPORT_FROM_STATEMENT: &str = "import_from_statement";
 const ALIASED_IMPORT: &str = "aliased_import";
 const WILDCARD_IMPORT: &str = "wildcard_import";
 
-use crate::index::calls::{Call, CallSyntax, LocalName, ValueSyntax};
+use crate::index::calls::{value_range, Call, CallSyntax, LocalName, ValueSyntax};
 
 const PARAMETERS: &str = "parameters";
 const LAMBDA_PARAMETERS: &str = "lambda_parameters";
 const TYPED_PARAMETER: &str = "typed_parameter";
+const FOR_IN_CLAUSE: &str = "for_in_clause";
+const AS_PATTERN: &str = "as_pattern";
+const CASE_PATTERN: &str = "case_pattern";
+const KEYWORD_PATTERN: &str = "keyword_pattern";
+const NAMED_EXPRESSION: &str = "named_expression";
+const WITH_ITEM: &str = "with_item";
+const EXCEPT_CLAUSE: &str = "except_clause";
+const DOTTED_NAME: &str = "dotted_name";
+const SPLAT_PATTERN: &str = "splat_pattern";
+const LIST_SPLAT_PATTERN: &str = "list_splat_pattern";
+const DICTIONARY_SPLAT_PATTERN: &str = "dictionary_splat_pattern";
+const PATTERN_LIST: &str = "pattern_list";
+const TUPLE_PATTERN: &str = "tuple_pattern";
+const LIST_PATTERN: &str = "list_pattern";
 
 /// A call of `super()` is the parent type. `cls` is the type in a class method.
 const CALL_SYNTAX: CallSyntax = CallSyntax {
@@ -78,6 +96,134 @@ fn is_type_alias(assignment: Node<'_>, context: &Context<'_, '_>) -> bool {
         .is_some_and(|annotation| annotation == "TypeAlias" || annotation.ends_with(".TypeAlias"))
 }
 
+/// Adds each name that a list of targets binds, as `a, (b, *c)` does. An
+/// attribute and an item bind no name.
+fn pattern_names(pattern: Node<'_>, context: &Context<'_, '_>, out: &mut Vec<LocalName>) {
+    let mut pending = vec![pattern];
+    while let Some(node) = pending.pop() {
+        match node.kind() {
+            IDENTIFIER => out.push(LocalName::untyped(context.text(node))),
+            PATTERN_LIST
+            | TUPLE_PATTERN
+            | LIST_PATTERN
+            | LIST_SPLAT_PATTERN
+            | TUPLE
+            | LIST
+            | "expression_list"
+            | "parenthesized_expression"
+            | "list_splat" => {
+                let mut cursor = node.walk();
+                let parts: Vec<Node<'_>> = node.named_children(&mut cursor).collect();
+                pending.extend(parts.into_iter().rev());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The names of `a, b = c, d`. Each name has the value at its position. With
+/// a different number of values, or with `*name`, no name has a known value.
+fn assigned_names(
+    left: Node<'_>,
+    right: Option<Node<'_>>,
+    context: &Context<'_, '_>,
+    out: &mut Vec<LocalName>,
+) {
+    let items = |list: Node<'_>| -> Vec<std::ops::Range<usize>> {
+        let mut cursor = list.walk();
+        list.named_children(&mut cursor)
+            .filter(|item| !item.is_extra())
+            .map(value_range)
+            .collect()
+    };
+    let list = right.filter(|right| ["expression_list", TUPLE, LIST].contains(&right.kind()));
+    let mut cursor = left.walk();
+    let names: Vec<Node<'_>> = left
+        .named_children(&mut cursor)
+        .filter(|name| !name.is_extra())
+        .collect();
+    let is_list = [PATTERN_LIST, TUPLE_PATTERN, LIST_PATTERN].contains(&left.kind());
+    let values = list.map(items).filter(|values| {
+        is_list
+            && values.len() == names.len()
+            && !names.iter().any(|name| name.kind() == LIST_SPLAT_PATTERN)
+    });
+    let Some(values) = values else {
+        pattern_names(left, context, out);
+        return;
+    };
+    for (name, value) in names.into_iter().zip(values) {
+        if name.kind() == IDENTIFIER {
+            out.push(LocalName {
+                value: Some(value),
+                ..LocalName::untyped(context.text(name))
+            });
+        } else {
+            pattern_names(name, context, out);
+        }
+    }
+}
+
+/// The parameters of a list. A parameter without a default value is a name, a
+/// typed name, `*name`, or `**name` directly in the list. It has no node with
+/// a `name` field.
+fn parameter_names(list: Node<'_>, context: &Context<'_, '_>, out: &mut Vec<LocalName>) {
+    let mut cursor = list.walk();
+    for parameter in list.named_children(&mut cursor) {
+        let splat = [LIST_SPLAT_PATTERN, DICTIONARY_SPLAT_PATTERN];
+        let inner = match parameter.kind() {
+            TYPED_PARAMETER => parameter.named_child(0),
+            _ => Some(parameter),
+        };
+        let name = inner.and_then(|inner| match inner.kind() {
+            IDENTIFIER => Some(inner),
+            kind if splat.contains(&kind) => inner.named_child(0),
+            _ => None,
+        });
+        // The type of `*name: Type` is the type of one argument.
+        let type_name = inner
+            .filter(|inner| inner.kind() == IDENTIFIER)
+            .and_then(|_| parameter.child_by_field_name("type"));
+        if let Some(name) = name.filter(|name| name.kind() == IDENTIFIER) {
+            out.push(LocalName {
+                type_name: type_name.map(|type_name| context.text(type_name)),
+                is_parameter: true,
+                ..LocalName::untyped(context.text(name))
+            });
+        }
+    }
+}
+
+/// Tells if each `return` of a function is `return self`, and the function
+/// has one or more of them. A function in the function has its own returns.
+fn returns_self(function: Node<'_>, context: &Context<'_, '_>) -> bool {
+    let Some(body) = function.child_by_field_name("body") else {
+        return false;
+    };
+    let (mut returns, mut others) = (0usize, 0usize);
+    crate::parser::walk_preorder(body, |node| {
+        match node.kind() {
+            FUNCTION_DEFINITION | LAMBDA | CLASS_DEFINITION => {
+                return crate::parser::Walk::SkipChildren
+            }
+            "return_statement" => {
+                let own = node.named_child(0).is_some_and(|value| {
+                    value.kind() == IDENTIFIER && context.text(value) == "self"
+                });
+                if own {
+                    returns += 1;
+                } else {
+                    others += 1;
+                }
+            }
+            "yield" => others += 1,
+            _ => {}
+        }
+        crate::parser::Walk::Children
+    });
+    returns > 0 && others == 0
+}
+
 /// The text of the type that the value of `self.name = Type(...)` has.
 fn constructed_type(assignment: Node<'_>, context: &Context<'_, '_>) -> Option<String> {
     let function = assignment
@@ -106,10 +252,14 @@ fn typed_self_field(assignment: Node<'_>, context: &Context<'_, '_>) -> Option<S
         .flatten()
 }
 
-/// Tells if the field `name` has a type from a different write. Then an
+/// The number of the names of the typed fields of a class in the memo of the extract.
+const TYPED_FIELDS_MEMO: u8 = 0;
+
+/// Tells if a write in the class gives the field `name` a type. Then an
 /// untyped write must stay as a field fact, because the writes can disagree.
-/// A class with a parent class can have the type from the parent class.
-fn has_typed_write(assignment: Node<'_>, name: &str, context: &Context<'_, '_>) -> bool {
+/// A class with a parent class can have the type from the parent class. One
+/// walk gives the typed fields of a class for all its untyped writes.
+fn has_typed_write(name: &str, context: &Context<'_, '_>) -> bool {
     let Some(class) = context
         .scopes
         .iter()
@@ -121,18 +271,17 @@ fn has_typed_write(assignment: Node<'_>, name: &str, context: &Context<'_, '_>) 
     if class.node.child_by_field_name("superclasses").is_some() {
         return true;
     }
-    let mut pending = vec![class.node];
-    while let Some(node) = pending.pop() {
-        if node.kind() == ASSIGNMENT
-            && node != assignment
-            && typed_self_field(node, context).as_deref() == Some(name)
-        {
-            return true;
-        }
-        let mut cursor = node.walk();
-        pending.extend(node.children(&mut cursor));
-    }
-    false
+    let typed = context.memoized_names((class.node.id(), TYPED_FIELDS_MEMO), || {
+        let mut names = HashSet::new();
+        crate::parser::walk_preorder(class.node, |node| {
+            if node.kind() == ASSIGNMENT {
+                names.extend(typed_self_field(node, context));
+            }
+            crate::parser::Walk::Children
+        });
+        names
+    });
+    typed.contains(name)
 }
 
 /// The name of the field that an assignment declares, and the text of its
@@ -161,7 +310,7 @@ fn declared_field<'tree>(
             let name = left.child_by_field_name("attribute")?;
             let declared = match annotation.or_else(|| constructed_type(assignment, context)) {
                 Some(declared) => declared,
-                None if has_typed_write(assignment, &context.text(name), context) => String::new(),
+                None if has_typed_write(&context.text(name), context) => String::new(),
                 None => return None,
             };
             Some((name, declared))
@@ -247,10 +396,47 @@ impl LanguageSpec for Python {
         (context.text(call.callee.name_node) != "super").then_some(call)
     }
 
+    fn region_kinds(&self) -> RegionKinds {
+        RegionKinds {
+            branches: &[
+                "block",
+                "elif_clause",
+                "else_clause",
+                EXCEPT_CLAUSE,
+                "finally_clause",
+                "case_clause",
+                "boolean_operator",
+                "conditional_expression",
+            ],
+            loops: &[
+                FOR_STATEMENT,
+                "while_statement",
+                "list_comprehension",
+                "set_comprehension",
+                "dictionary_comprehension",
+                "generator_expression",
+            ],
+            closures: &[LAMBDA],
+        }
+    }
+
     fn local_kinds(&self) -> Vec<&'static str> {
         let mut kinds = self.call_syntax().local_kinds();
-        kinds.extend([PARAMETERS, LAMBDA_PARAMETERS, FOR_STATEMENT]);
+        kinds.extend([
+            PARAMETERS,
+            LAMBDA_PARAMETERS,
+            FOR_STATEMENT,
+            FOR_IN_CLAUSE,
+            AS_PATTERN,
+            CASE_PATTERN,
+            KEYWORD_PATTERN,
+            NAMED_EXPRESSION,
+        ]);
         kinds
+    }
+
+    fn lambda_kinds(&self) -> &'static [&'static str] {
+        &[LAMBDA]
     }
 
     fn call_hook_kinds(&self) -> Vec<&'static str> {
@@ -259,62 +445,123 @@ impl LanguageSpec for Python {
             LAMBDA_PARAMETERS,
             TYPED_PARAMETER,
             FOR_STATEMENT,
+            FOR_IN_CLAUSE,
+            AS_PATTERN,
+            CASE_PATTERN,
+            KEYWORD_PATTERN,
+            NAMED_EXPRESSION,
+            WITH_ITEM,
+            EXCEPT_CLAUSE,
+            DOTTED_NAME,
+            SPLAT_PATTERN,
+            LIST_SPLAT_PATTERN,
+            DICTIONARY_SPLAT_PATTERN,
+            PATTERN_LIST,
+            TUPLE_PATTERN,
+            LIST_PATTERN,
         ]
     }
 
-    /// A parameter without a default value is a name or a typed name directly
-    /// in the parameter list. It has no node with a `name` field.
     fn locals(&self, node: Node<'_>, context: &Context<'_, '_>, out: &mut Vec<LocalName>) {
-        // `for name in values` binds an element of the values.
-        if node.kind() == FOR_STATEMENT {
-            let name = node
-                .child_by_field_name("left")
-                .filter(|name| name.kind() == IDENTIFIER);
-            if let (Some(name), Some(values)) = (name, node.child_by_field_name("right")) {
-                out.push(LocalName {
-                    name: context.text(name),
-                    type_name: None,
-                    value_start: Some(values.start_byte()),
-                    is_parameter: false,
-                    element: true,
-                    result_index: None,
-                    visible: None,
-                });
+        let field = |name| node.child_by_field_name(name);
+        match node.kind() {
+            // `for name in values` binds an element of the values. A variable
+            // of a comprehension is visible in the comprehension only.
+            FOR_STATEMENT | FOR_IN_CLAUSE => {
+                let visible = (node.kind() == FOR_IN_CLAUSE)
+                    .then(|| context.ancestors.last())
+                    .flatten()
+                    .map(|comprehension| comprehension.byte_range());
+                let Some(left) = field("left") else {
+                    return;
+                };
+                let first = out.len();
+                if left.kind() == IDENTIFIER {
+                    out.push(LocalName {
+                        value: field("right").map(value_range),
+                        element: true,
+                        ..LocalName::untyped(context.text(left))
+                    });
+                } else {
+                    pattern_names(left, context, out);
+                }
+                for local in &mut out[first..] {
+                    local.visible = visible.clone();
+                }
             }
-            return;
-        }
-        if ![PARAMETERS, LAMBDA_PARAMETERS].contains(&node.kind()) {
-            self.call_syntax().locals(node, context, out);
-            return;
-        }
-        let mut cursor = node.walk();
-        for parameter in node.named_children(&mut cursor) {
-            let (name, type_name) = match parameter.kind() {
-                IDENTIFIER => (Some(parameter), None),
-                TYPED_PARAMETER => (
-                    parameter
-                        .named_child(0)
-                        .filter(|name| name.kind() == IDENTIFIER),
-                    parameter.child_by_field_name("type"),
-                ),
-                _ => (None, None),
-            };
-            if let Some(name) = name {
-                out.push(LocalName {
-                    name: context.text(name),
-                    type_name: type_name.map(|type_name| context.text(type_name)),
-                    value_start: None,
-                    is_parameter: true,
-                    element: false,
-                    result_index: None,
-                    visible: None,
-                });
+            PARAMETERS | LAMBDA_PARAMETERS => parameter_names(node, context, out),
+            ASSIGNMENT => {
+                let left = field("left").filter(|left| left.kind() != IDENTIFIER);
+                let Some(left) = left else {
+                    self.call_syntax().locals(node, context, out);
+                    return;
+                };
+                assigned_names(left, field("right"), context, out);
             }
+            NAMED_EXPRESSION => {
+                if let Some(name) = field("name") {
+                    out.push(LocalName {
+                        value: field("value").map(value_range),
+                        ..LocalName::untyped(context.text(name))
+                    });
+                }
+            }
+            AS_PATTERN => {
+                let Some(target) = field("alias") else {
+                    return;
+                };
+                let mut target = target;
+                while let ("as_pattern_target", Some(inner)) =
+                    (target.kind(), target.named_child(0))
+                {
+                    target = inner;
+                }
+                if target.kind() != IDENTIFIER {
+                    pattern_names(target, context, out);
+                    return;
+                }
+                let value = node.named_child(0);
+                let mut local = LocalName::untyped(context.text(target));
+                match context.ancestors.last().map(|parent| parent.kind()) {
+                    // `with value as name` binds the result of `__enter__`.
+                    Some(WITH_ITEM) => {
+                        local.value = value.map(value_range);
+                        local.entered = true;
+                    }
+                    // `except Type as name` binds an object of the type, and
+                    // removes the name at the end of the clause.
+                    Some(EXCEPT_CLAUSE) => {
+                        local.visible = context.ancestors.last().map(|clause| clause.byte_range());
+                        local.stays_bound = true;
+                        local.type_name = value
+                            .filter(|value| [IDENTIFIER, ATTRIBUTE].contains(&value.kind()))
+                            .map(|value| context.text(value));
+                    }
+                    _ => {}
+                }
+                out.push(local);
+            }
+            CASE_PATTERN | KEYWORD_PATTERN => {
+                // A name without a dot binds the value. `_` binds nothing. The
+                // first name of `key=name` is the key.
+                let position = u32::from(node.kind() == KEYWORD_PATTERN);
+                let name = node
+                    .named_child(position)
+                    .and_then(|name| match name.kind() {
+                        DOTTED_NAME if name.named_child_count() == 1 => name.named_child(0),
+                        SPLAT_PATTERN => name.named_child(0),
+                        _ => None,
+                    })
+                    .map(|name| context.text(name))
+                    .filter(|name| name != "_");
+                out.extend(name.map(LocalName::untyped));
+            }
+            _ => self.call_syntax().locals(node, context, out),
         }
     }
 
     fn import_kinds(&self) -> Vec<&'static str> {
-        vec![IMPORT_STATEMENT, IMPORT_FROM_STATEMENT]
+        vec![IMPORT_STATEMENT, IMPORT_FROM_STATEMENT, GLOBAL_STATEMENT]
     }
 
     fn import_hook_kinds(&self) -> Vec<&'static str> {
@@ -441,17 +688,23 @@ impl LanguageSpec for Python {
 
     fn refine<'tree>(&self, draft: &mut Draft<'tree>, context: &Context<'_, 'tree>) -> bool {
         match draft.node.kind() {
-            FUNCTION_DEFINITION => {
-                if draft.kind == SymbolKind::Method && draft.name == "__init__" {
-                    draft.kind = SymbolKind::Constructor;
-                }
+            FUNCTION_DEFINITION if draft.kind == SymbolKind::Method && draft.name == "__init__" => {
+                draft.kind = SymbolKind::Constructor;
+            }
+            // `with value as name` gives the result of `__enter__` to the name.
+            FUNCTION_DEFINITION
+                if ["__enter__", "__aenter__"].contains(&draft.name.as_str())
+                    && draft.return_type.is_none()
+                    && returns_self(draft.node, context) =>
+            {
+                draft.return_type = Some("Self".to_string());
             }
             CLASS_DEFINITION => {
                 if let Some(bases) = draft.node.child_by_field_name("superclasses") {
                     let mut cursor = bases.walk();
                     draft.supertypes = bases
                         .named_children(&mut cursor)
-                        .filter(|base| base.kind() != KEYWORD_ARGUMENT)
+                        .filter(|base| ![KEYWORD_ARGUMENT, "comment"].contains(&base.kind()))
                         .map(|base| context.text(base))
                         .collect();
                 }
@@ -693,6 +946,47 @@ mod tests {
     }
 
     #[test]
+    fn test_a_namespace_package_does_not_hide_a_standard_library_module() {
+        use crate::index::imports::testing::rows;
+        let files = [
+            (".semgrep/rules/logging/rule.py", ""),
+            (".semgrep/rules/requests/rule.py", ""),
+            ("tools/tkinter/rule.py", ""),
+            (
+                "main.py",
+                "import logging\nimport logging.handlers\nimport requests\nimport tkinter\n",
+            ),
+        ];
+        assert_eq!(
+            rows(&files, "main.py"),
+            [
+                "1 Module logging logging->logging external",
+                "2 Module logging.handlers logging->logging external",
+                "3 Module requests requests->requests ambiguous(.semgrep/rules/requests/rule.py)",
+                "4 Module tkinter tkinter->tkinter ambiguous(tools/tkinter/rule.py)",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_a_repository_package_with_the_name_of_a_standard_module_is_a_candidate() {
+        use crate::index::imports::testing::rows;
+        let files = [
+            ("logging/__init__.py", ""),
+            ("logging/plugins/plugin.py", ""),
+            ("main.py", "import logging.plugins\nimport json.plugins\n"),
+            ("json/plugins/plugin.py", ""),
+        ];
+        assert_eq!(
+            rows(&files, "main.py"),
+            [
+                "1 Module logging.plugins logging->logging ambiguous(logging/plugins/plugin.py)",
+                "2 Module json.plugins json->json external",
+            ]
+        );
+    }
+
+    #[test]
     fn test_a_module_in_a_package_is_not_a_top_level_module() {
         use crate::index::imports::testing::rows;
         let files = [
@@ -732,7 +1026,7 @@ mod tests {
         assert_eq!(
             rows(&files, "main.py"),
             [
-                "1 Module logging logging->logging ambiguous(.semgrep/rules/logging/rule.py)",
+                "1 Module logging logging->logging external",
                 "2 Named requests get->get ambiguous(.semgrep/rules/requests/rule.py)",
             ]
         );

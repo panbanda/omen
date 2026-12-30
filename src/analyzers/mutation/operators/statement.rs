@@ -15,7 +15,7 @@ use crate::parser::ParseResult;
 
 use super::super::operator::MutationOperator;
 use super::super::Mutant;
-use super::{mutant_from_node, walk_and_collect_mutants};
+use super::{mutant_from_node, mutant_from_nodes, walk_and_collect_mutants};
 
 /// SDL (Statement Deletion) operator.
 ///
@@ -39,9 +39,9 @@ impl MutationOperator for StatementOperator {
             let kind = node.kind();
             let mut mutants = Vec::new();
 
-            if statement_types.contains(&kind) {
+            if statement_types.contains(&kind) && is_statement_position(&node, result.language) {
                 if let Ok(text) = node.utf8_text(&result.source) {
-                    if !text.trim().is_empty() && is_deletable_statement(text, result.language) {
+                    if is_deletable_statement(text, result.language) {
                         counter += 1;
                         let id = format!("{}-{}", mutant_id_prefix, counter);
                         let replacement = get_empty_replacement(result.language);
@@ -60,23 +60,22 @@ impl MutationOperator for StatementOperator {
             }
 
             if control_flow_types.contains(&kind) {
-                if let Some(body_node) = find_control_flow_body(&node, result.language) {
-                    if let Ok(body_text) = body_node.utf8_text(&result.source) {
-                        if !body_text.trim().is_empty() {
-                            counter += 1;
-                            let id = format!("{}-{}", mutant_id_prefix, counter);
-                            let replacement = get_empty_block_replacement(result.language);
+                if let Some((first, last)) = find_control_flow_body(&node, result.language) {
+                    let body = &result.source[first.start_byte()..last.end_byte()];
+                    if let Ok(body_text) = std::str::from_utf8(body) {
+                        counter += 1;
+                        let id = format!("{}-{}", mutant_id_prefix, counter);
+                        let replacement = get_empty_block_replacement(result.language);
 
-                            mutants.push(mutant_from_node(
-                                id,
-                                result.path.clone(),
-                                self.name(),
-                                &body_node,
-                                body_text,
-                                replacement.clone(),
-                                format!("Skip {} body", kind),
-                            ));
-                        }
+                        mutants.push(mutant_from_nodes(
+                            id,
+                            result.path.clone(),
+                            self.name(),
+                            (&first, &last),
+                            body_text,
+                            replacement,
+                            format!("Skip {} body", kind),
+                        ));
                     }
                 }
             }
@@ -91,13 +90,9 @@ impl MutationOperator for StatementOperator {
 }
 
 /// Get node types that represent deletable statements.
-fn get_statement_node_types(lang: Language) -> &'static [&'static str] {
+pub(super) fn get_statement_node_types(lang: Language) -> &'static [&'static str] {
     match lang {
-        Language::Rust => &[
-            "expression_statement",
-            "let_declaration",
-            "assignment_expression",
-        ],
+        Language::Rust => &["expression_statement", "let_declaration"],
         Language::Go => &[
             "expression_statement",
             "short_var_declaration",
@@ -105,36 +100,113 @@ fn get_statement_node_types(lang: Language) -> &'static [&'static str] {
             "inc_statement",
             "dec_statement",
         ],
-        Language::Python => &["expression_statement", "assignment", "augmented_assignment"],
+        Language::Python | Language::Php => &["expression_statement"],
         Language::TypeScript | Language::JavaScript | Language::Tsx | Language::Jsx => &[
             "expression_statement",
             "variable_declaration",
             "lexical_declaration",
-            "assignment_expression",
         ],
-        Language::Java => &[
-            "expression_statement",
-            "local_variable_declaration",
-            "assignment_expression",
-        ],
-        Language::CSharp => &[
-            "expression_statement",
-            "local_declaration_statement",
-            "assignment_expression",
-        ],
-        Language::C | Language::Cpp => &[
-            "expression_statement",
-            "declaration",
-            "assignment_expression",
-        ],
-        Language::Ruby => &["expression_statement", "assignment"],
-        Language::Php => &["expression_statement", "assignment_expression"],
-        Language::Bash => &["command", "variable_assignment"],
+        Language::Java => &["expression_statement", "local_variable_declaration"],
+        Language::CSharp => &["expression_statement", "local_declaration_statement"],
+        Language::C | Language::Cpp => &["expression_statement", "declaration"],
+        Language::Ruby => &["assignment", "operator_assignment", "call"],
+        Language::Bash => &["command", "variable_assignment", "declaration_command"],
     }
 }
 
+/// Get the parents in which one of these nodes is a statement. An empty list
+/// is for a language in which the node is always a statement.
+pub(super) fn get_statement_parent_types(lang: Language) -> &'static [&'static str] {
+    match lang {
+        // An item macro has the same node type as an expression statement.
+        Language::Rust => &["block"],
+        // The clauses of `if`, `for`, and `switch` have the same node types.
+        Language::Go => &["statement_list"],
+        // The clauses of `for` have the same node types.
+        Language::TypeScript | Language::JavaScript | Language::Tsx | Language::Jsx => &[
+            "program",
+            "statement_block",
+            "switch_case",
+            "switch_default",
+            "if_statement",
+            "else_clause",
+            "while_statement",
+            "for_statement",
+            "for_in_statement",
+        ],
+        Language::Java => &[
+            "block",
+            "constructor_body",
+            "switch_block_statement_group",
+            "if_statement",
+            "while_statement",
+            "for_statement",
+            "enhanced_for_statement",
+        ],
+        // A declaration is not a statement in a namespace or in a file.
+        Language::C | Language::Cpp => &[
+            "compound_statement",
+            "case_statement",
+            "if_statement",
+            "else_clause",
+            "while_statement",
+            "for_statement",
+        ],
+        // The grammar has no node type for a statement.
+        Language::Ruby => &[
+            "program",
+            "body_statement",
+            "block_body",
+            "then",
+            "else",
+            "do",
+            "begin",
+            "ensure",
+        ],
+        // An assignment can be the environment of a command.
+        Language::Bash => &[
+            "program",
+            "compound_statement",
+            "subshell",
+            "do_group",
+            "if_statement",
+            "elif_clause",
+            "else_clause",
+            "case_item",
+            "list",
+            "redirected_statement",
+        ],
+        Language::Python | Language::Php | Language::CSharp => &[],
+    }
+}
+
+/// Check if a node with a statement type is in the position of a statement.
+fn is_statement_position(node: &tree_sitter::Node, lang: Language) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    let parents = get_statement_parent_types(lang);
+    if !parents.is_empty() && !parents.contains(&parent.kind()) {
+        return false;
+    }
+    // The init clause of `for` is not a statement.
+    if parent.child_by_field_name("initializer") == Some(*node)
+        || parent.child_by_field_name("init") == Some(*node)
+        || parent.child_by_field_name("condition") == Some(*node)
+    {
+        return false;
+    }
+    // A statement that is only a string is a docstring or a directive.
+    let is_string = node.kind() == "expression_statement"
+        && node.named_child_count() == 1
+        && node
+            .named_child(0)
+            .is_some_and(|child| child.kind() == "string");
+    !is_string
+}
+
 /// Get node types for control flow statements.
-fn get_control_flow_node_types(lang: Language) -> &'static [&'static str] {
+pub(super) fn get_control_flow_node_types(lang: Language) -> &'static [&'static str] {
     match lang {
         Language::Rust => &[
             "if_expression",
@@ -150,45 +222,74 @@ fn get_control_flow_node_types(lang: Language) -> &'static [&'static str] {
             "for_statement",
             "for_in_statement",
         ],
-        Language::Java | Language::CSharp => &[
+        Language::Java => &[
             "if_statement",
             "while_statement",
             "for_statement",
             "enhanced_for_statement",
         ],
-        Language::C | Language::Cpp => &["if_statement", "while_statement", "for_statement"],
-        Language::Ruby => &["if", "while", "for"],
-        Language::Php => &[
+        Language::CSharp | Language::Php => &[
             "if_statement",
             "while_statement",
             "for_statement",
             "foreach_statement",
         ],
-        Language::Bash => &["if_statement", "while_statement", "for_statement"],
+        Language::C => &["if_statement", "while_statement", "for_statement"],
+        Language::Cpp => &[
+            "if_statement",
+            "while_statement",
+            "for_statement",
+            "for_range_loop",
+        ],
+        Language::Ruby => &["if", "unless", "while", "until", "for"],
+        Language::Bash => &[
+            "if_statement",
+            "while_statement",
+            "for_statement",
+            "c_style_for_statement",
+        ],
     }
 }
 
-/// Find the body node of a control flow statement.
+/// Find the first node and the last node of the body of a control flow
+/// statement. An empty body gives `None`.
 fn find_control_flow_body<'a>(
     node: &tree_sitter::Node<'a>,
     lang: Language,
-) -> Option<tree_sitter::Node<'a>> {
-    let body_kinds: &[&str] = match lang {
-        Language::Rust => &["block"] as &[&str],
-        Language::Go => &["block"] as &[&str],
-        Language::Python => &["block"] as &[&str],
-        Language::TypeScript | Language::JavaScript | Language::Tsx | Language::Jsx => {
-            &["statement_block"] as &[&str]
+) -> Option<(tree_sitter::Node<'a>, tree_sitter::Node<'a>)> {
+    let body = node
+        .child_by_field_name("body")
+        .or_else(|| node.child_by_field_name("consequence"));
+    match lang {
+        // The `then` and `do` nodes can contain the words `then`, `do`, and `end`.
+        Language::Ruby | Language::Bash => {
+            let is_word = |child: &tree_sitter::Node| !child.is_named();
+            let statements: Vec<_> = match body {
+                Some(body) => body
+                    .children(&mut body.walk())
+                    .filter(|child| !is_word(child))
+                    .collect(),
+                // The grammar of Bash has no node for the first branch of `if`.
+                None => node
+                    .children(&mut node.walk())
+                    .skip_while(|child| child.kind() != "then")
+                    .skip(1)
+                    .take_while(|child| {
+                        !matches!(child.kind(), "elif_clause" | "else_clause" | "fi")
+                    })
+                    .filter(|child| !is_word(child))
+                    .collect(),
+            };
+            Some((*statements.first()?, *statements.last()?))
         }
-        Language::Java | Language::CSharp => &["block"] as &[&str],
-        Language::C | Language::Cpp => &["compound_statement"] as &[&str],
-        Language::Ruby => &["then", "do"] as &[&str],
-        Language::Php => &["compound_statement"] as &[&str],
-        Language::Bash => &["compound_statement"] as &[&str],
-    };
-
-    node.children(&mut node.walk())
-        .find(|child| body_kinds.contains(&child.kind()))
+        _ => {
+            let body = body?;
+            let is_empty = body.kind() != "expression_statement"
+                && body.child(0).is_some_and(|child| child.kind() == "{")
+                && body.named_child_count() == 0;
+            (!is_empty).then_some((body, body))
+        }
+    }
 }
 
 /// Check if a statement is deletable (not a control structure itself).
@@ -214,7 +315,7 @@ fn is_deletable_statement(text: &str, lang: Language) -> bool {
     match lang {
         Language::Python => {
             // Skip pass statements and docstrings
-            !text.starts_with("pass") && !text.starts_with("\"\"\"") && !text.starts_with("'''")
+            text != "pass" && !text.starts_with("\"\"\"") && !text.starts_with("'''")
         }
         Language::Rust => {
             // Skip unsafe blocks and attribute macros by themselves
@@ -242,7 +343,8 @@ fn get_empty_block_replacement(lang: Language) -> String {
         Language::Python => "pass".to_string(),
         Language::Rust => "{ }".to_string(),
         Language::Go => "{ }".to_string(),
-        Language::Ruby => "end".to_string(),
+        Language::Ruby => "nil".to_string(),
+        Language::Bash => ":".to_string(),
         _ => "{ }".to_string(),
     }
 }

@@ -211,6 +211,8 @@ pub struct CallView {
     summary: ResolutionSummary,
     /// The number of source files that the index read.
     pub sources: usize,
+    /// The source files whose tree has a syntax error, in path order.
+    pub syntax_errors: Vec<String>,
     /// The hash of the names and the contents of the source files and the
     /// manifest files. `None` when the view does not come from a `ViewCache`.
     pub fingerprint: Option<String>,
@@ -366,6 +368,12 @@ impl CallView {
             call_resolution_ranges,
             summary,
             sources: index.files.len(),
+            syntax_errors: index
+                .files
+                .iter()
+                .filter(|file| file.syntax_error)
+                .map(|file| file.file.clone())
+                .collect(),
             fingerprint: None,
         }
     }
@@ -376,6 +384,12 @@ impl CallView {
     /// basis `LexicalScope`, because the maker gives the function value as a value and does not
     /// call it.
     fn add_function_values(&mut self, values: &[FunctionValue<'_>]) {
+        self.symbols.reserve(values.len());
+        self.by_key.reserve(values.len());
+        self.callees.reserve(values.len());
+        self.callers.reserve(values.len());
+        self.function_references.reserve(values.len());
+        self.call_resolution_ranges.reserve(values.len());
         let mut touched: BTreeSet<usize> = BTreeSet::new();
         let mut makers: BTreeSet<usize> = BTreeSet::new();
         for value in values {

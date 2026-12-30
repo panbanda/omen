@@ -1,18 +1,19 @@
 //! The tools that search the semantic index.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
 use super::{
     Arguments, HandlerResult, Pagination, Param, ParamDefault, ToolData, ToolOutput, ToolSpec,
-    MAX_COUNT,
+    EXCLUDE_TESTS, MAX_COUNT,
 };
 use crate::mcp::envelope::Truncation;
 use crate::mcp::error::{ErrorCode, ToolError};
 use crate::mcp::McpServer;
-use crate::semantic::{SearchConfig, SearchOutput, SemanticSearch};
+use crate::semantic::multi_repo::{file_in_project, file_label, Notice, Projects, UnknownLabel};
+use crate::semantic::search::{find, SearchKind};
+use crate::semantic::{SearchFilters, SearchOutput};
 
 const TOP_K: Param = Param::integer(
     "top_k",
@@ -37,6 +38,16 @@ const FILES: Param = Param::string_array(
      and a path with a `[label] ` before it, as in the `file` of a result, applies to that project.",
 );
 
+const KIND: Param = Param::choice(
+    "kind",
+    &["function", "type"],
+    "`function` searches in functions, methods, and constructors. `type` searches in classes, \
+     structs, interfaces, traits, enums, type aliases, and Ruby modules. A search with \
+     `function` gives the types that agree in `types`, but only when no function has a word \
+     of the query.",
+)
+.with_default(ParamDefault::String("function"));
+
 const MAX_COMPLEXITY: Param = Param::integer(
     "max_complexity",
     0,
@@ -46,20 +57,25 @@ const MAX_COMPLEXITY: Param = Param::integer(
 
 const INCLUDE_PROJECTS: Param = Param::string_array(
     "include_projects",
-    "The roots of more projects in which to search.",
+    "The roots of more projects in which to search. \
+     The tool updates the search index of each project in its `.omen` directory.",
 );
 
 pub(super) static SEARCH: ToolSpec = ToolSpec {
     name: "search",
     description: "Finds the symbols that agree best with a query. \
         The query can have the words of a description or a code snippet. \
-        The tool matches terms. It does not use embeddings.",
+        The tool compares full words. Only when no such symbol has a word of the query, \
+        it compares the parts of the identifiers, and `match` is `identifier_parts`. \
+        It does not use embeddings.",
     params: &[
         Param::string("query", "The words of a description, or a code snippet.").required(),
         TOP_K,
         MIN_SCORE,
+        KIND,
         FILES,
         MAX_COMPLEXITY,
+        EXCLUDE_TESTS,
         INCLUDE_PROJECTS,
     ],
     paginated: Pagination::Field("results"),
@@ -68,11 +84,17 @@ pub(super) static SEARCH: ToolSpec = ToolSpec {
 
 fn search(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
     let text = arguments.string("query").unwrap_or_default();
-    let shown_query = text;
     let top_k = arguments.count("top_k").unwrap_or(10);
-    let min_score = arguments.number("min_score").unwrap_or(0.0) as f32;
-    let max_complexity = arguments.count_u32("max_complexity");
-    let files = arguments.strings("files");
+    let kind = match arguments.string("kind") {
+        Some("type") => SearchKind::Type,
+        _ => SearchKind::Function,
+    };
+    let filters = SearchFilters {
+        kind,
+        min_score: arguments.number("min_score").unwrap_or(0.0) as f32,
+        max_complexity: arguments.count_u32("max_complexity"),
+        exclude_tests: arguments.excludes_tests(),
+    };
     let include_projects: Vec<PathBuf> = arguments
         .strings("include_projects")
         .unwrap_or_default()
@@ -86,78 +108,61 @@ fn search(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    let search_config = SearchConfig {
-        min_score,
-        ..SearchConfig::default()
-    };
-    let search = SemanticSearch::new(&search_config, &server.root_path)?;
-    search.index(&server.config)?;
-
-    // Get all the results in rank sequence. The filters must apply before
-    // `top_k`, or a result that a filter removes takes the place of a result
-    // that the filters accept.
-    let all = Some(usize::MAX);
-    let mut output = if !include_projects.is_empty() {
-        let mut all_projects: Vec<&Path> = vec![&server.root_path];
-        all_projects.extend(include_projects.iter().map(PathBuf::as_path));
-        let found = crate::semantic::multi_repo::multi_repo_search(
-            &all_projects,
-            text,
-            usize::MAX,
-            min_score,
-        )?;
-        SearchOutput::new(text.to_string(), found.total_symbols, found.results)
-    } else if let Some(files) = &files {
-        search.search_in_files(text, files, all)?
-    } else {
-        search.search(text, all)?
-    };
-
-    let labelled = !include_projects.is_empty();
-    if let (true, Some(files)) = (labelled, &files) {
-        let labels = project_labels(&server.root_path, &include_projects);
-        for file in files {
-            if let Some(label) = file_label(file) {
-                if !labels.iter().any(|known| known == label) {
-                    return Err(unknown_project_label(file, label, labels));
-                }
-            }
+    // One search at a time updates an index.
+    let mut engines = server.search_engines.lock();
+    crate::mcp::stdio::progress("Checking search indexes");
+    let mut projects = Projects::open(&server.root_path, &include_projects)?;
+    let files = projects
+        .file_filter(arguments.strings("files").as_deref())
+        .map_err(|unknown| unknown_project_label(&unknown, projects.labels()))?;
+    projects.update(&server.config, &mut |notice| {
+        if let Notice::Update { work, .. } = &notice {
+            crate::mcp::stdio::progress(&format!(
+                "Updating search index ({} files to read, {} to remove)",
+                work.changed, work.removed
+            ));
         }
-    }
-    output.results.retain(|result| {
-        // A plain path in `files` applies to each project. A path with a
-        // `[project] ` label is equal to the `file` of a result.
-        let in_files = |files: &Vec<&str>| {
-            files.contains(&result.file.as_str())
-                || (labelled && files.contains(&file_in_project(&result.file)))
-        };
-        result.score >= min_score
-            && files.as_ref().is_none_or(in_files)
-            && max_complexity.is_none_or(|maximum| {
-                result
-                    .cyclomatic_complexity
-                    .is_none_or(|complexity| complexity <= maximum)
-            })
-    });
-    let accepted = output.results.len();
-    output.results.truncate(top_k);
-    output.query = shown_query.to_string();
+        if matches!(notice, Notice::InMemory { .. }) {
+            eprintln!("{notice}");
+        }
+    })?;
+    crate::mcp::stdio::progress("Ranking search results");
+    let found = find(
+        text,
+        &filters,
+        |file| files.accepts(file),
+        |kind| engines.corpus(&projects, kind),
+    )?;
+    let not_analyzed = projects.not_analyzed(&files)?;
+    drop(engines);
 
-    let truncated = if output.results.len() < accepted {
-        vec![Truncation {
-            path: "/results".to_string(),
-            total: accepted,
-            returned: output.results.len(),
-        }]
-    } else {
-        Vec::new()
-    };
+    let accepted = [
+        found.results.len(),
+        found.types.as_ref().map_or(0, |types| types.results.len()),
+    ];
+    let output = SearchOutput::new(text, &server.root_path, kind, found, top_k);
+    let truncated = [("/results", &output.results), ("/types", &output.types)]
+        .into_iter()
+        .zip(accepted)
+        .filter(|((_, rows), total)| rows.len() < *total)
+        .map(|((path, rows), total)| Truncation {
+            path: path.to_string(),
+            total,
+            returned: rows.len(),
+        })
+        .collect();
     let mut result = serde_json::to_value(&output)?;
-    if labelled {
-        add_project_fields(&mut result, &server.root_path, &include_projects);
+    if !include_projects.is_empty() {
+        add_project_fields(
+            &mut result,
+            &server.root_path,
+            &include_projects,
+            projects.labels(),
+        );
     }
     Ok(ToolOutput::Data(ToolData {
         truncated,
+        not_analyzed: Box::new(not_analyzed),
         ..ToolData::new(result)
     }))
 }
@@ -170,9 +175,13 @@ fn search(server: &McpServer, arguments: &Arguments<'_>) -> HandlerResult {
 /// back into a path. Thus the other tools cannot read the labelled `file`.
 /// They can read these two fields: `project` is a valid `path`, and
 /// `project_file` is a valid `file` in that `path`.
-fn add_project_fields(result: &mut Value, root: &Path, include_projects: &[PathBuf]) {
+fn add_project_fields(
+    result: &mut Value,
+    root: &Path,
+    include_projects: &[PathBuf],
+    labels: &[String],
+) {
     let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let labels = project_labels(root, include_projects);
     let paths: Vec<String> = std::iter::once(canonical_root.as_path())
         .chain(include_projects.iter().map(PathBuf::as_path))
         .map(|project| match project.strip_prefix(&canonical_root) {
@@ -181,64 +190,33 @@ fn add_project_fields(result: &mut Value, root: &Path, include_projects: &[PathB
             Err(_) => project.to_string_lossy().into_owned(),
         })
         .collect();
-    let results = result["results"].as_array_mut().into_iter().flatten();
-    for entry in results {
-        let Some(file) = entry["file"].as_str() else {
-            continue;
-        };
-        let project = file_label(file)
-            .and_then(|label| labels.iter().position(|known| known == label))
-            .map(|index| paths[index].clone());
-        if let Some(project) = project {
-            let project_file = file_in_project(file).to_string();
-            entry["project"] = Value::String(project);
-            entry["project_file"] = Value::String(project_file);
+    let mut lists = result.as_object_mut();
+    for list in ["results", "types"] {
+        let rows = lists
+            .as_mut()
+            .and_then(|lists| lists.get_mut(list)?.as_array_mut());
+        for entry in rows.into_iter().flatten() {
+            add_project(entry, &paths, labels);
         }
     }
 }
 
-/// The path of a result without the `[project] ` label that a search in
-/// more than one project puts before it.
-fn file_in_project(file: &str) -> &str {
-    file.strip_prefix('[')
-        .and_then(|labelled| labelled.split_once("] "))
-        .map_or(file, |(_, path)| path)
+fn add_project(entry: &mut Value, paths: &[String], labels: &[String]) {
+    let Some(file) = entry["file"].as_str() else {
+        return;
+    };
+    let project = file_label(file)
+        .and_then(|label| labels.iter().position(|known| known == label))
+        .map(|index| paths[index].clone());
+    if let Some(project) = project {
+        let project_file = file_in_project(file).to_string();
+        entry["project"] = Value::String(project);
+        entry["project_file"] = Value::String(project_file);
+    }
 }
 
-/// The project label of a file in the `[project] path` form.
-fn file_label(file: &str) -> Option<&str> {
-    file.strip_prefix('[')
-        .and_then(|labelled| labelled.split_once("] "))
-        .map(|(label, _)| label)
-}
-
-/// The label of each project of a search, in the sequence of the projects.
-///
-/// `multi_repo_search` makes the same labels: the name of the directory, with
-/// a number after the second and each subsequent use of one name. A test
-/// compares these labels with the labels in the results.
-fn project_labels(root: &Path, include_projects: &[PathBuf]) -> Vec<String> {
-    let mut uses: BTreeMap<String, usize> = BTreeMap::new();
-    std::iter::once(root)
-        .chain(include_projects.iter().map(PathBuf::as_path))
-        .map(|project| {
-            let name = project
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("unknown")
-                .to_string();
-            let count = uses.entry(name.clone()).or_insert(0);
-            *count += 1;
-            if *count > 1 {
-                format!("{name}-{count}")
-            } else {
-                name
-            }
-        })
-        .collect()
-}
-
-fn unknown_project_label(file: &str, label: &str, labels: Vec<String>) -> ToolError {
+fn unknown_project_label(unknown: &UnknownLabel, labels: &[String]) -> ToolError {
+    let UnknownLabel { file, label } = unknown;
     ToolError::new(
         ErrorCode::InvalidArgument,
         format!("The label `{label}` in `files` is not the label of a project of this search."),
@@ -246,41 +224,6 @@ fn unknown_project_label(file: &str, label: &str, labels: Vec<String>) -> ToolEr
     .with_param("files")
     .with_expected("a path, or a path with the `[label] ` of a project of this search")
     .with_received(&serde_json::json!(file))
-    .with_suggestions(labels)
+    .with_suggestions(labels.iter().map(String::as_str))
     .with_next("Use a label from `suggestions`, or remove the label to search in each project.")
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::{Path, PathBuf};
-
-    use super::{file_in_project, file_label, project_labels};
-
-    #[test]
-    fn file_label_gives_the_label_of_a_labelled_path_only() {
-        assert_eq!(file_label("[omen] src/main.rs"), Some("omen"));
-        assert_eq!(file_label("src/main.rs"), None);
-        assert_eq!(file_label("[id]/page.tsx"), None);
-    }
-
-    #[test]
-    fn project_labels_number_a_name_that_more_than_one_project_has() {
-        let projects = [
-            PathBuf::from("/work/app"),
-            PathBuf::from("/other/omen"),
-            PathBuf::from("/third/app"),
-        ];
-        assert_eq!(
-            project_labels(Path::new("/work/omen"), &projects),
-            ["omen", "app", "omen-2", "app-2"]
-        );
-        assert_eq!(project_labels(Path::new("/"), &[]), ["unknown"]);
-    }
-
-    #[test]
-    fn file_in_project_removes_only_the_project_label() {
-        assert_eq!(file_in_project("[omen] src/main.rs"), "src/main.rs");
-        assert_eq!(file_in_project("src/main.rs"), "src/main.rs");
-        assert_eq!(file_in_project("[id]/page.tsx"), "[id]/page.tsx");
-    }
 }

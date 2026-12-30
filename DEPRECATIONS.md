@@ -56,6 +56,166 @@ new behaviour, and the necessary change in a client.
 |---|---|---|---|
 | A Go function literal that a declaration of more than one name binds, as in `f, g := func() {}, func(t *testing.T) {}` or `var f, g = ...` | The span started at the name. It contained the later names and the earlier literals, and the signature of `g` was `g := func() {}, func(t *testing.T)`. | The span is the literal alone. The signature of `g` is `func(t *testing.T)`, and `start_line` and the source are those of the literal. This changes `outline`, `symbol`, and each other output that gives the signature or the range of a symbol. A declaration of one name keeps the span from the name. The keys do not change. | Read the name from `name`, not from `signature`. |
 
+### The gate, the working tree, and the coverage of `diff`
+
+| Area | 5.1.0 | Now | Change in a client |
+|---|---|---|---|
+| `new_findings` of `diff` | The kinds `stub` and `satd`. | Also the kind `complexity`: an added function above a limit of `[complexity]`, and a changed function above a limit whose value also grew. `summary.new_complexity` has the number. | Accept the kind `complexity`. |
+| A stub or a debt comment in a function that moved or has a new name, and a debt comment that disappeared in one changed file and came in a different one | New in `new_findings`. | Not new. | None. |
+| An added symbol that is a moved or renamed function | No relation with the removed symbol. | `moved_from` has the key of the removed symbol. | None, unless the client rejects unknown keys. |
+| A changed file above the size limit of the complexity | `diff` did not name the file. | `not_analyzed.over_size_limit` has it. | None. |
+| The pull-request comment | The section "New stubs and debt comments". | The section "New stubs, debt comments, and complex functions", and one more row in the summary table. | None, unless the client reads the title. |
+| `gate` in the table `[diff]` of the configuration | An unknown key. | The gate of `omen diff`. With `error`, `omen diff` exits with the status 2 when the change adds a problem, also in the GitHub Action. | None. |
+
+### The history, the score, and the report
+
+| Area | 5.1.0 | Now | Change in a client |
+|---|---|---|---|
+| `-p` with a directory of a repository | `hotspot`, `defect`, `temporal`, `ownership`, `changes`, and `score trend` gave empty or incorrect results. | The history of that directory, with paths relative to it. | None. |
+| A renamed file in `churn`, `hotspot`, `defect`, `temporal`, `changes`, and `diff` | The history started at the rename. | The history includes the changes before the rename. | None. |
+| A commit with a time at the end of the year 9999 or later | `changes`, `churn`, and `score trend` gave that date. | `timestamp` of the commit in `changes` is absent. `first_commit` and `last_commit` of `churn`, and the points of `score trend`, use the commits that have a date. `anchor_date` is `null` when `HEAD` has no date. | Accept an absent `timestamp`. |
+| The author names of the history | The names of the commits. | The names of the `.mailmap`. | None. |
+| `ownership` with changes that are not in a commit | The author `Not Committed Yet` had those lines. | The lines of `HEAD`. `summary.files_without_blame` counts the files for which git gives an error. | None. |
+| An automated commit in `changes` | It could have a high risk, and it moved the percentiles. | It always has a low risk. | None. |
+| `factors` of `diff` | No part for the experience and the number of developers. | `experience` and `num_developers` are present, and the sum of the factors is the score. | None. |
+| `score` of code without data for a component, such as code without classes | The component had the score 100. | `skipped_components` has the component and the reason. | Read `skipped_components`. |
+| `score` of a directory without data for each component | The score 100 and the grade A. | An error. | Give a directory with source files. |
+| `report validate --schema` | The command ignored the option. | An error. The command compares the files with the data that the report reads. | Remove the option. |
+| `report render --insights` | The command ignored the option. | The directory of the insight files. | None. |
+| A data file or an insight file with an incorrect form in `report validate` and `report render` | The report had no section for the file, and no command gave a message. | An error that names the file. | Correct the file. |
+| `report serve` | It gave the file `report.html` of an earlier `report render`. | It renders the data directory for each request. | None. |
+
+### The filters of the files
+
+| Area | 5.1.0 | Now | Change in a client |
+|---|---|---|---|
+| `--changed-since` and a file that git does not track | The file was not a part of the change, thus a gate passed. | The file is a part of the change when git does not ignore it. | None. |
+| `--changed-since`, `--glob`, and `--exclude` of `deadcode`, `clones`, `graph`, `smells`, `repomap`, `cohesion`, `security`, `flags`, `temporal`, `hotspot`, `defect`, `tdg`, `churn`, and `changes` | The command read only the selected files. A function that an unchanged file calls was dead, a copy of an unchanged function was not a clone, and a rank was for the selected files. | The command reads all files, and the filter selects the rows. Each row has the values of the full report. The summary is for the rows. A pair of `clones` or `temporal` stays when one side is selected. | None. |
+| `symbol` and `impact` with a filter | The callers came from the selected files. | The filter selects the definition. The callers come from all files. | None. |
+| Filters that select no source file | An empty report without a message. | An empty report, and a note on stderr. | None. |
+| `path` of an MCP tool that is a file, for a tool in the second row, `get_symbol`, `impact`, and `task_context` | The tool read only that file. The paths were from its directory. | The tool reads the program and gives the rows of the file. The paths are from the MCP root. | Read `file` as a path from the MCP root. |
+
+### The files that omen does not analyze
+
+| Area | 5.1.0 | Now | Change in a client |
+|---|---|---|---|
+| Source files of a language that omen does not support, and files with a syntax error | No message. | `not_analyzed` in the summary of the report and in the envelope of an MCP tool, and a line on stderr. It is absent when there is nothing to say. | None, unless the client rejects unknown keys. |
+| A gate whose scope has source code that omen cannot read, and no file that it can read | It passed, or `score` gave an error with the exit status 1. | It says that it measured nothing. `--gate error` fails with the exit status 2. | Exclude the files, or remove the gate. |
+| A gate whose scope has no source file | `All 0 functions within thresholds`. `mutation` failed with the score 0.0%, and `score` gave an error. | `The gate measured nothing: no source file is in its scope.` It passes. | None. |
+| `mutation --gate` with files that have no mutant | It failed with the score 0.0%. | The gate does not apply, and a line on stderr says so. | None. |
+| `security --gate` on a branch that changes only source files that omen cannot read | It passed. | It says that it measured nothing. `--gate error` fails with the exit status 2. | Exclude the files in the configuration. |
+
+### Values that omen did not obey
+
+| Area | 5.1.0 | Now | Change in a client |
+|---|---|---|---|
+| A pattern of `--glob`, `--exclude`, or the `exclude` key that is not a glob | The pattern had no effect. | An error that names the flag or the key and the pattern, and the exit status 1. | Correct the pattern. |
+| `duplicates.min_similarity` out of 0.0 to 1.0, and `score.min` out of 0 to 100 | Each value was accepted. | A configuration error. | Correct the value. |
+| `feature_flags.providers` with a name that is not a provider, such as `generic` | The provider found nothing, and no command gave a message. The example configuration of 5.1.0 named `generic`, which never found a flag. | A configuration error in each command that reads the configuration, also in `mcp`. | Remove the name `generic`. |
+| `feature_flags.custom_providers` with a language that does not exist, a query without `@key` or `@flag_key`, or a query that compiles for none of its languages | The provider found nothing, and no command gave a message. | A configuration error. | Correct the provider. |
+| `feature_flags.custom_providers` with a query that compiles only for some of its languages, such as `(constant)` with `languages = ["ruby", "python"]` | The provider ignored the other languages. | The same result, and a warning on stderr for each language that the provider ignores. | Remove these languages from the list. |
+| `score --fail-under`, `complexity --max-cyclomatic`, and `complexity --max-cognitive` without a gate | No effect and no message. | No effect, and a warning on stderr. | Add `--gate warn` or `--gate error`. |
+| `--changed-since` with `-p` on a directory of a repository, or with a file name that is not ASCII | The changed files were not found, thus the report was empty and its gate passed. | The command analyzes the changed files. | None. |
+| `--ref`, `diff`, and the gate of `security` with `-p` on a directory of a repository | A git error. | Each of them reads that directory only, with paths relative to it. | None. |
+
+### The results of the analyzers
+
+Most of these analyzers now read the syntax tree in place of the lines of the
+file, so their counts change, and the health score changes with them.
+
+| Area | 5.1.0 | Now | Change in a client |
+|---|---|---|---|
+| `satd` | A marker counted in a line that started with a comment delimiter, also when the line was in a string. | A marker counts in each comment: after code, in the body of a block comment, and in a docstring. The text of a string and a macro definition do not count. `text` is the comment without the code before it. The directive `:nodoc:` of RDoc is not a marker. | None. |
+| `clones` | The lines of the file gave the functions, and some forms and file extensions had none. | The syntax tree gives the functions of each language, also in the braces of a Rust macro call. | None. |
+| `stubs` | Only the usual forms of a function. | Also arrow functions, function expressions, closures, constructors, generators, and class methods. An empty TypeScript function that returns `Promise<void>` is not a stub. | None. |
+| `deadcode` | A name such as `once` was an event handler in each language. An override, a destructor, and a method that only the runtime calls could be dead. | Overrides and the methods that the runtime calls are alive. A handler name is alive only where a framework calls it. | None. |
+| The rows of `complexity` | One row for each named function. C# property accessors, operators, and destructors, Java compact constructors, and PHP property hooks had no row. | Each of them has a row, for example `Size.get`, `operator +`, and `~Shop`. A C# local function also has its own row. A closure without a function around it has the row `<anonymous>:<line>`. See [Complexity](docs/COMPLEXITY.md). | Accept the new names. |
+| The cyclomatic complexity | The code of a closure was in no row for Rust, Go, Java, C#, C++, PHP, and Python. These constructs added nothing: the C++ range `for`, the Ruby modifiers, the Bash `for ((...))`, the `&&` and `\|\|` between two Bash commands, the `for` and `if` of a Python comprehension, the `and` and `or` of Python and of C# patterns, and the `&&`, `\|\|`, `and`, and `or` of Ruby. | The code of a closure counts in the function that contains it. Each of these constructs adds 1. A Java `case null, default` is the default case and adds nothing. | Examine the limits again: `complexity --gate error` can fail for a source that did not change. |
+| The cognitive complexity | A function in a function started at the nesting level 0, and a recursion added nothing. | A nested function starts one level deeper than its place, a function that calls itself adds 1, and the constructs of the row above count here also. A Bash `&&` or `\|\|` between two commands adds 0. | The same. |
+| `hotspot`, `defect`, `score`, `symbol`, `context`, and the `wmc` of `cohesion` | They read the complexity. | They read the new complexity, so their values and the gate of `score` can change. | Examine the limits again. |
+| `tdg`: the components | A search of the text gave the structural complexity, the nesting, the imports, and the comments. | The structural complexity is the largest cyclomatic complexity of a function. The nesting, the number of different imported modules, and the lines with a comment come from the syntax tree. | Examine each limit on a `tdg` score. |
+| `tdg`: critical defects | A file of tests could have critical defects, which give the score 0. | Test code has no critical defects. The path of the file or its syntax makes it test code. | None. |
+| `tdg`: `language` | `unknown` for a Bash file and for extensions such as `.mts`, `.cts`, `.pyi`, and `.rake`. These files had no critical defects. | `bash`, `typescript`, `python`, and `ruby`. These files can have critical defects. The values `swift` and `kotlin` of the library are not available. | Accept `bash`. |
+| A file with the extension `.h` | C. A C++ header had incorrect functions and classes. | The content gives the language. A file that is not correct C and that has a construct of C++ is C++. This changes the rows of each analyzer. | To set the language, use `h = "c"` or `h = "cpp"` in the `[languages]` table. |
+| `cohesion` | Classes with the same name were one class in `dit` and `noc`. | The definition identifies a class, and `dit` and `noc` follow the resolved base types. A static field connects the methods that read it, which changes `lcom`. `wmc` includes C# accessors, operators, and conversions, and PHP property hooks. | None. |
+| `flags`: `first_seen`, `last_seen`, `stale` | The dates of the text of the key, in any file. | The dates of the commits of `HEAD` that added or removed a reference. | None. |
+| `complexity` with a file of more than 1 MB | The file was absent, without a message. | `summary.files_over_size_limit` has the number of these files, and `summary.skipped_files` has their names. Each command that uses the complexity writes a warning on stderr. | None, unless the client rejects unknown keys. |
+
+### Mutation testing
+
+| Area | 5.1.0 | Now | Change in a client |
+|---|---|---|---|
+| The place of a mutant | In the checkout. | In a copy of the checkout in the temporary directory, one copy for each worker. The run does not write to the checkout. The first build in a copy is a full build. | Use a test command that reads the code relative to its working directory. |
+| Python tests that import the checkout, for example through an editable installation | They read the mutants. | Omen puts the directories of the copy first in `PYTHONPATH`. If the tests still import a file with a mutant from the checkout, the run stops with an error and gives no score. | Set the import path in the test command, for example `PYTHONPATH=src pytest`. |
+| The number of workers | The number of CPUs. The workers shared the checkout. | 1. | Use `--jobs N`. |
+| Tests that fail without a mutant | Each mutant counted as killed. | The run stops with an error. | Correct the tests or the test command. |
+| A mutant that does not compile | Killed. | A build error, which has no effect on the score, when there is a build command. Omen finds the build command of Cargo, Go, Maven, Gradle, and .NET if you give no `--test-command`. | With `--test-command`, also give `--build-command`. |
+| `--mode` and `--operators` | They could select only `CRR`, `ROR`, and `AOR`. An unknown name gave a run without mutants. | They select from all operators. An unknown name is an error. | Correct the name. |
+| `--coverage`, `--incremental`, and `--skip-equivalent` | No effect. | They remove mutants, and `summary` has the counts `uncovered`, `unchanged`, and `equivalent`. `--incremental` compares with the merge base of `HEAD` and the default branch or `--base-ref`. An unusable coverage file is an error. | None. |
+| Test code | It got mutants. | It gets none. | None. |
+| Python tests that need less than one second | A test could read the bytecode of a different mutant, thus the score was incorrect and changed between runs. | Each mutant and each restored file has a modification time in a different second. | Run the tests again if you compare with an old score. |
+| The gate of a run in which no mutant ran | The score 0.0 failed the gate. | The gate does not apply to `--dry-run`, to a change without mutants, or when `--skip-predicted` and `--skip-equivalent` removed each mutant. It fails when each mutant is a build error or a timeout, or has no coverage. | None. |
+
+### SARIF has only findings
+
+| Area | 5.1.0 | Now | Change in a client |
+|---|---|---|---|
+| `-f sarif` | One result for each JSON object with a file, also for a metric or a symbol, with the line 1 when it had none. | One result for each finding. A command without findings gives no results and a note on stderr. | None. |
+| `-f sarif complexity` | One result for each function. | One result for each function above a limit. The message gives the value and the limit. | Set the limits with `--max-cyclomatic` and `--max-cognitive`. |
+| `-f sarif clones`, `smells`, and `flags` | Results without a correct place. | The first place of a clone, with the second place in `relatedLocations`. Each component of a smell. Each reference to a flag. | None. |
+| `ruleId` and `rules` | The id `omen.finding` for each result. For `omen -f sarif security`, the category, for example `command_execution`, and a rule for each category. | One rule for each kind of finding, for example `omen.satd.design`, `omen.deadcode.function`, or `omen.security.command_execution`. The report has only the rules that occur. See the table in `README.md`. | A code scanning service closes each alert with an old id and opens it again with the new id, one time. Dismiss an alert again if you dismissed it before. Change each filter that uses an old id. |
+| `-f sarif tdg` | No results. | One result for each critical defect. | None. |
+| `-f sarif diff` | No results. | One result for each new stub, debt comment, and sink. | None. |
+| `artifactLocation.uri` | The path of the file. | A URI reference: a space is `%20`. | Decode the URI. |
+
+### Search
+
+| Area | 5.1.0 | Now | Change in a client |
+|---|---|---|---|
+| `search query` | It read the index that the last `search index` made. A new or changed file was not in the results, and a project without an index gave a warning and no result. | It first updates the index, as the MCP tool does, and reads only the files that changed. With files to read or to remove, it writes one line on stderr. | None. `search index` is not necessary before a query. |
+| `search query` in a directory that omen cannot write | An error, or no result. | Omen makes the index in memory, gives the same results, and writes a warning on stderr. | None. |
+| `search query --include-project` with a path that is not a directory | The search ignored the project, or made an empty index in it. | An error that names the path. | Correct the path. |
+| `search query --include-project` with a project without an index | The search ignored the project. | The query makes the index of the project, with the configuration of that project. | None. |
+| An index that 5.1.0 made | Omen used it again. | The complexity and the symbols of an unchanged file are different now, so the next query or `search index` builds the full index again. | None. |
+| Rows of `search` | No `is_test`. | Each row has `is_test`. `--exclude-tests` and `exclude_tests` remove the test rows and add `tests_excluded`. `--max-complexity` is the CLI form of `max_complexity`. | None. |
+| Scores of `search` in a project with more than 10,000 different terms | The search kept only the 10,000 most frequent terms, so a rare name gave no result. | The search keeps each term. A rare name gives a result, the scores are lower, and some ranks change. | Use `--min-score 0`, which is the default, or select a new limit. The same applies to `min_score` of the MCP tool. |
+| `search query --files` with `--include-project` | No effect. | The filter applies to each project. A `[label] ` before the path selects one project. | None. |
+| `search index --force` | It deleted `.omen/search.db`. A query at the same time could give no result. | It replaces the index in one transaction. It deletes the file only when SQLite cannot read it. | None. |
+| MCP `search` with `include_projects` | A project without an index gave no results. | The tool updates the index of each project before the search. | None. |
+| Result of `search` | `query`, `total_symbols`, and `results`. | Also `root`, the absolute path of the project, `kind`, and `match`. | None, unless the client rejects unknown keys. |
+| A query that has no full word of a function | No result. | The search compares the parts of the identifiers, and `match` is `identifier_parts`. The types that agree are in `types`, with `types_match`. `match` is `null` when no function agrees. | Read `match` to know how strong a result is. |
+| Types in `search` | Not in the index. | `--kind type` and `kind` search in the types. The default is `function`, and `results` then has only functions, as before. | None. |
+
+### The reasons of `tdg` and `temporal`
+
+| Area | 5.1.0 | Now | Change in a client |
+|---|---|---|---|
+| Rows of `tdg` | `critical_defects_count` only. | Also `critical_defects`, with `line`, `kind`, and `text`, and `total_reason`, the text that tells why the score is 0. A file without a defect does not have the two keys. | None, unless the client rejects unknown keys. |
+| MCP `tdg` | No list. | The parameter `max_defects` (default 10) limits the list of each file. `critical_defects_omitted` gives the rest. | Send `"max_defects": 0` for the full list. |
+| Rows and `summary` of `temporal` | The two files and their commits. | Also `dependency` in each row, and `hidden_couplings` and `unknown_dependencies` in `summary`. | None, unless the client rejects unknown keys. |
+| `new_findings` of `diff` | `kind`, `file`, `line`, and `detail`. | Also `category` and `severity`. | None, unless the client rejects unknown keys. |
+
+### The MCP connection
+
+| Area | 5.1.0 | Now | Change in a client |
+|---|---|---|---|
+| `ping` | An unknown method. | An empty result, also during a call. | None. |
+| `protocolVersion` of `initialize` | Always `2025-11-25`. | The version that the client requests, when the server obeys it. | None. |
+| `notifications/cancelled` | No effect. | The server gives no answer for the request and starts the next one. | Do not wait for an answer after a cancellation. |
+
+### Library
+
+| Area | 5.1.0 | Now | Change in a client |
+|---|---|---|---|
+| `FileSet::filter_by_glob` and `FileSet::exclude_by_glob` | They gave a `FileSet`. | They give a `Result<FileSet>`. | Handle the error. |
+| `semantic::multi_repo::multi_repo_search`, `semantic::search::deduplicate_chunks` | Public functions. | Removed. | Use `multi_repo::Projects` and `search::find`. |
+| `McpServer::run_stdio` | It borrowed the server. | It takes the server. | None. |
+| `SearchOutput::new` | `query`, `total_symbols`, and `results`. | The query, the root of the project, the kind, the value of `search::find`, and the number of rows. | Call `search::find`. |
+| `git::FileChurnEntry` | The fields `commit_count` and `authors`. | The field `commits`, and the methods `commit_count()` and `authors()`. | Call the methods. |
+| The date fields: `generated_at` in `report::types`, `changes`, and `churn`, `timestamp` of `changes`, and `first_commit` and `last_commit` of `churn` | `chrono::DateTime<Utc>`. | `jiff::Timestamp`. The JSON has the same format. | Use the crate `jiff`. |
+| `analyzers::flags::check_providers` | Not available. | It gives a `Result` with the warnings for the custom providers. | None. |
+| `complexity::Analyzer` with a file over the size limit | `Error::Parse`. | `Error::FileTooLarge`. | Read the new variant. |
+
 ## Removed in 5.0
 
 Omen 5.0 removed each item in this section. There is no alias and no shim.

@@ -33,7 +33,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::analyzers::complexity;
-use crate::core::{AnalysisContext, Analyzer as AnalyzerTrait, Error, Result};
+use crate::core::{AnalysisContext, Analyzer as AnalyzerTrait, Error, Result, RowFilter};
 use crate::git::GitRepo;
 
 /// Hotspot analyzer configuration.
@@ -211,21 +211,10 @@ impl Analyzer {
         root: &Path,
     ) -> Result<Vec<FileComplexity>> {
         if let Some(analysis) = &self.precomputed_complexity {
-            return Ok(analysis
-                .files
-                .iter()
-                .map(|result| FileComplexity {
-                    path: result
-                        .file
-                        .strip_prefix("./")
-                        .unwrap_or(&result.file)
-                        .to_string(),
-                    total_cyclomatic: result.total_cyclomatic,
-                    avg_cyclomatic: result.avg_cyclomatic,
-                })
-                .collect());
+            return Ok(complexity_of_files(analysis));
         }
 
+        complexity::warn_over_size_limit(root, files.iter().map(|file| file.as_path()));
         let results: Vec<FileComplexity> = files
             .par_iter()
             .filter_map(|file| {
@@ -305,22 +294,9 @@ impl Analyzer {
                 .then_with(|| a.file.cmp(&b.file))
         });
 
-        // Calculate summary
-        let summary = AnalysisSummary {
-            total_hotspots: hotspots.len(),
-            critical_count: hotspots
-                .iter()
-                .filter(|h| matches!(h.severity, Severity::Critical))
-                .count(),
-            high_count: hotspots
-                .iter()
-                .filter(|h| matches!(h.severity, Severity::High))
-                .count(),
-        };
-
         Ok(Analysis {
+            summary: summarize(&hotspots),
             hotspots,
-            summary,
             churn_window: None,
         })
     }
@@ -335,6 +311,37 @@ impl Analyzer {
         } else {
             Severity::Low
         }
+    }
+}
+
+fn complexity_of_files(analysis: &complexity::Analysis) -> Vec<FileComplexity> {
+    analysis
+        .files
+        .iter()
+        .map(|result| FileComplexity {
+            path: result
+                .file
+                .strip_prefix("./")
+                .unwrap_or(&result.file)
+                .to_string(),
+            total_cyclomatic: result.total_cyclomatic,
+            avg_cyclomatic: result.avg_cyclomatic,
+        })
+        .collect()
+}
+
+/// The numbers of the rows.
+fn summarize(hotspots: &[Hotspot]) -> AnalysisSummary {
+    let count = |wanted: fn(&Severity) -> bool| {
+        hotspots
+            .iter()
+            .filter(|hotspot| wanted(&hotspot.severity))
+            .count()
+    };
+    AnalysisSummary {
+        total_hotspots: hotspots.len(),
+        critical_count: count(|severity| matches!(severity, Severity::Critical)),
+        high_count: count(|severity| matches!(severity, Severity::High)),
     }
 }
 
@@ -381,6 +388,20 @@ impl AnalyzerTrait for Analyzer {
         "Find files with high churn AND high complexity"
     }
 
+    /// The score of a file is its rank in all the files.
+    fn row_filter(&self) -> Option<RowFilter<Self::Output>> {
+        Some(|analysis, selection| {
+            analysis
+                .hotspots
+                .retain(|row| selection.contains(&row.file));
+            analysis.summary = summarize(&analysis.hotspots);
+            analysis.churn_window = analysis
+                .churn_window
+                .take()
+                .map(|window| window.for_rows(analysis.hotspots.len()));
+        })
+    }
+
     fn requires_git(&self) -> bool {
         true
     }
@@ -397,7 +418,11 @@ impl AnalyzerTrait for Analyzer {
         let since = self.since();
         let commits = ctx.git_log_with_stats(Some(&since), None)?;
         let churn_data = self.collect_churn_from_commits(&commits, &files, ctx.root)?;
-        let complexity_data = self.collect_complexity_data(&files, ctx.root)?;
+        // The context gives the content and learns which files have an error.
+        let complexity_data = match &self.precomputed_complexity {
+            Some(analysis) => complexity_of_files(analysis),
+            None => complexity_of_files(&self.complexity_analyzer.analyze(ctx)?),
+        };
 
         let mut analysis = self.combine_analyses(&churn_data, &complexity_data)?;
         analysis.churn_window = ctx
@@ -474,6 +499,7 @@ mod tests {
     fn test_with_precomputed_complexity() {
         let analysis = complexity::Analysis {
             files: vec![complexity::FileResult {
+                syntax_error: false,
                 file: "./src/lib.rs".to_string(),
                 language: "rust".to_string(),
                 functions: Vec::new(),

@@ -14,14 +14,28 @@
 //! Uses a symmetric formula: `cochanges / max(commits_a, commits_b)`
 //! - 0.5 threshold for "strong" coupling is a heuristic
 //! - Min cochanges (default 3) filters statistical noise
+//!
+//! # Hidden coupling
+//!
+//! Each coupling has the dependency between its files that the shared index
+//! gives. A coupling is hidden when omen read the two files, resolves no edge
+//! between them, and none of them is test code: see `Dependency`.
 
-use std::collections::HashMap;
+mod dependency;
+
+pub use dependency::Dependency;
+
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use chrono::Utc;
+use jiff::Timestamp;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::core::{is_test_file, AnalysisContext, Analyzer as AnalyzerTrait, Error, Result};
+use crate::core::{
+    is_test_file, rfc3339, AnalysisContext, Analyzer as AnalyzerTrait, Error, Language, Result,
+    RowFilter,
+};
 use crate::git::GitRepo;
 
 /// Default minimum number of co-changes to consider files coupled.
@@ -54,6 +68,10 @@ impl Default for Config {
 /// Temporal coupling analyzer.
 pub struct Analyzer {
     config: Config,
+    /// Look for the dependency between the files of each coupling.
+    dependencies: bool,
+    /// Give only the hidden couplings.
+    hidden_only: bool,
 }
 
 impl Default for Analyzer {
@@ -65,14 +83,30 @@ impl Default for Analyzer {
 impl Analyzer {
     /// Creates a new temporal coupling analyzer with default config.
     pub fn new() -> Self {
-        Self {
-            config: Config::default(),
-        }
+        Self::with_config(Config::default())
     }
 
     /// Creates a new analyzer with the specified config.
     pub fn with_config(config: Config) -> Self {
-        Self { config }
+        Self {
+            config,
+            dependencies: true,
+            hidden_only: false,
+        }
+    }
+
+    /// Without the dependencies, the analyzer reads only the history. The
+    /// dependencies need the shared index of the source files.
+    pub fn without_dependencies(mut self) -> Self {
+        self.dependencies = false;
+        self
+    }
+
+    /// Give only the couplings that are hidden. The summary is for all the
+    /// couplings.
+    pub fn with_hidden_only(mut self, hidden_only: bool) -> Self {
+        self.hidden_only = hidden_only;
+        self
     }
 
     /// Sets the number of days of history to analyze.
@@ -202,25 +236,98 @@ impl Analyzer {
                     coupling_strength,
                     commits_a,
                     commits_b,
+                    dependency: None,
+                    is_hidden: false,
                 }
             })
             .collect();
 
         rank_couplings(&mut couplings);
 
-        let generated_at = Utc::now();
+        let generated_at = Timestamp::now();
         let total_files = file_paths.len();
         let summary = calculate_summary(&couplings, total_files);
 
         Ok(Analysis {
-            generated_at: generated_at.to_rfc3339(),
+            generated_at: rfc3339(generated_at),
             period_days: (self.config.days != u32::MAX).then_some(self.config.days),
             min_cochanges: self.config.min_cochanges,
             couplings,
             summary,
             churn_window: None,
+            not_shown: None,
         })
     }
+
+    /// Gives each coupling its dependency, and the summary its counts. The
+    /// index is made only when there is a coupling.
+    fn add_dependencies(&self, analysis: &mut Analysis, ctx: &AnalysisContext<'_>) -> Result<()> {
+        if !analysis.couplings.is_empty() {
+            let index = ctx.code_index()?;
+            let pairs: Vec<(&str, &str)> = analysis
+                .couplings
+                .iter()
+                .map(|coupling| (coupling.file_a.as_str(), coupling.file_b.as_str()))
+                .collect();
+            let mut facts = dependency::of_pairs(&index, &pairs);
+            let without_edge = pairs
+                .iter()
+                .zip(&facts)
+                .filter(|(_, facts)| facts.dependency == Dependency::None)
+                .flat_map(|((left, right), _)| [*left, *right]);
+            let generated = generated_go_files(ctx, without_edge);
+            for ((left, right), facts) in pairs.iter().zip(&mut facts) {
+                if facts.dependency == Dependency::None
+                    && (generated.contains(*left) || generated.contains(*right))
+                {
+                    facts.dependency = Dependency::Unknown;
+                }
+            }
+            for (coupling, facts) in analysis.couplings.iter_mut().zip(facts) {
+                coupling.dependency = Some(facts.dependency);
+                coupling.is_hidden = facts.dependency == Dependency::None && !facts.has_test_file;
+            }
+        }
+        count_dependencies(&mut analysis.summary, &analysis.couplings);
+        if self.hidden_only {
+            let couplings = std::mem::take(&mut analysis.couplings);
+            let (hidden, others) = couplings.into_iter().partition(|row| row.is_hidden);
+            analysis.couplings = hidden;
+            analysis.not_shown = Some(others);
+        }
+        Ok(())
+    }
+}
+
+/// Counts the hidden couplings and the unknown dependencies.
+fn count_dependencies(summary: &mut Summary, couplings: &[FileCoupling]) {
+    let count = |test: fn(&FileCoupling) -> bool| couplings.iter().filter(|row| test(row)).count();
+    summary.hidden_couplings = Some(count(|row| row.is_hidden));
+    summary.unknown_dependencies = Some(count(|row| row.dependency == Some(Dependency::Unknown)));
+}
+
+/// The Go files that have the standard header of generated code. A generator
+/// writes such a file from an input that omen does not know, thus a missing
+/// edge tells nothing. No other language has a standard header.
+fn generated_go_files<'a>(
+    ctx: &AnalysisContext<'_>,
+    files: impl Iterator<Item = &'a str>,
+) -> HashSet<&'a str> {
+    let files: HashSet<&str> = files
+        .filter(|file| Language::detect(Path::new(file)) == Some(Language::Go))
+        .collect();
+    files
+        .into_par_iter()
+        .filter(|file| {
+            let path = Path::new(file);
+            let parsed = ctx.read_file(path).and_then(|content| {
+                crate::parser::Parser::new().parse(&content, Language::Go, path)
+            });
+            parsed.is_ok_and(|parsed| {
+                crate::index::security::has_generated_header(parsed.root_node(), &parsed.source)
+            })
+        })
+        .collect()
 }
 
 /// Puts the strongest coupling first. Of two couplings with the same
@@ -247,6 +354,35 @@ impl AnalyzerTrait for Analyzer {
         "Find files that change together (hidden dependencies)"
     }
 
+    /// A coupling is a row when one of its two files is selected. The summary
+    /// is for all the selected couplings, also with `hidden_only`.
+    fn row_filter(&self) -> Option<RowFilter<Self::Output>> {
+        Some(|analysis, selection| {
+            let hidden_only = analysis.not_shown.is_some();
+            let mut selected = std::mem::take(&mut analysis.couplings);
+            selected.extend(analysis.not_shown.take().unwrap_or_default());
+            selected
+                .retain(|row| selection.contains(&row.file_a) || selection.contains(&row.file_b));
+            rank_couplings(&mut selected);
+            let has_dependencies = analysis.summary.hidden_couplings.is_some();
+            analysis.summary = calculate_summary(&selected, analysis.summary.total_files_analyzed);
+            if has_dependencies {
+                count_dependencies(&mut analysis.summary, &selected);
+            }
+            analysis.churn_window = analysis
+                .churn_window
+                .take()
+                .map(|window| window.for_rows(selected.len()));
+            if hidden_only {
+                let (hidden, others) = selected.into_iter().partition(|row| row.is_hidden);
+                analysis.couplings = hidden;
+                analysis.not_shown = Some(others);
+            } else {
+                analysis.couplings = selected;
+            }
+        })
+    }
+
     fn requires_git(&self) -> bool {
         true
     }
@@ -267,6 +403,9 @@ impl AnalyzerTrait for Analyzer {
         analysis.churn_window = ctx
             .churn_window(self.config.days, commits.len())
             .map(|window| window.for_rows(analysis.couplings.len()));
+        if self.dependencies {
+            self.add_dependencies(&mut analysis, ctx)?;
+        }
         Ok(analysis)
     }
 }
@@ -311,6 +450,7 @@ fn calculate_summary(couplings: &[FileCoupling], total_files: usize) -> Summary 
             avg_coupling_strength: 0.0,
             max_coupling_strength: 0.0,
             total_files_analyzed: total_files,
+            ..Summary::default()
         };
     }
 
@@ -332,6 +472,7 @@ fn calculate_summary(couplings: &[FileCoupling], total_files: usize) -> Summary 
         avg_coupling_strength: sum / total_couplings as f64,
         max_coupling_strength,
         total_files_analyzed: total_files,
+        ..Summary::default()
     }
 }
 
@@ -351,6 +492,9 @@ pub struct Analysis {
     /// The window that gave these numbers. See `crate::git::ChurnWindow`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub churn_window: Option<crate::git::ChurnWindow>,
+    /// The couplings that `hidden_only` leaves out. The summary counts them.
+    #[serde(skip)]
+    pub not_shown: Option<Vec<FileCoupling>>,
 }
 
 /// Represents the temporal coupling between two files.
@@ -368,6 +512,13 @@ pub struct FileCoupling {
     pub commits_a: u32,
     /// Total commits touching file_b.
     pub commits_b: u32,
+    /// What omen knows about the dependency between the two files. The value is
+    /// absent when the caller did not ask for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependency: Option<Dependency>,
+    /// The dependency is `none` and no file of the pair is a test.
+    #[serde(skip)]
+    pub is_hidden: bool,
 }
 
 /// Aggregate statistics for temporal coupling analysis.
@@ -383,11 +534,19 @@ pub struct Summary {
     pub max_coupling_strength: f64,
     /// Total number of files analyzed.
     pub total_files_analyzed: usize,
+    /// Number of couplings with the dependency `none` and without a test file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_couplings: Option<usize>,
+    /// Number of couplings with the dependency `unknown`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_dependencies: Option<usize>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::Selection;
+    use std::path::PathBuf;
 
     #[test]
     fn test_config_default() {
@@ -499,6 +658,8 @@ mod tests {
             coupling_strength: 0.8,
             commits_a: 5,
             commits_b: 6,
+            dependency: None,
+            is_hidden: false,
         }];
         let summary = calculate_summary(&couplings, 2);
         assert_eq!(summary.total_couplings, 1);
@@ -518,6 +679,8 @@ mod tests {
                 coupling_strength: 0.9,
                 commits_a: 5,
                 commits_b: 5,
+                dependency: None,
+                is_hidden: false,
             },
             FileCoupling {
                 file_a: "c.rs".to_string(),
@@ -526,6 +689,8 @@ mod tests {
                 coupling_strength: 0.5,
                 commits_a: 6,
                 commits_b: 6,
+                dependency: None,
+                is_hidden: false,
             },
             FileCoupling {
                 file_a: "e.rs".to_string(),
@@ -534,6 +699,8 @@ mod tests {
                 coupling_strength: 0.3,
                 commits_a: 10,
                 commits_b: 10,
+                dependency: None,
+                is_hidden: false,
             },
         ];
         let summary = calculate_summary(&couplings, 6);
@@ -554,6 +721,8 @@ mod tests {
                 coupling_strength: 0.3,
                 commits_a: 10,
                 commits_b: 10,
+                dependency: None,
+                is_hidden: false,
             },
             FileCoupling {
                 file_a: "c.rs".to_string(),
@@ -562,6 +731,8 @@ mod tests {
                 coupling_strength: 0.2,
                 commits_a: 15,
                 commits_b: 15,
+                dependency: None,
+                is_hidden: false,
             },
         ];
         let summary = calculate_summary(&couplings, 4);
@@ -578,6 +749,8 @@ mod tests {
             coupling_strength: 0.75,
             commits_a: 12,
             commits_b: 13,
+            dependency: None,
+            is_hidden: false,
         };
         assert_eq!(coupling.file_a, "src/lib.rs");
         assert_eq!(coupling.file_b, "src/main.rs");
@@ -593,6 +766,7 @@ mod tests {
             generated_at: "2024-01-01T00:00:00Z".to_string(),
             period_days: Some(30),
             churn_window: None,
+            not_shown: None,
             min_cochanges: 3,
             couplings: vec![FileCoupling {
                 file_a: "a.rs".to_string(),
@@ -601,6 +775,8 @@ mod tests {
                 coupling_strength: 0.8,
                 commits_a: 5,
                 commits_b: 6,
+                dependency: None,
+                is_hidden: false,
             }],
             summary: Summary {
                 total_couplings: 1,
@@ -608,6 +784,8 @@ mod tests {
                 avg_coupling_strength: 0.8,
                 max_coupling_strength: 0.8,
                 total_files_analyzed: 2,
+                hidden_couplings: None,
+                unknown_dependencies: None,
             },
         };
 
@@ -898,5 +1076,170 @@ mod tests {
         assert!(!is_test_file("internal/handler.go"));
         assert!(!is_test_file("pkg/service.go"));
         assert!(!is_test_file("src/main/java/App.java"));
+    }
+
+    /// A repository in which each file changes three times in the same commits.
+    fn repository(sources: &[(&str, &str)]) -> tempfile::TempDir {
+        let directory = tempfile::tempdir().unwrap();
+        let git = |arguments: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(["-c", "user.name=a", "-c", "user.email=a@example.com"])
+                .args(arguments)
+                .current_dir(directory.path())
+                .output()
+                .unwrap()
+                .status;
+            assert!(status.success(), "{arguments:?}");
+        };
+        git(&["init", "--quiet"]);
+        for round in 0..3 {
+            for (name, text) in sources {
+                let path = directory.path().join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, format!("{text}{}", "\n".repeat(round))).unwrap();
+            }
+            git(&["add", "--all"]);
+            git(&["commit", "--quiet", "--no-gpg-sign", "-m", "change"]);
+        }
+        directory
+    }
+
+    /// The analysis with the test files, which the default configuration
+    /// removes.
+    fn analysis_of(directory: &Path, analyzer: Analyzer) -> Analysis {
+        let config = crate::config::Config {
+            exclude_tests: false,
+            ..Default::default()
+        };
+        let files = crate::core::FileSet::from_path(directory, &config).unwrap();
+        let context =
+            AnalysisContext::new(&files, &config, Some(directory)).with_git_path(directory);
+        analyzer.analyze(&context).unwrap()
+    }
+
+    /// The files and the dependency of each coupling.
+    fn rows(analysis: &Analysis) -> Vec<(&str, &str, Option<Dependency>)> {
+        analysis
+            .couplings
+            .iter()
+            .map(|row| (row.file_a.as_str(), row.file_b.as_str(), row.dependency))
+            .collect()
+    }
+
+    const HIDDEN_SOURCES: &[(&str, &str)] = &[
+        ("a.py", "from b import b\n\nb()\n"),
+        ("b.py", "def b():\n    pass\n"),
+        ("c.py", "def c():\n    pass\n"),
+        ("test_c.py", "def test_c():\n    pass\n"),
+        ("uv.lock", "version = 1\n"),
+    ];
+
+    #[test]
+    fn test_a_hidden_coupling_has_no_edge_and_no_test_file() {
+        use Dependency::{Import, None as NoEdge, Unknown};
+        let directory = repository(HIDDEN_SOURCES);
+        let analysis = analysis_of(directory.path(), Analyzer::new());
+        assert_eq!(
+            rows(&analysis),
+            [
+                ("a.py", "b.py", Some(Import)),
+                ("a.py", "c.py", Some(NoEdge)),
+                ("a.py", "test_c.py", Some(NoEdge)),
+                ("a.py", "uv.lock", Some(Unknown)),
+                ("b.py", "c.py", Some(NoEdge)),
+                ("b.py", "test_c.py", Some(NoEdge)),
+                ("b.py", "uv.lock", Some(Unknown)),
+                ("c.py", "test_c.py", Some(NoEdge)),
+                ("c.py", "uv.lock", Some(Unknown)),
+                ("test_c.py", "uv.lock", Some(Unknown)),
+            ]
+        );
+        assert_eq!(analysis.summary.hidden_couplings, Some(2));
+        assert_eq!(analysis.summary.unknown_dependencies, Some(4));
+    }
+
+    #[test]
+    fn test_hidden_only_keeps_the_summary_of_all_couplings() {
+        let directory = repository(HIDDEN_SOURCES);
+        let all = analysis_of(directory.path(), Analyzer::new());
+        let hidden = analysis_of(directory.path(), Analyzer::new().with_hidden_only(true));
+        assert_eq!(
+            rows(&hidden),
+            [
+                ("a.py", "c.py", Some(Dependency::None)),
+                ("b.py", "c.py", Some(Dependency::None)),
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(&hidden.summary).unwrap(),
+            serde_json::to_value(&all.summary).unwrap()
+        );
+    }
+
+    /// A filter of the rows gives the counts of the couplings that it selects,
+    /// also when only the hidden ones are rows.
+    #[test]
+    fn test_a_row_filter_counts_the_dependencies_of_the_selected_couplings() {
+        let directory = repository(HIDDEN_SOURCES);
+        let selection = Selection::default().with_paths([PathBuf::from("b.py")]);
+        let filtered = |analyzer: Analyzer| {
+            let mut analysis = analysis_of(directory.path(), analyzer);
+            Analyzer::new().row_filter().unwrap()(&mut analysis, &selection);
+            analysis
+        };
+        let all = filtered(Analyzer::new());
+        assert_eq!(all.couplings.len(), 4);
+        assert_eq!(all.summary.total_couplings, 4);
+        assert_eq!(all.summary.hidden_couplings, Some(1));
+        assert_eq!(all.summary.unknown_dependencies, Some(1));
+        let hidden = filtered(Analyzer::new().with_hidden_only(true));
+        assert_eq!(rows(&hidden), [("b.py", "c.py", Some(Dependency::None))]);
+        assert_eq!(
+            serde_json::to_value(&hidden.summary).unwrap(),
+            serde_json::to_value(&all.summary).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_a_generated_go_file_has_an_unknown_dependency() {
+        let directory = repository(&[
+            ("p/a.go", "package p\n\nfunc A() {}\n"),
+            ("p/b.go", "package p\n\nfunc B() {}\n"),
+            (
+                "p/g.go",
+                "// Code generated by tool. DO NOT EDIT.\n\npackage p\n\nfunc G() {}\n",
+            ),
+        ]);
+        let analysis = analysis_of(directory.path(), Analyzer::new());
+        for (left, right, dependency) in rows(&analysis) {
+            let expected = if right == "p/g.go" {
+                Dependency::Unknown
+            } else {
+                Dependency::None
+            };
+            assert_eq!(dependency, Some(expected), "{left} {right}");
+        }
+        assert_eq!(analysis.summary.hidden_couplings, Some(1));
+    }
+
+    #[test]
+    fn test_no_coupling_gives_a_count_of_zero_and_no_index() {
+        let directory = repository(&[("a.py", "a = 1\n")]);
+        let config = crate::config::Config::default();
+        let files = crate::core::FileSet::from_path(directory.path(), &config).unwrap();
+        let context = AnalysisContext::new(&files, &config, Some(directory.path()))
+            .with_git_path(directory.path());
+        let analysis = Analyzer::new().analyze(&context).unwrap();
+        assert_eq!(analysis.summary.hidden_couplings, Some(0));
+        assert!(context.code_index_if_built().is_none());
+    }
+
+    #[test]
+    fn test_without_dependencies_the_keys_are_absent() {
+        let directory = repository(HIDDEN_SOURCES);
+        let analysis = analysis_of(directory.path(), Analyzer::new().without_dependencies());
+        let value = serde_json::to_value(&analysis).unwrap();
+        assert!(value["couplings"][0].get("dependency").is_none());
+        assert!(value["summary"].get("hidden_couplings").is_none());
     }
 }

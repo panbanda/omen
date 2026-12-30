@@ -6,7 +6,9 @@
 //! - `return Some(x)` -> `return None` (Rust)
 //! - `return Ok(x)` -> `return Err(Default::default())` (Rust)
 //! - `return nil` -> `return errors.New("mutant")` (Go)
-//! - `return null` -> `return new Object()` (Java/C#/JS)
+//! - `return null` -> `return ""` (Java/C#/PHP)
+//!
+//! In a Go return with more than one value, each mutant replaces one value.
 //!
 //! Kill probability estimate: ~70-85%
 //! Return value mutations are highly effective because they directly affect
@@ -45,7 +47,11 @@ impl MutationOperator for ReturnValueOperator {
                 Ok(t) => t,
                 Err(_) => return Vec::new(),
             };
-            let replacements = generate_return_replacements(text, result.language);
+            let replacements = match result.language {
+                Language::Bash if !is_bash_return(&node, &result.source) => Vec::new(),
+                Language::Go => generate_go_return_replacements(&node, text, &result.source),
+                _ => generate_return_replacements(text, result.language),
+            };
             replacements
                 .into_iter()
                 .map(|replacement| {
@@ -71,7 +77,7 @@ impl MutationOperator for ReturnValueOperator {
 }
 
 /// Get node types for return statements.
-fn get_return_node_types(lang: Language) -> &'static [&'static str] {
+pub(super) fn get_return_node_types(lang: Language) -> &'static [&'static str] {
     match lang {
         Language::Rust => &["return_expression"],
         Language::Go => &["return_statement"],
@@ -84,78 +90,102 @@ fn get_return_node_types(lang: Language) -> &'static [&'static str] {
         Language::C | Language::Cpp => &["return_statement"],
         Language::Ruby => &["return"],
         Language::Php => &["return_statement"],
-        Language::Bash => &["return_statement"],
+        Language::Bash => &["command"],
     }
+}
+
+/// Check if a Bash command is `return`.
+fn is_bash_return(node: &tree_sitter::Node, source: &[u8]) -> bool {
+    node.child_by_field_name("name")
+        .and_then(|name| name.utf8_text(source).ok())
+        == Some("return")
+}
+
+/// Generate replacements for a Go return. Each replacement of a return with
+/// more than one value changes one value and keeps the other values.
+fn generate_go_return_replacements(
+    node: &tree_sitter::Node,
+    text: &str,
+    source: &[u8],
+) -> Vec<String> {
+    let values = node
+        .named_child(0)
+        .filter(|list| list.named_child_count() > 1);
+    let Some(values) = values else {
+        return generate_return_replacements(text, Language::Go);
+    };
+    let start = node.start_byte();
+    let mut replacements = Vec::new();
+    for value in values.named_children(&mut values.walk()) {
+        let Ok(value_text) = value.utf8_text(source) else {
+            continue;
+        };
+        let before = &text[..value.start_byte() - start];
+        let after = &text[value.end_byte() - start..];
+        for changed in generate_return_replacements(&format!("return {value_text}"), Language::Go) {
+            let changed = changed.trim_start_matches("return ");
+            replacements.push(format!("{before}{changed}{after}"));
+        }
+    }
+    replacements
 }
 
 /// Generate replacement values for a return statement.
 fn generate_return_replacements(text: &str, lang: Language) -> Vec<String> {
-    let mut replacements = Vec::new();
     let text = text.trim();
 
-    // Extract the return value (after 'return' keyword)
-    let return_value = extract_return_value(text, lang);
-
     // Generate replacements based on the return value type
-    if let Some(value) = return_value {
-        let value = value.trim();
+    let replacements = match extract_return_value(text, lang) {
+        None => generate_empty_return_replacements(lang),
+        Some(value) if lang == Language::Bash => generate_bash_replacements(value),
+        Some(value) if is_boolean_value(value, lang) => {
+            generate_boolean_replacements(value, text, lang)
+        }
+        Some(value) if is_numeric_value(value) => generate_numeric_replacements(value, text, lang),
+        Some(value) if is_null_value(value, lang) && lang != Language::Rust => {
+            generate_null_replacements(value, text, lang)
+        }
+        Some(value) if is_string_value(value) && has_string_quotes(value, lang) => {
+            generate_string_replacements(value, text)
+        }
+        Some(value) => {
+            let constructors = match lang {
+                Language::Rust => generate_rust_option_result_replacements(value, text),
+                _ => Vec::new(),
+            };
+            if constructors.is_empty() {
+                generate_default_replacements(text, lang)
+            } else {
+                constructors
+            }
+        }
+    };
 
-        // Boolean replacements
-        if is_boolean_value(value, lang) {
-            replacements.extend(generate_boolean_replacements(value, text, lang));
-        }
-        // Numeric replacements
-        else if is_numeric_value(value) {
-            replacements.extend(generate_numeric_replacements(value, text, lang));
-        }
-        // Rust Option/Result replacements
-        else if lang == Language::Rust {
-            replacements.extend(generate_rust_option_result_replacements(value, text));
-        }
-        // Null/nil replacements
-        else if is_null_value(value, lang) {
-            replacements.extend(generate_null_replacements(text, lang));
-        }
-        // String replacements
-        else if is_string_value(value) {
-            replacements.extend(generate_string_replacements(text, lang));
-        }
-        // Default: replace with common boundary values
-        else {
-            replacements.extend(generate_default_replacements(text, lang));
-        }
-    } else {
-        // Empty return (e.g., `return;` or `return`)
-        replacements.extend(generate_empty_return_replacements(lang));
-    }
-
+    // Keep the end of the statement as it is in the source.
+    let end = if text.ends_with(';') { ";" } else { "" };
     replacements
+        .into_iter()
+        .map(|replacement| format!("{}{}", replacement.trim_end_matches(';'), end))
+        .collect()
 }
 
 /// Extract the return value from a return statement.
-fn extract_return_value(text: &str, lang: Language) -> Option<&str> {
-    let text = text.trim();
-
-    // Handle different return syntaxes
-    let prefix = match lang {
-        Language::Ruby => "return ",
-        _ => "return ",
-    };
-
-    if let Some(rest) = text.strip_prefix(prefix) {
-        // Remove trailing semicolon if present
-        let rest = rest.trim_end_matches(';').trim();
-        if rest.is_empty() {
-            None
-        } else {
-            Some(rest)
-        }
-    } else if text == "return" {
-        None
-    } else {
-        // Some languages allow implicit returns
-        None
+fn extract_return_value(text: &str, _lang: Language) -> Option<&str> {
+    let rest = text.trim().strip_prefix("return")?;
+    if rest.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+        return None;
     }
+    let value = rest.trim_end_matches(';').trim();
+    (!value.is_empty()).then_some(value)
+}
+
+/// Generate replacements for the exit status of a Bash function.
+fn generate_bash_replacements(value: &str) -> Vec<String> {
+    ["0", "1"]
+        .into_iter()
+        .filter(|status| *status != value)
+        .map(|status| format!("return {status}"))
+        .collect()
 }
 
 /// Check if a value is a boolean.
@@ -188,6 +218,19 @@ fn is_string_value(value: &str) -> bool {
     (value.starts_with('"') && value.ends_with('"'))
         || (value.starts_with('\'') && value.ends_with('\''))
         || (value.starts_with('`') && value.ends_with('`'))
+}
+
+/// Check if the quotes of a value make a string, and not a character.
+fn has_string_quotes(value: &str, lang: Language) -> bool {
+    match lang {
+        Language::Rust
+        | Language::Go
+        | Language::Java
+        | Language::CSharp
+        | Language::C
+        | Language::Cpp => !value.starts_with('\''),
+        _ => true,
+    }
 }
 
 /// Generate boolean replacements.
@@ -273,62 +316,29 @@ fn generate_rust_option_result_replacements(value: &str, original: &str) -> Vec<
 }
 
 /// Generate replacements for null/nil values.
-fn generate_null_replacements(original: &str, lang: Language) -> Vec<String> {
-    let mut replacements = Vec::new();
-
-    match lang {
-        Language::Go => {
-            // nil -> errors.New("mutant") or &struct{}{}
-            replacements.push(original.replace("nil", "errors.New(\"mutant\")"));
-        }
-        Language::Python => {
-            // None -> 0 or ""
-            replacements.push(original.replace("None", "0"));
-            replacements.push(original.replace("None", "\"\""));
-        }
-        Language::Ruby => {
-            // nil -> 0 or ""
-            replacements.push(original.replace("nil", "0"));
-            replacements.push(original.replace("nil", "\"\""));
-        }
-        Language::Java | Language::CSharp => {
-            // null -> new Object() or ""
-            replacements.push(original.replace("null", "\"\""));
-        }
+fn generate_null_replacements(value: &str, original: &str, lang: Language) -> Vec<String> {
+    let values: &[&str] = match lang {
+        Language::Go => &["errors.New(\"mutant\")"],
+        Language::Python | Language::Ruby | Language::Php => &["0", "\"\""],
+        Language::Java | Language::CSharp => &["\"\""],
         Language::TypeScript | Language::JavaScript | Language::Tsx | Language::Jsx => {
-            // null -> undefined or {} or ""
-            replacements.push(original.replace("null", "undefined"));
-            replacements.push(original.replace("null", "{}"));
+            &["undefined", "{}"]
         }
-        Language::Cpp => {
-            // nullptr -> 0
-            replacements.push(original.replace("nullptr", "0"));
-        }
-        _ => {}
-    }
-
-    replacements
+        // `0` is the null pointer also.
+        Language::C | Language::Cpp => &[],
+        Language::Rust | Language::Bash => &[],
+    };
+    values
+        .iter()
+        .map(|new_value| original.replace(value, new_value))
+        .collect()
 }
 
 /// Generate string replacements.
-fn generate_string_replacements(original: &str, lang: Language) -> Vec<String> {
-    let mut replacements = Vec::new();
-
-    // Replace with empty string
-    let empty_string = match lang {
-        Language::Go => "\"\"".to_string(),
-        _ => "\"\"".to_string(),
-    };
-
-    // Find and replace the string literal
-    if let Some(start) = original.find('"') {
-        if let Some(end) = original[start + 1..].find('"') {
-            let string_literal = &original[start..start + end + 2];
-            replacements.push(original.replace(string_literal, &empty_string));
-        }
-    }
-
-    replacements
+fn generate_string_replacements(value: &str, original: &str) -> Vec<String> {
+    let is_empty = value.len() == 2;
+    let new_value = if is_empty { "\"mutant\"" } else { "\"\"" };
+    vec![original.replace(value, new_value)]
 }
 
 /// Generate default replacements for unknown types.
@@ -361,7 +371,6 @@ fn generate_default_replacements(original: &str, lang: Language) -> Vec<String> 
         }
         Language::C | Language::Cpp => {
             replacements.push("return 0;".to_string());
-            replacements.push("return NULL;".to_string());
         }
         Language::Ruby => {
             replacements.push("return nil".to_string());
@@ -383,13 +392,18 @@ fn generate_default_replacements(original: &str, lang: Language) -> Vec<String> 
 /// Generate replacements for empty returns.
 fn generate_empty_return_replacements(lang: Language) -> Vec<String> {
     match lang {
-        Language::Python => vec!["return 0".to_string(), "return None".to_string()],
-        Language::Rust => vec!["return ()".to_string()],
-        Language::Go => vec!["return nil".to_string()],
+        Language::Python | Language::Ruby | Language::Php => vec!["return 0".to_string()],
         Language::TypeScript | Language::JavaScript | Language::Tsx | Language::Jsx => {
-            vec!["return null;".to_string(), "return 0;".to_string()]
+            vec!["return null".to_string(), "return 0".to_string()]
         }
-        _ => vec!["return 0;".to_string()],
+        Language::Bash => vec!["return 0".to_string(), "return 1".to_string()],
+        // The function has no return value, or the values have names.
+        Language::Rust
+        | Language::Go
+        | Language::Java
+        | Language::CSharp
+        | Language::C
+        | Language::Cpp => Vec::new(),
     }
 }
 

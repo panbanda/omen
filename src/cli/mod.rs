@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use crate::semantic::search::SearchKind;
+
 pub use crate::config::GateMode;
 
 /// Omen - Code analysis CLI for technical debt and complexity metrics.
@@ -31,7 +33,7 @@ pub struct Cli {
     #[arg(short, long, global = true)]
     pub verbose: bool,
 
-    /// Number of parallel workers (default: number of CPUs)
+    /// Number of parallel workers (default: number of CPUs; 1 for `mutation`)
     #[arg(short = 'j', long, global = true)]
     pub jobs: Option<usize>,
 
@@ -118,6 +120,9 @@ pub enum Command {
 
     /// Detect incomplete/placeholder implementations (todo!(), NotImplementedError, empty bodies)
     Stubs(StubsArgs),
+
+    /// Find tests that cannot fail on a wrong result, and tests that the source disables
+    WeakTests(WeakTestsArgs),
 
     /// Find dead/unreachable code
     #[command(alias = "dc")]
@@ -318,15 +323,17 @@ pub struct OutputArgs {
 
 #[derive(Args)]
 pub struct AnalyzerArgs {
-    /// Filter by file glob pattern
+    /// Give only the rows of the files that agree with the glob pattern. An
+    /// analyzer that needs the other files still reads them
     #[arg(short, long)]
     pub glob: Option<String>,
 
-    /// Exclude files matching pattern
+    /// Do not give the rows of the files that agree with the glob pattern
     #[arg(short, long, action = clap::ArgAction::Append)]
     pub exclude: Vec<String>,
 
-    /// Analyze only files changed since the given git ref
+    /// Give only the rows of the files that changed since the git ref. A new
+    /// file that git does not track is one of them
     #[arg(long)]
     pub changed_since: Option<String>,
 
@@ -366,6 +373,16 @@ pub struct DiffArgs {
     #[arg(short, long)]
     pub target: Option<String>,
 
+    /// Compare with the working tree and not with HEAD: the staged changes, the changes
+    /// without a stage, and the files that git does not track and does not ignore
+    #[arg(long)]
+    pub worktree: bool,
+
+    /// Coverage report of a test run: LCOV, llvm-cov JSON, Istanbul JSON, coverage.py JSON, or a
+    /// Go cover profile. The JSON and the comment then have the changed lines that no test ran
+    #[arg(long, value_name = "FILE")]
+    pub coverage: Option<PathBuf>,
+
     /// Byte budget of the Markdown comment (0 = unlimited)
     #[arg(long, default_value_t = crate::changeset::markdown::DEFAULT_MAX_BYTES)]
     pub max_bytes: usize,
@@ -377,6 +394,13 @@ pub struct DiffArgs {
     /// Cap of the direct callers of each symbol in the JSON (0 = unlimited)
     #[arg(long, default_value_t = crate::commands::diff::DEFAULT_MAX_CALLERS)]
     pub max_callers: usize,
+
+    #[command(flatten)]
+    pub gate: GateArgs,
+
+    /// With `--gate`: count only this kind of new problem. Repeat the flag for more kinds
+    #[arg(long, value_enum, value_name = "KIND", action = clap::ArgAction::Append)]
+    pub gate_kind: Vec<crate::config::GateKind>,
 
     // `diff` has no file set to filter, so it takes only the pagination flags
     // and not the full `AnalyzerArgs`.
@@ -399,6 +423,11 @@ pub struct ComplexityArgs {
     /// Maximum cognitive complexity (default: from config or 30)
     #[arg(long)]
     pub max_cognitive: Option<u32>,
+
+    /// Coverage report of a test run: LCOV, llvm-cov JSON, Istanbul JSON, coverage.py JSON, or a
+    /// Go cover profile. Each function then has its executable lines and its covered lines
+    #[arg(long, value_name = "FILE")]
+    pub coverage: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -412,6 +441,20 @@ pub struct StubsArgs {
     /// Minimum severity that counts toward the gate (warn/error)
     #[arg(long, value_enum, default_value = "low")]
     pub gate_severity: GateSeverity,
+}
+
+#[derive(Args)]
+pub struct WeakTestsArgs {
+    #[command(flatten)]
+    pub common: AnalyzerArgs,
+
+    #[command(flatten)]
+    pub gate: GateArgs,
+
+    /// A kind that the gate counts. Repeat the flag for more kinds
+    /// (default: the `gate_kinds` value of the configuration, or each kind)
+    #[arg(long = "gate-kind", value_enum, value_name = "KIND", action = clap::ArgAction::Append)]
+    pub gate_kinds: Vec<crate::analyzers::weak_tests::Kind>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
@@ -510,6 +553,11 @@ pub struct TemporalArgs {
     /// Time period to analyze (e.g., 30d, 3m, 1y, all). The default is 30d.
     #[arg(long, value_parser = parse_window)]
     pub since: Option<String>,
+
+    /// List only the hidden couplings: the pairs with the dependency `none` and
+    /// without a test file. The summary is for all the couplings.
+    #[arg(long)]
+    pub hidden_only: bool,
 }
 
 #[derive(Args)]
@@ -682,8 +730,8 @@ pub struct ReportValidateArgs {
     #[arg(short, long, default_value = ".omen/data")]
     pub data: PathBuf,
 
-    /// Schema directory (embedded by default)
-    #[arg(long)]
+    // The option had no function. It stays, so that a script gets a clear error.
+    #[arg(long, hide = true)]
     pub schema: Option<PathBuf>,
 }
 
@@ -697,7 +745,7 @@ pub struct ReportRenderArgs {
     #[command(flatten)]
     pub output: OutputArgs,
 
-    /// Insights file (optional)
+    /// Directory with the insight files [default: `insights` in the data directory]
     #[arg(long)]
     pub insights: Option<PathBuf>,
 }
@@ -729,7 +777,7 @@ pub enum SearchSubcommand {
     /// Build or update the search index
     Index(SearchIndexArgs),
 
-    /// Search for code symbols
+    /// Search for code symbols. The command updates the index first
     Query(SearchQueryArgs),
 }
 
@@ -757,6 +805,20 @@ pub struct SearchQueryArgs {
     #[arg(long)]
     pub files: Option<String>,
 
+    /// Search in functions and methods, or in types. A search for functions
+    /// also gives the types that agree when no function has a word of the query
+    #[arg(long, value_enum, default_value = "function")]
+    pub kind: SearchKind,
+
+    /// Remove functions with a cyclomatic complexity above this value
+    #[arg(long)]
+    pub max_complexity: Option<u32>,
+
+    /// Do not list the results that are test code. The report then has
+    /// `tests_excluded`.
+    #[arg(long)]
+    pub exclude_tests: bool,
+
     /// Include additional project paths for cross-repo search (comma-separated)
     #[arg(long)]
     pub include_project: Option<String>,
@@ -772,13 +834,22 @@ pub struct MutationArgs {
     #[arg(long)]
     pub test_command: Option<String>,
 
-    /// Timeout per mutant in seconds
+    /// Command that compiles the code before the tests of each mutant. If it
+    /// fails, the mutant is a build error and has no effect on the score. If
+    /// you give no test command, omen detects both commands
+    #[arg(long)]
+    pub build_command: Option<String>,
+
+    /// Timeout of the test command in seconds
     #[arg(long, default_value = "30")]
     pub timeout: u64,
 
-    /// Mutation operators to use (comma-separated: CRR,ROR,AOR)
-    #[arg(long, default_value = "CRR,ROR,AOR")]
-    pub operators: String,
+    /// Mutation operators to use (comma-separated). They replace the operators
+    /// of the mode. The names are CRR, ROR, AOR, COR, UOR, BVO, BOR, ASR, SDL,
+    /// RVR, RustOption, RustResult, RustBorrow, GER, GNR, TER, TOR, PIR, PCR,
+    /// RNR, and RSM.
+    #[arg(long, value_delimiter = ',', num_args = 1)]
+    pub operators: Vec<String>,
 
     #[command(flatten)]
     pub gate: GateArgs,
@@ -791,19 +862,27 @@ pub struct MutationArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Path to coverage JSON file
-    #[arg(long)]
+    /// Coverage report. Only a mutant on a line that ran is tested. The formats
+    /// are LCOV, llvm-cov JSON, Istanbul JSON, coverage.py JSON, and a Go cover profile
+    #[arg(long, value_name = "FILE")]
     pub coverage: Option<PathBuf>,
 
-    /// Only test mutants in changed files (incremental mode)
+    /// Only test mutants in files that changed since the merge base of HEAD
+    /// and the default branch
     #[arg(long)]
     pub incremental: bool,
 
-    /// Skip likely-equivalent mutants
+    /// Reference to compare with in place of the default branch
+    #[arg(long, value_name = "REF", requires = "incremental")]
+    pub base_ref: Option<String>,
+
+    /// Do not test the mutants in log calls and in code that does not run.
+    /// This is an estimate: a test can kill such a mutant
     #[arg(long)]
     pub skip_equivalent: bool,
 
-    /// Mutation mode: all, fast, thorough
+    /// The operators of the run: all (CRR, ROR, AOR), fast (ROR, AOR), or
+    /// thorough (each operator)
     #[arg(long, value_enum, default_value = "all")]
     pub mode: MutationMode,
 
@@ -832,11 +911,11 @@ pub struct MutationArgs {
 #[derive(Clone, Copy, Debug, ValueEnum)]
 #[cfg(feature = "mutation")]
 pub enum MutationMode {
-    /// All operators, all mutants
+    /// The default operators: CRR, ROR, and AOR
     All,
-    /// Skip equivalent, limit per-location
+    /// ROR and AOR
     Fast,
-    /// All + language-specific operators
+    /// Each operator, also the operators for one language
     Thorough,
 }
 
@@ -1917,7 +1996,8 @@ mod tests {
     fn test_mutation_defaults() {
         let args = parse_mutation_args(&["omen", "mutation"]);
         assert_eq!(args.timeout, 30);
-        assert_eq!(args.operators, "CRR,ROR,AOR");
+        // The mode selects the operators.
+        assert!(args.operators.is_empty());
         assert!((args.min_score - 0.8).abs() < 0.001);
         assert!(!args.dry_run);
         assert!(args.coverage.is_none());
@@ -1955,8 +2035,24 @@ mod tests {
     fn test_mutation_operators() {
         assert_eq!(
             parse_mutation_args(&["omen", "mutation", "--operators", "CRR,ROR"]).operators,
-            "CRR,ROR"
+            ["CRR", "ROR"]
         );
+    }
+
+    /// One text gives the default of `--jobs`.
+    #[cfg(feature = "mutation")]
+    #[test]
+    fn test_the_help_of_mutation_gives_one_default_for_jobs() {
+        let error = Cli::try_parse_from(["omen", "mutation", "--help"])
+            .err()
+            .unwrap();
+        let help = error.to_string();
+        let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            words.contains("workers (default: number of CPUs; 1 for `mutation`)"),
+            "{help}"
+        );
+        assert_eq!(words.matches("parallel workers").count(), 1, "{help}");
     }
 
     #[cfg(feature = "mutation")]

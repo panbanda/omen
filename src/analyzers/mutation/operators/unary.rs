@@ -70,7 +70,7 @@ struct UnaryMutationInfo {
 }
 
 /// Get node types for unary expressions.
-fn get_unary_expression_types(lang: Language) -> &'static [&'static str] {
+pub(super) fn get_unary_expression_types(lang: Language) -> &'static [&'static str] {
     match lang {
         Language::Rust => &["unary_expression"],
         Language::Go => &["unary_expression"],
@@ -78,11 +78,12 @@ fn get_unary_expression_types(lang: Language) -> &'static [&'static str] {
         Language::TypeScript | Language::JavaScript | Language::Tsx | Language::Jsx => {
             &["unary_expression"]
         }
-        Language::Java | Language::CSharp => &["unary_expression", "prefix_unary_expression"],
+        Language::Java => &["unary_expression"],
+        Language::CSharp => &["prefix_unary_expression"],
         Language::C | Language::Cpp => &["unary_expression"],
         Language::Ruby => &["unary"],
         Language::Php => &["unary_op_expression"],
-        Language::Bash => &[],
+        Language::Bash => &["unary_expression", "negated_command"],
     }
 }
 
@@ -92,127 +93,44 @@ fn extract_unary_mutation(
     source: &[u8],
     lang: Language,
 ) -> Option<UnaryMutationInfo> {
-    let full_text = node.utf8_text(source).ok()?;
-
-    // Find the operator
-    let operator = find_unary_operator(node, source, lang)?;
-
-    // Only mutate supported operators
-    if !is_supported_unary_operator(&operator, lang) {
+    let operator = node.child(0)?.utf8_text(source).ok()?;
+    if !is_supported_unary_operator(operator, lang) {
         return None;
     }
 
-    // Get the operand (expression without the operator)
-    let operand = extract_operand(node, source, lang)?;
+    let operand = node
+        .children(&mut node.walk())
+        .skip(1)
+        .filter(|child| !child.is_extra())
+        .last()?
+        .utf8_text(source)
+        .ok()?;
+
+    // In `return!x` or `return-x`, the operator is also the separator.
+    let is_word = |byte: Option<&u8>| {
+        byte.is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
+    };
+    let previous = node.start_byte().checked_sub(1).and_then(|i| source.get(i));
+    let separator = if is_word(previous) && is_word(operand.as_bytes().first()) {
+        " "
+    } else {
+        ""
+    };
 
     Some(UnaryMutationInfo {
-        original: full_text.to_string(),
-        replacement: operand,
+        original: node.utf8_text(source).ok()?.to_string(),
+        replacement: format!("{separator}{operand}"),
         description: format!("Remove unary operator '{}' from expression", operator),
     })
-}
-
-/// Find the unary operator in a unary expression.
-fn find_unary_operator(node: tree_sitter::Node, source: &[u8], lang: Language) -> Option<String> {
-    // For Python 'not' operator, handle specially
-    if lang == Language::Python && node.kind() == "not_operator" {
-        return Some("not".to_string());
-    }
-
-    // Look for operator child nodes
-    for child in node.children(&mut node.walk()) {
-        let kind = child.kind();
-        // Check if this is an operator node
-        if matches!(kind, "!" | "-" | "~" | "not") {
-            if let Ok(text) = child.utf8_text(source) {
-                return Some(text.to_string());
-            }
-        }
-    }
-
-    // Some languages embed the operator in the node text directly
-    // Try to extract from the beginning of the expression
-    if let Ok(text) = node.utf8_text(source) {
-        let trimmed = text.trim_start();
-        if trimmed.starts_with('!') {
-            return Some("!".to_string());
-        }
-        if trimmed.starts_with('-') {
-            return Some("-".to_string());
-        }
-        if trimmed.starts_with('~') {
-            return Some("~".to_string());
-        }
-        if trimmed.starts_with("not ") || trimmed.starts_with("not(") {
-            return Some("not".to_string());
-        }
-    }
-
-    None
 }
 
 /// Check if a unary operator should be mutated.
 fn is_supported_unary_operator(op: &str, lang: Language) -> bool {
     match op {
         "!" | "-" | "~" => true,
-        "not" => lang == Language::Python,
+        "not" => matches!(lang, Language::Python | Language::Ruby | Language::Cpp),
         _ => false,
     }
-}
-
-/// Extract the operand from a unary expression.
-fn extract_operand(node: tree_sitter::Node, source: &[u8], lang: Language) -> Option<String> {
-    // For Python 'not' operator
-    if lang == Language::Python && node.kind() == "not_operator" {
-        // Find the argument child
-        for child in node.children(&mut node.walk()) {
-            if child.kind() != "not" {
-                if let Ok(text) = child.utf8_text(source) {
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
-                        return Some(trimmed.to_string());
-                    }
-                }
-            }
-        }
-    }
-
-    // Look for the operand child (typically named "argument" or similar)
-    for child in node.children(&mut node.walk()) {
-        let kind = child.kind();
-        // Skip operator nodes
-        if matches!(kind, "!" | "-" | "~" | "not") {
-            continue;
-        }
-        // This should be the operand
-        if let Ok(text) = child.utf8_text(source) {
-            return Some(text.to_string());
-        }
-    }
-
-    // Fallback: try to strip operator from the beginning
-    if let Ok(text) = node.utf8_text(source) {
-        let trimmed = text.trim();
-        if let Some(rest) = trimmed.strip_prefix('!') {
-            return Some(rest.trim_start().to_string());
-        }
-        if let Some(rest) = trimmed.strip_prefix('-') {
-            return Some(rest.trim_start().to_string());
-        }
-        if let Some(rest) = trimmed.strip_prefix('~') {
-            return Some(rest.trim_start().to_string());
-        }
-        if let Some(rest) = trimmed.strip_prefix("not ") {
-            return Some(rest.trim_start().to_string());
-        }
-        if let Some(rest) = trimmed.strip_prefix("not") {
-            if rest.starts_with('(') {
-                return Some(rest.to_string());
-            }
-        }
-    }
-
-    None
 }
 
 #[cfg(test)]

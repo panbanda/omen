@@ -1,6 +1,6 @@
 //! The security analysis of a set of files: the sinks, the entry points, and the paths.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
@@ -177,12 +177,13 @@ fn analyze_in_scope(
 fn inline_handlers<'i>(index: &'i CodeIndex, entries: &[EntryPoint]) -> Vec<FunctionValue<'i>> {
     let mut values: Vec<FunctionValue<'i>> = Vec::new();
     let mut value_of_entry: Vec<Option<usize>> = vec![None; entries.len()];
-    let mut by_key: BTreeMap<&str, usize> = BTreeMap::new();
     let mut order: Vec<usize> = (0..entries.len())
         .filter(|position| {
             entries[*position].inline_handler.is_some() && entries[*position].symbol.is_some()
         })
         .collect();
+    let mut by_key = HashMap::with_capacity(order.len());
+    values.reserve(order.len());
     order.sort_by_key(|position| {
         let entry = &entries[*position];
         let range = entry.inline_handler.as_ref().map(|inline| inline.range);
@@ -779,6 +780,15 @@ mod tests {
     }
 
     #[test]
+    fn a_sink_in_an_entry_has_no_choke_point_even_when_another_entry_calls_it() {
+        let source = "import os\nfrom flask import Flask\n\napp = Flask(__name__)\n\n@app.get(\"/a\")\ndef first():\n    return second()\n\n@app.get(\"/b\")\ndef second():\n    os.system(\"x\" + os.environ[\"A\"])\n";
+        let analysis = run(&[("app.py", source)], DEFAULT_MIN_BASIS);
+        assert_eq!(analysis.reachability.paths.len(), 2);
+        assert!(analysis.reachability.choke_points.is_empty());
+        assert!(analysis.reachability.no_known_entry.is_empty());
+    }
+
+    #[test]
     fn two_entry_points_share_the_choke_point_below_them() {
         let source = "import os\nfrom flask import Flask\n\napp = Flask(__name__)\n\n@app.get(\"/a\")\ndef first():\n    return helper()\n\n@app.get(\"/b\")\ndef second():\n    return helper()\n\ndef helper():\n    return deep()\n\ndef deep():\n    os.system(\"x\" + os.environ[\"A\"])\n";
         let analysis = run(&[("app.py", source)], DEFAULT_MIN_BASIS);
@@ -1032,8 +1042,9 @@ mod tests {
     }
 
     /// `depth` nested inline handlers that close at one byte, and `depth` bytes after it that
-    /// only the outermost handler contains.
-    fn innermost_after_a_deep_nest(depth: usize) -> std::time::Duration {
+    /// only the outermost handler contains. The lookups of the bytes run `rounds` times, because
+    /// one round is too fast to measure.
+    fn innermost_after_a_deep_nest(depth: usize, rounds: usize) -> std::time::Duration {
         use crate::index::model::Span;
         use crate::index::security::entry::{EntryBasis, EntryKind, InlineHandler};
         let entries: Vec<EntryPoint> = (0..depth)
@@ -1069,26 +1080,26 @@ mod tests {
             .collect();
         let regions = InlineRegions::new(&entries, |position, _| Some(position));
         let start = crate::index::timing::Stopwatch::start();
-        for byte in depth + 1..2 * depth + 1 {
-            assert_eq!(regions.innermost("a.ts", None, byte), Some(0));
+        for _ in 0..rounds {
+            for byte in depth + 1..2 * depth + 1 {
+                assert_eq!(regions.innermost("a.ts", None, byte), Some(0));
+            }
+            assert_eq!(regions.innermost("a.ts", None, depth), Some(depth - 1));
         }
-        assert_eq!(regions.innermost("a.ts", None, depth), Some(depth - 1));
         start.elapsed()
     }
 
     #[test]
     fn a_byte_after_a_nest_belongs_to_the_handler_around_the_nest() {
-        innermost_after_a_deep_nest(10);
+        innermost_after_a_deep_nest(10, 1);
     }
 
     #[test]
     #[ignore = "timing test: run in release with --ignored"]
     fn timing_bytes_after_a_deep_nest_of_inline_handlers_resolve_in_linear_time() {
-        crate::index::timing::assert_scales_linearly(
-            "bytes after a nest",
-            20_000,
-            innermost_after_a_deep_nest,
-        );
+        crate::index::timing::assert_scales_linearly("bytes after a nest", 80_000, |depth| {
+            innermost_after_a_deep_nest(depth, 64)
+        });
     }
 
     /// One route makes `size` classes, and the `initialize` of each runs a command.
@@ -1152,9 +1163,9 @@ mod tests {
             text.push_str("}\n");
             text
         };
-        // The index of one large function is outside the measure. Only the steps of the inline
-        // handlers are measured.
-        crate::index::timing::assert_scales_linearly("inline handlers", 8_000, |size| {
+        // The index of one large function is outside the measure, and it takes much longer than
+        // the steps of the inline handlers. The size thus stays small, and the steps repeat.
+        crate::index::timing::assert_scales_linearly("inline handlers", 2_000, |size| {
             let text = source(size);
             let paths = [PathBuf::from("server.js")];
             let read = |_: &Path| Ok(text.as_bytes().to_vec());
@@ -1162,19 +1173,20 @@ mod tests {
             let analysis = run(&[("server.js", text.as_str())], DEFAULT_MIN_BASIS);
             assert_eq!(analysis.reachability.paths.len(), size);
             let start = crate::index::timing::Stopwatch::start();
-            let view = CallView::from_index_with_function_values(
-                &index,
-                &inline_handlers(&index, &analysis.entry_points),
-            );
-            let found = reachability(
-                &view,
-                &analysis.sinks,
-                &analysis.entry_points,
-                DEFAULT_MIN_BASIS,
-            );
-            let took = start.elapsed();
-            assert_eq!(found.paths.len(), size);
-            took
+            for _ in 0..10 {
+                let view = CallView::from_index_with_function_values(
+                    &index,
+                    &inline_handlers(&index, &analysis.entry_points),
+                );
+                let found = reachability(
+                    &view,
+                    &analysis.sinks,
+                    &analysis.entry_points,
+                    DEFAULT_MIN_BASIS,
+                );
+                assert_eq!(found.paths.len(), size);
+            }
+            start.elapsed()
         });
     }
 }

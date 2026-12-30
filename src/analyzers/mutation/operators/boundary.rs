@@ -15,6 +15,7 @@ use crate::parser::ParseResult;
 
 use super::super::operator::MutationOperator;
 use super::super::Mutant;
+use super::literal::get_literal_node_types;
 use super::{mutant_from_node, walk_and_collect_mutants};
 
 /// BVO (Boundary Value Operator) operator.
@@ -66,25 +67,57 @@ fn is_comparison_expression(kind: &str, lang: Language) -> bool {
 
 /// Check if node is a subscript/index expression.
 fn is_subscript_expression(kind: &str, lang: Language) -> bool {
+    kind == subscript_expression_type(lang)
+}
+
+/// Get the node type for subscript/index expressions.
+pub(super) fn subscript_expression_type(lang: Language) -> &'static str {
     match lang {
-        Language::Rust => kind == "index_expression",
-        Language::Go => kind == "index_expression",
-        Language::Python => kind == "subscript",
+        Language::Rust | Language::Go => "index_expression",
+        Language::Python | Language::Bash => "subscript",
         Language::TypeScript | Language::JavaScript | Language::Tsx | Language::Jsx => {
-            kind == "subscript_expression"
+            "subscript_expression"
         }
-        Language::Java => kind == "array_access",
-        Language::CSharp => kind == "element_access_expression",
-        Language::C | Language::Cpp => kind == "subscript_expression",
-        Language::Ruby => kind == "element_reference",
-        Language::Php => kind == "subscript_expression",
-        Language::Bash => kind == "subscript",
+        Language::Java => "array_access",
+        Language::CSharp => "element_access_expression",
+        Language::C | Language::Cpp | Language::Php => "subscript_expression",
+        Language::Ruby => "element_reference",
     }
 }
 
+/// The index operands of a subscript: the nodes between the brackets.
+fn index_operands<'a>(node: tree_sitter::Node<'a>) -> Vec<tree_sitter::Node<'a>> {
+    let mut in_brackets = false;
+    let mut operands = Vec::new();
+    for child in node.children(&mut node.walk()) {
+        match child.kind() {
+            "[" => in_brackets = true,
+            // C++ and C# keep the brackets in a list node.
+            "subscript_argument_list" | "bracketed_argument_list" => {
+                operands.extend(index_operands(child));
+            }
+            "argument" if in_brackets => operands.extend(child.named_child(0)),
+            _ if in_brackets && child.is_named() => operands.push(child),
+            _ => {}
+        }
+    }
+    operands
+}
+
 /// Check if a comparison operator is a boundary operator (< or <=).
-fn is_boundary_comparison(kind: &str) -> bool {
-    matches!(kind, "<" | "<=" | ">" | ">=")
+fn is_boundary_comparison(op: &str) -> bool {
+    matches!(op, "<" | "<=" | ">" | ">=" | "-lt" | "-le" | "-gt" | "-ge")
+}
+
+/// Get the operator without the limit value, for `<=` and `>=`.
+fn get_strict_comparison(op: &str) -> Option<&'static str> {
+    match op {
+        "<=" => Some("<"),
+        ">=" => Some(">"),
+        "-le" => Some("-lt"),
+        "-ge" => Some("-gt"),
+        _ => None,
+    }
 }
 
 /// Generate boundary mutants for comparison expressions.
@@ -101,7 +134,9 @@ fn generate_comparison_boundary_mutants(
     let mut right_operand = None;
 
     for child in node.children(&mut node.walk()) {
-        if is_boundary_comparison(child.kind()) {
+        let is_operator = !child.is_named() || child.kind() == "test_operator";
+        let text = child.utf8_text(&result.source).unwrap_or_default();
+        if is_operator && is_boundary_comparison(text) {
             operator_node = Some(child);
         } else if operator_node.is_some() && right_operand.is_none() {
             // First child after operator is the right operand
@@ -134,7 +169,7 @@ fn generate_comparison_boundary_mutants(
                     }
 
                     // For <= operators, also generate mutation to <
-                    if op_text == "<=" {
+                    if let Some(strict) = get_strict_comparison(op_text) {
                         *counter += 1;
                         let id = format!("{}-{}", prefix, counter);
                         mutants.push(mutant_from_node(
@@ -143,20 +178,8 @@ fn generate_comparison_boundary_mutants(
                             "BVO",
                             &op_node,
                             op_text,
-                            "<",
-                            format!("Boundary: change {} to <", op_text),
-                        ));
-                    } else if op_text == ">=" {
-                        *counter += 1;
-                        let id = format!("{}-{}", prefix, counter);
-                        mutants.push(mutant_from_node(
-                            id,
-                            result.path.clone(),
-                            "BVO",
-                            &op_node,
-                            op_text,
-                            ">",
-                            format!("Boundary: change {} to >", op_text),
+                            strict,
+                            format!("Boundary: change {} to {}", op_text, strict),
                         ));
                     }
                 }
@@ -176,8 +199,7 @@ fn generate_index_boundary_mutants(
 ) -> Vec<Mutant> {
     let mut mutants = Vec::new();
 
-    // Find the index expression (usually the second child or inside brackets)
-    for child in node.children(&mut node.walk()) {
+    for child in index_operands(*node) {
         // Look for numeric literals or identifiers used as indices
         if is_numeric_literal(child.kind(), result.language) {
             if let Ok(num_text) = child.utf8_text(&result.source) {
@@ -198,8 +220,7 @@ fn generate_index_boundary_mutants(
                     }
                 }
             }
-        } else if child.kind() == "identifier" || is_identifier_like(child.kind(), result.language)
-        {
+        } else if is_identifier_like(child.kind(), result.language) {
             if let Ok(id_text) = child.utf8_text(&result.source) {
                 let replacements = get_boundary_identifier_replacements(id_text);
                 for replacement in replacements {
@@ -223,22 +244,17 @@ fn generate_index_boundary_mutants(
 }
 
 /// Check if a node kind represents a numeric literal.
-fn is_numeric_literal(kind: &str, _lang: Language) -> bool {
-    matches!(
-        kind,
-        "integer_literal"
-            | "float_literal"
-            | "number"
-            | "integer"
-            | "int_literal"
-            | "decimal_integer_literal"
-            | "NUMBER"
-    )
+fn is_numeric_literal(kind: &str, lang: Language) -> bool {
+    get_literal_node_types(lang).contains(&kind)
 }
 
-/// Check if a node kind is identifier-like.
-fn is_identifier_like(kind: &str, _lang: Language) -> bool {
-    matches!(kind, "identifier" | "name" | "IDENTIFIER" | "NAME")
+/// Check if a node kind is a variable that can be an index.
+fn is_identifier_like(kind: &str, lang: Language) -> bool {
+    match lang {
+        Language::Php => kind == "variable_name",
+        Language::Bash => matches!(kind, "word" | "variable_name" | "simple_expansion"),
+        _ => kind == "identifier",
+    }
 }
 
 /// Parse an integer from a string, handling various formats.
@@ -259,7 +275,11 @@ fn parse_integer(s: &str) -> Result<i64, std::num::ParseIntError> {
 
 /// Get boundary replacements for a numeric value (n-1, n+1).
 fn get_boundary_numeric_replacements(n: i64) -> Vec<String> {
-    vec![(n - 1).to_string(), (n + 1).to_string()]
+    [n.checked_sub(1), n.checked_add(1)]
+        .into_iter()
+        .flatten()
+        .map(|n| n.to_string())
+        .collect()
 }
 
 /// Get boundary replacements for an array index value.
@@ -268,7 +288,7 @@ fn get_boundary_index_replacements(n: i64) -> Vec<String> {
     if n > 0 {
         replacements.push((n - 1).to_string());
     }
-    replacements.push((n + 1).to_string());
+    replacements.extend(n.checked_add(1).map(|n| n.to_string()));
     replacements
 }
 

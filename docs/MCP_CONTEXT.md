@@ -83,6 +83,8 @@ takes: the value in the configuration, or the built-in default.
 | `changes` | `since` | `changes.since` (30d). The value `all` is an `invalid_argument` error. |
 | `hotspot` | `since` | `hotspot.since` (90d) |
 | `temporal` | `since` | `30d` |
+| `temporal` | `hidden_only` | `false` |
+| `tdg` | `max_defects` | 10. The CLI has no limit. The value 0 removes the limit. |
 | each tool with `exclude_tests` | `exclude_tests` | `false` |
 | `flags` | `provider` | `feature_flags.providers` |
 | `flags` | `stale_days` | `feature_flags.stale_days` (90) |
@@ -164,6 +166,7 @@ Each tool gives its result in the same envelope:
 | `index` | `{fingerprint, sources}` for a tool that reads the shared index, and `null` for the other tools. |
 | `result` | The data of the tool. |
 | `git_skipped_reason` | Present only when an analyzer ran without git data. |
+| `not_analyzed` | Present only when the scope has source files that the tool did not read, or that have a syntax error. See `docs/LISTS_AND_WINDOWS.md`. |
 
 `path` in `truncated` is a JSON pointer from `result`. The segment `*` means
 each element of an array, such as `/files/*/functions`.
@@ -171,7 +174,8 @@ each element of an array, such as `/files/*/functions`.
 A hint comes only from the data of the result. When `has_more` is `true`, the
 first kind of hint repeats the call with `offset` set to `next_offset`. The
 tools `get_symbol` and `impact` give a hint for `impact` and `get_symbol`
-when the result has symbols to follow. A history tool gives a hint when its
+when the result has symbols to follow. The hint keeps the `path` and the
+`min_basis` of the call. A history tool gives a hint when its
 list is empty and a wider window exists: the same call with `since` set to
 `churn_window.next_since`. `reason` states the fact that causes
 the hint. A hint is not an instruction, and an agent can ignore it.
@@ -187,8 +191,8 @@ while the fingerprint is the same. `sources` is the number of source files.
   total 1 when the budget removed that object.
 - `get_symbol`: `/source`, in lines, when `max_source_lines` cut the source.
 - `context`: each list that `max_tokens` cut.
-- `search`: `/results` when `top_k` cut the
-  results that the filters accepted.
+- `search`: `/results` and `/types` when `top_k` cut the rows that the filters
+  accepted.
 - `diff`: `/symbols/*/direct_callers` when `max_callers` cut the callers of a
   symbol on this page.
 
@@ -202,6 +206,14 @@ the total without them: `max_symbols` and `max_risks` of `context`,
 
 ### The change set of `diff`
 
+`diff` is for the directory of `path`, or for the root of the server without
+`path`. When that directory is a part of a repository, the result has only the
+commits, the files, the symbols, the callers, and the sinks in the directory.
+The paths and the keys are relative to it, thus the other tools accept them
+with the same `path`. A file that moves into the directory is `added`, and a
+file that moves out of it is `removed`. The command `omen diff -p <directory>`
+has the same scope.
+
 The tool `diff` and the command `omen diff -f json` give the risk of the branch
 and its change set. The risk keys, such as `score`, `level`, and `factors`, are
 the keys that the tool gave before. The change set adds these keys:
@@ -209,19 +221,28 @@ the keys that the tool gave before. The change set adds these keys:
 | Key | Value |
 |---|---|
 | `head` | The short hash of `HEAD`. `merge_base` is the base. |
-| `summary` | The counts of the full change set: the files, the lines, the added, removed, and changed symbols, the callers affected, the cyclomatic complexity before and after, the new stubs, the new debt comments, and the hotspots touched. |
+| `worktree` | `true` when the call has `worktree: true`. Absent in each other call. |
+| `summary` | The counts of the full change set: the files, the lines, the added, removed, and changed symbols, the callers affected, the cyclomatic complexity before and after, the new stubs, the new debt comments, the new or grown functions above a complexity limit (`new_complexity`), and the hotspots touched. With `coverage`, also `executable_changed_lines` and `uncovered_changed_lines`. |
 | `symbols` | The primary list. Each entry is one symbol that the branch added, removed, or changed. |
 | `files` | Each changed file with its lines, its changed symbols, its maximum cyclomatic complexity, its hotspot severity, and its owners. |
-| `new_findings` | Each stub and each debt comment that the head has and the base does not have. |
+| `new_findings` | Each stub and each debt comment that the head has and the base does not have, and each function that is new above a limit of `[complexity]` or that is above a limit and grew. `kind` is `stub`, `satd`, or `complexity`. A problem of a function or a file that only moved is not new. |
+| `coverage` | The changed files that the coverage report does not measure as they are now. Absent without the parameter `coverage`. |
+| `test_changes` | Each test that the branch removes or disables, with `name`, `file`, `line`, `change` (`removed` or `disabled`), and `form`, the part of the source that disables the test. A test without a symbol has its titles as its name. |
 | `notes` | The limits of this change set that the reader must know. |
 | `security` | The sinks, the entry points, and the paths that the branch adds or removes, and the changed symbols on a path. |
 
 One entry of `symbols` has `key`, `name`, `kind`, `file`, `line`, `state`,
 `is_test`, `signature_before`, `signature_after`, `complexity_before`,
 `complexity_after`, `direct_callers`, `direct_caller_count`,
-`test_caller_count`, `direct_callers_omitted`, `transitive_callers`, and
-`weakest_basis`. `state` is `added`, `removed`, or `changed`. Each caller has
-`key`, `file`, `line`, and `is_test`. Give a `key` to `get_symbol` or `impact`.
+`test_caller_count`, `disabled_test_caller_count`, `direct_callers_omitted`,
+`transitive_callers`, and `weakest_basis`. `state` is `added`, `removed`, or
+`changed`. Each caller has `key`, `file`, `line`, and `is_test`. A caller that
+is a test that the source disables has `test_disabled: true`:
+`test_caller_count` counts it, and `disabled_test_caller_count` gives the
+number of these callers. Give a `key` to `get_symbol` or `impact`. A test of
+JavaScript, TypeScript, or RSpec is a callback without a symbol. Its key is
+the file, `#`, and its titles, and `get_symbol` does not accept it.
+An added function that moved has `moved_from`, the key of the removed one.
 
 The order of `symbols` puts the entries with the most effect first:
 
@@ -231,16 +252,33 @@ The order of `symbols` puts the entries with the most effect first:
 4. The key decides between two symbols that are equal in the other rules.
 
 The Markdown comment of `omen diff -f markdown` uses the same order. A symbol
-is test code when its file is a test file or its name starts with `test_` or
-`Test`. The same rule gives `is_test` of a caller.
+is test code by the rule of `docs/TEST_CODE.md`. The same rule gives `is_test`
+of a caller.
 
 `limit` and `offset` page `symbols`. `summary` is always the count of the full
 change set. `max_callers` (default 20) is the maximum number of
 `direct_callers` of one symbol. The callers that are not test code come first.
-`direct_caller_count` and `test_caller_count` are always complete, and
+`direct_caller_count`, `test_caller_count`, and `disabled_test_caller_count`
+are always complete, and
 `direct_callers_omitted` is the number of callers that the cap removed. The
 value 0 removes the cap. The lists `files`, `new_findings`, and the lists in
 `security` have no cap.
+
+With `worktree: true`, the head is the files on disk: the staged changes, the
+other changes, and the files that git does not track and does not ignore. Use it
+to check an edit before the commit. The tool does not have the gate of the
+command: `new_findings` and `security.sinks_added` have what the gate counts.
+
+`coverage` is the path of the report of a test run: LCOV, LLVM-cov JSON,
+Istanbul JSON, coverage.py JSON, or a Go cover profile. The path is relative to
+the root of the server. The tool does not run the tests. Each symbol then has
+`executable_changed_lines` and `uncovered_lines`. A symbol of a file in
+`coverage.not_in_report` or in `coverage.out_of_date` does not have them, because
+the report does not measure the file. A file in `coverage.newer_than_report`
+changed after the report, thus its numbers can be wrong. A file that is not a
+coverage report of the repository gives the error `invalid_argument`.
+`complexity` has the same parameter, and each function then has
+`executable_lines` and `covered_lines`. See `docs/COMPLEXITY.md`.
 
 The result does not have the call graph of the Markdown comment. Call `impact`
 with a key for the callers of one symbol. When the branch has no changes,
@@ -250,10 +288,36 @@ Before this change, `limit` and `offset` of `diff` applied to
 `recommendations`, and `total_items` was the number of recommendations.
 `recommendations` now always has all its items.
 
-The search tools apply `min_score`, `files`, and `max_complexity` first, and
-then `top_k`. An empty `include_projects` is the same as no `include_projects`.
+The search tools apply `min_score`, `files`, `max_complexity`, and
+`exclude_tests` first, and then `top_k`. `tests_excluded` is the number of test
+definitions that `exclude_tests` removed and that the other filters accept.
+Each search first updates the index in `.omen/search.db`, so that it agrees
+with the present files. When the server cannot write that file, it makes the
+index in memory for each search and writes a warning on stderr. An empty `include_projects` is the same as no `include_projects`.
+If the client supplies `_meta.progressToken` on a search call, the server sends
+`notifications/progress` when it checks the indexes, starts a project update,
+and begins ranking results. The first search builds any missing index.
+
+
+`kind` selects the list. `function`, the default, searches in functions,
+methods, and constructors. `type` searches in classes, structs, interfaces,
+traits, enums, type aliases, and Ruby modules. A type of Go or Rust has the
+names of the methods in its own file, not of those in a different file.
+
+The search compares full words. Only when no definition of the `kind` has a
+word of the query, it compares the parts of the identifiers: `real` then finds
+`doubledReal`. `match` gives the terms that it compared: `words`,
+`identifier_parts`, or `null` when nothing agrees. The filters do not start
+this fallback. In that case, a search for functions also gives the types that
+agree, in `types`, with their own `types_match`. `results` never mixes the two.
+`limit` and `offset` page `results`. Use `kind: "type"` to page the types.
+
 With `include_projects`, the `file` of each result has a `[label] ` before the
-path. `files` then accepts two forms. A path applies to each project. A path
+path. The index of each included project obeys the configuration of that
+project. Thus a project does not need
+an index before the first search. `root` in `result` is the absolute path of
+the MCP root, thus an empty result shows where the tool searched.
+`files` then accepts two forms. A path applies to each project. A path
 with a `[label] ` before it, as a result gives it, applies to that project
 only. A label that is not the label of a project of the search is an
 `invalid_argument` error, with the valid labels in `suggestions`.
@@ -272,8 +336,19 @@ A tool accepts each identifier and each path that a different tool gives:
   `[label] `.
 
 Each path is from the `path` argument, which has the MCP root as its default.
-`outline` gives paths in this form also. When `path` is a file, a tool reads
-that one file.
+`outline` gives paths in this form also.
+
+When `path` is a file, the result is for that file:
+
+- `outline`, `complexity`, `satd`, `stubs`, `ownership`, and `context` read only
+  that file. The paths are from its directory.
+- Each other tool needs the other files to give a correct result, such as the
+  callers of a function. It reads all files of the MCP root and gives the rows
+  of the file. The paths are from the MCP root. For a file out of the root,
+  they are from the root of its repository, or from its directory.
+
+A directory in `path` is the full program: a call from a file out of the
+directory is not in the result.
 
 A `file` with a `[label] ` is valid only in `files` of a search with the same
 `include_projects`. A label is the name of a project directory, with a number
@@ -320,6 +395,33 @@ lists that the byte budget cut, with the totals before the cut.
 
 `initialize` gives an `instructions` string that tells an agent which tool to
 call first, and how to use the pagination and the errors.
+
+## The connection
+
+The server reads JSON-RPC messages from stdin, one on each line, and writes its
+answers to stdout. The logs of `--verbose` go to stderr.
+
+`initialize` gives the protocol version that the client requests when it is
+`2024-11-05`, `2025-06-18`, or `2025-11-25`. For each other version, it gives
+`2025-11-25`. The server does not accept JSON-RPC batches, thus it does not
+offer `2025-03-26`.
+
+The server runs one tool call at a time, in the order of the requests. It
+reads stdin during a call:
+
+- `ping` gets its empty result immediately.
+- `notifications/cancelled` with the `requestId` of the call that runs stops
+  the wait for that call. The server gives no answer for it and starts the next
+  request. A cancelled request that did not start does not run. An analyzer ends
+  at its next read of a file. The other tools can use the processor until their
+  work ends.
+- At the end of stdin, the server answers the requests that it read before and
+  then exits. When the client also closed its end of stdout, the server exits
+  immediately, also during a call. It cannot see a closed stdout on Windows,
+  where it completes the call first.
+
+The server keeps the fitted model of `search` in memory for the last two
+sets of projects. It fits the model again when the index of a project changes.
 
 ## Lossless compact tables
 

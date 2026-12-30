@@ -373,3 +373,102 @@ fn test_the_key_of_an_inline_handler_stays_in_the_security_analysis() {
         assert!(!output.contains("<inline@"), "{arguments:?}: {output}");
     }
 }
+
+/// The gate of a directory counts the sinks of that directory.
+#[test]
+fn test_the_gate_applies_to_a_directory_of_the_repository() {
+    let directory = TempDir::new().expect("temporary directory");
+    let path = directory.path();
+    let time = "2024-02-01T12:00:00Z";
+    fixture::git(path, "ada", time, &["init", "--initial-branch", "main"]);
+    for name in ["same", "changed"] {
+        std::fs::create_dir(path.join(name)).expect("create");
+        std::fs::write(path.join(name).join("app.py"), BASE).expect("write");
+    }
+    fixture::commit(path, "ada", time, "feat: add the apps");
+    fixture::git(path, "ada", time, &["checkout", "-b", "feature"]);
+    std::fs::write(path.join("changed/app.py"), HEAD).expect("write");
+    std::fs::create_dir(path.join("new")).expect("create");
+    std::fs::write(path.join("new/app.py"), HEAD).expect("write");
+    fixture::commit(path, "ada", time, "feat: add a command");
+
+    let gate = ["security", "-t", "main", "--gate", "error"];
+    let of = |name: &str| omen(&path.join(name), &gate);
+    let same = of("same");
+    assert!(same.status.success(), "{same:?}");
+    for name in ["changed", "new"] {
+        let output = of(name);
+        assert_eq!(output.status.code(), Some(2), "{name}");
+        let verdict = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(
+            verdict.contains("  app.py:11 [command_execution]"),
+            "{verdict}"
+        );
+    }
+}
+
+/// A wildcard import must not hide a built-in sink from the gate.
+#[test]
+fn test_the_gate_counts_a_builtin_sink_in_a_file_with_a_wildcard_import() {
+    let base = "from tkinter import *\n\ndef run(text):\n    return text\n";
+    let head = "from tkinter import *\n\ndef run(text):\n    return eval(text)\n";
+    let directory = two_commits_of(base, head);
+    let output = omen(
+        directory.path(),
+        &["security", "-t", "main", "--gate", "error"],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("1 new sink"), "{stderr}");
+}
+
+/// The filters select the rows of the report. The gate compares the branch
+/// with its base, thus no filter lets a new sink pass.
+#[test]
+fn test_a_filter_does_not_make_the_gate_weaker() {
+    let directory = two_commits();
+    let gate = ["security", "-t", "main", "--gate", "error"];
+    for filter in [
+        &[][..],
+        &["--changed-since", "HEAD"],
+        &["--glob", "nothing/**"],
+        &["--glob", "*.go"],
+        &["--exclude", "app.py"],
+        &["--exclude-tests"],
+    ] {
+        let output = omen(directory.path(), &[&gate[..], filter].concat());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{filter:?}: {stderr}");
+        assert!(stderr.contains("app.py:11 [command_execution]"), "{stderr}");
+    }
+}
+
+/// The scope of the gate is the change of the branch: a branch that changes
+/// only a file that omen cannot read was not measured.
+#[test]
+fn test_the_gate_tells_when_it_read_no_file_of_the_branch() {
+    let directory = two_commits_of(BASE, BASE.replace("return 1", "return 2").as_str());
+    let path = directory.path();
+    let time = "2024-02-15T12:00:00Z";
+    let gate = |target: &str| {
+        let output = omen(path, &["security", "-t", target, "--gate", "error"]);
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status.code(), stderr)
+    };
+    let (code, stderr) = gate("main");
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stderr.contains("adds no sink"), "{stderr}");
+    std::fs::write(path.join("notes.md"), "one\n").expect("write");
+    fixture::commit(path, "grace", time, "docs: add the notes");
+    let (code, stderr) = gate("feature~1");
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stderr.contains("no source file is in its scope"),
+        "{stderr}"
+    );
+    std::fs::write(path.join("Main.kt"), "fun main() {}\n").expect("write");
+    fixture::commit(path, "grace", time, "feat: add a Kotlin file");
+    let (code, stderr) = gate("feature~1");
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("did not read the source files"), "{stderr}");
+}

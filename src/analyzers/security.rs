@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::config::{Config, SecurityConfig};
-use crate::core::{AnalysisContext, Analyzer as AnalyzerTrait, Error, Language, Result};
+use crate::core::{
+    AnalysisContext, Analyzer as AnalyzerTrait, Error, Language, Result, RowFilter, Selection,
+};
 use crate::index::model::ResolutionBasis;
 use crate::index::security::analysis::{
     analyze_with_index, symbol_security_with_index, Analysis, Options,
@@ -85,15 +87,34 @@ pub struct Report {
 
 impl Report {
     pub fn from_analysis(analysis: Analysis) -> Self {
+        let reachability = analysis.reachability;
+        let mut report = Self {
+            summary: Summary::default(),
+            sinks: analysis.sinks,
+            suppressed: analysis.suppressed,
+            invalid_suppressions: analysis.invalid_suppressions,
+            entry_points: analysis.entry_points,
+            paths: reachability.paths,
+            no_known_entry: reachability.no_known_entry,
+            choke_points: reachability.choke_points,
+            coverage: analysis.coverage,
+            tests_excluded: None,
+        };
+        report.summary = report.summarize();
+        report
+    }
+
+    /// The numbers of the rows.
+    fn summarize(&self) -> Summary {
         let mut sinks_by_category = BTreeMap::new();
-        for sink in &analysis.sinks {
+        for sink in &self.sinks {
             *sinks_by_category
                 .entry(sink.category.name().to_string())
                 .or_insert(0) += 1;
         }
         let mut entry_points_by_kind = BTreeMap::new();
         let mut incomplete_guards_by_reason = BTreeMap::new();
-        for entry in &analysis.entry_points {
+        for entry in &self.entry_points {
             *entry_points_by_kind
                 .entry(entry.kind.name().to_string())
                 .or_insert(0) += 1;
@@ -106,37 +127,57 @@ impl Report {
                     .or_insert(0) += 1;
             }
         }
-        let reachability = analysis.reachability;
-        let with_path: std::collections::BTreeSet<&str> = reachability
-            .paths
-            .iter()
-            .map(|path| path.sink.as_str())
-            .collect();
-        let summary = Summary {
-            sinks: analysis.sinks.len(),
+        let with_path: std::collections::BTreeSet<&str> =
+            self.paths.iter().map(|path| path.sink.as_str()).collect();
+        Summary {
+            sinks: self.sinks.len(),
             sinks_by_category,
-            entry_points: analysis.entry_points.len(),
+            entry_points: self.entry_points.len(),
             entry_points_by_kind,
             entry_points_with_incomplete_guards: incomplete_guards_by_reason.values().sum(),
             incomplete_guards_by_reason,
-            paths: reachability.paths.len(),
-            sinks_with_path: with_path.len(),
-            sinks_with_no_known_entry: reachability.no_known_entry.len(),
-            suppressed: analysis.suppressed.len(),
-            invalid_suppressions: analysis.invalid_suppressions.len(),
-        };
-        Self {
-            summary,
-            sinks: analysis.sinks,
-            suppressed: analysis.suppressed,
-            invalid_suppressions: analysis.invalid_suppressions,
-            entry_points: analysis.entry_points,
-            paths: reachability.paths,
-            no_known_entry: reachability.no_known_entry,
-            choke_points: reachability.choke_points,
-            coverage: analysis.coverage,
-            tests_excluded: None,
+            paths: self.paths.len(),
+            sinks_with_path: self
+                .sinks
+                .iter()
+                .filter(|sink| with_path.contains(sink.key.as_str()))
+                .count(),
+            sinks_with_no_known_entry: self.no_known_entry.len(),
+            suppressed: self.suppressed.len(),
+            invalid_suppressions: self.invalid_suppressions.len(),
         }
+    }
+
+    /// Keeps the sinks and the entry points in the selected files, and each
+    /// path that starts or ends at one of them. A choke point stays when one
+    /// of its sinks does.
+    fn select(&mut self, selection: &Selection) {
+        self.sinks.retain(|sink| selection.contains(&sink.file));
+        self.suppressed
+            .retain(|found| selection.contains(&found.sink.file));
+        self.invalid_suppressions
+            .retain(|found| selection.contains(&found.file));
+        self.entry_points
+            .retain(|entry| selection.contains(&entry.file));
+        let sinks: std::collections::HashSet<&str> =
+            self.sinks.iter().map(|sink| sink.key.as_str()).collect();
+        let entries: std::collections::HashSet<&str> = self
+            .entry_points
+            .iter()
+            .map(|entry| entry.key.as_str())
+            .collect();
+        self.paths.retain(|path| {
+            sinks.contains(path.sink.as_str()) || entries.contains(path.entry.as_str())
+        });
+        self.no_known_entry
+            .retain(|key| sinks.contains(key.as_str()));
+        self.choke_points.retain(|point| {
+            point
+                .sink_keys
+                .iter()
+                .any(|key| sinks.contains(key.as_str()))
+        });
+        self.summary = self.summarize();
     }
 
     /// Keeps the sinks of one category, the paths of one entry point, and the paths to one sink.
@@ -439,6 +480,11 @@ impl AnalyzerTrait for Analyzer {
         "Sinks, entry points, and the paths between them"
     }
 
+    /// A path goes through many files.
+    fn row_filter(&self) -> Option<RowFilter<Self::Output>> {
+        Some(Report::select)
+    }
+
     fn analyze(&self, ctx: &AnalysisContext<'_>) -> Result<Report> {
         let files: Vec<PathBuf> = ctx.files.index_files();
         let index = ctx.code_index()?;
@@ -453,22 +499,18 @@ impl AnalyzerTrait for Analyzer {
     }
 }
 
-/// The report as SARIF 2.1.0. A result is a sink. The level is `warning` for a sink
-/// with an import or a builtin as its basis, and `note` for a sink with only the name.
+/// The report as SARIF 2.1.0. A result is a sink. The rules are those of the
+/// categories that occur, with the ids that `omen all` gives them. The level is
+/// `warning` for a sink with an import or a builtin as its basis, and `note` for
+/// a sink with only the name.
 pub fn sarif(report: &Report) -> Value {
-    let rules: Vec<Value> = SinkCategory::ALL
-        .iter()
-        .map(|category| {
-            json!({
-                "id": category.name(),
-                "name": category.name(),
-                "shortDescription": {
-                    "text": format!("A call, a member, or a literal of the category {}.", category.name())
-                },
-                "properties": {"cwe": format!("CWE-{}", category.cwe())},
-            })
-        })
-        .collect();
+    let mut rules: BTreeMap<&str, Value> = BTreeMap::new();
+    for sink in &report.sinks {
+        let name = sink.category.name();
+        rules
+            .entry(name)
+            .or_insert_with(|| crate::output::sarif_rule(crate::output::SECURITY_RULE, Some(name)));
+    }
     let results: Vec<Value> = report
         .sinks
         .iter()
@@ -479,7 +521,7 @@ pub fn sarif(report: &Report) -> Value {
                 "warning"
             };
             json!({
-                "ruleId": sink.category.name(),
+                "ruleId": rules[sink.category.name()]["id"],
                 "level": level,
                 "message": {
                     "text": format!(
@@ -489,7 +531,7 @@ pub fn sarif(report: &Report) -> Value {
                 },
                 "locations": [{
                     "physicalLocation": {
-                        "artifactLocation": {"uri": sink.file},
+                        "artifactLocation": {"uri": crate::output::uri_of(&sink.file)},
                         "region": {
                             "startLine": sink.range.start_line,
                             "startColumn": sink.range.start_column + 1,
@@ -513,7 +555,7 @@ pub fn sarif(report: &Report) -> Value {
                 "name": "omen",
                 "version": env!("CARGO_PKG_VERSION"),
                 "informationUri": "https://github.com/panbanda/omen",
-                "rules": rules,
+                "rules": rules.values().collect::<Vec<_>>(),
             }},
             "results": results,
             "properties": {
@@ -761,18 +803,19 @@ mod tests {
     }
 
     #[test]
-    fn sarif_has_a_rule_for_each_category_and_a_result_for_each_sink() {
+    fn sarif_has_a_rule_for_each_category_that_occurs_and_a_result_for_each_sink() {
         let report = report();
         let value = sarif(&report);
         assert_eq!(value["version"], "2.1.0");
         let run = &value["runs"][0];
-        assert_eq!(
-            run["tool"]["driver"]["rules"].as_array().unwrap().len(),
-            SinkCategory::ALL.len()
-        );
+        let rules = run["tool"]["driver"]["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0]["id"], "omen.security.code_evaluation");
+        assert_eq!(rules[0]["properties"]["cwe"], "CWE-95");
+        assert_eq!(rules[1]["id"], "omen.security.command_execution");
         let results = run["results"].as_array().unwrap();
         assert_eq!(results.len(), 2);
-        assert_eq!(results[0]["ruleId"], "command_execution");
+        assert_eq!(results[0]["ruleId"], "omen.security.command_execution");
         assert_eq!(results[0]["level"], "warning");
         assert_eq!(
             results[0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],

@@ -280,6 +280,7 @@ expression: "shape(&output, case.dynamic_key_objects)"
       "summary": {
         "avg_cognitive": "number",
         "avg_cyclomatic": "number",
+        "files_over_size_limit": "number",
         "max_cognitive": "number",
         "max_cyclomatic": "number",
         "p50_cognitive": "number",
@@ -749,6 +750,7 @@ expression: "shape(&output, case.dynamic_key_objects)"
           "commits_a": "number",
           "commits_b": "number",
           "coupling_strength": "number",
+          "dependency": "string",
           "file_a": "string",
           "file_b": "string",
           "is_test": "bool"
@@ -759,11 +761,27 @@ expression: "shape(&output, case.dynamic_key_objects)"
       "period_days": "number",
       "summary": {
         "avg_coupling_strength": "number",
+        "hidden_couplings": "number",
         "max_coupling_strength": "number",
         "strong_couplings": "number",
         "total_couplings": "number",
-        "total_files_analyzed": "number"
+        "total_files_analyzed": "number",
+        "unknown_dependencies": "number"
       }
+    },
+    "weak-tests": {
+      "summary": {
+        "can_fail": "number",
+        "conditional_skip": "number",
+        "disabled": "number",
+        "findings": "number",
+        "no_assertion": "number",
+        "not_known": "number",
+        "not_known_reasons": {},
+        "tautology": "number",
+        "total_tests": "number"
+      },
+      "weak_tests": []
     }
   }
 }

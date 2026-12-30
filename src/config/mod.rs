@@ -8,7 +8,7 @@ use figment::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::core::Result;
+use crate::core::{HeaderLanguage, Result};
 
 /// The keys that 5.0 removed or renamed, each with the text that gives the
 /// replacement. A table comes after its keys, thus the error names the key.
@@ -46,6 +46,8 @@ pub struct Config {
     /// Exclude patterns (glob).
     #[serde(rename = "exclude")]
     pub exclude_patterns: Vec<String>,
+    /// The language of a file extension that languages share.
+    pub languages: LanguagesConfig,
     /// Complexity thresholds.
     pub complexity: ComplexityConfig,
     /// SATD configuration.
@@ -68,18 +70,23 @@ pub struct Config {
     pub exclude_tests: bool,
     /// Changes/JIT analyzer configuration.
     pub changes: ChangesConfig,
+    /// The gate of `omen diff`.
+    pub diff: DiffConfig,
     /// Stubs configuration.
     pub stubs: StubsConfig,
     /// Mutation testing configuration.
     pub mutation: MutationConfig,
     /// Security findings: the options of the gate and the rows of the user.
     pub security: SecurityConfig,
+    /// Weak test detection.
+    pub weak_tests: WeakTestsConfig,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             exclude_patterns: Vec::new(),
+            languages: LanguagesConfig::default(),
             complexity: ComplexityConfig::default(),
             satd: SatdConfig::default(),
             churn: ChurnConfig::default(),
@@ -91,9 +98,11 @@ impl Default for Config {
             include_generated: false,
             exclude_tests: true,
             changes: ChangesConfig::default(),
+            diff: DiffConfig::default(),
             stubs: StubsConfig::default(),
             mutation: MutationConfig::default(),
             security: SecurityConfig::default(),
+            weak_tests: WeakTestsConfig::default(),
         }
     }
 }
@@ -121,7 +130,7 @@ impl Config {
         }
         Self::extract(
             figment
-                .merge(Toml::file_exact(path))
+                .merge(Toml::file(path).search(false))
                 .merge(Env::prefixed("OMEN_").split("__")),
         )
     }
@@ -161,6 +170,20 @@ impl Config {
     /// Reject configuration that cannot mean anything, rather than silently
     /// substituting a value the user did not ask for.
     pub fn validate(&self) -> Result<()> {
+        crate::core::file_set::build_glob_set(&self.exclude_patterns)?;
+        // `contains` rejects a value that is not a number also.
+        let similarity = self.duplicates.min_similarity;
+        if !(0.0..=1.0).contains(&similarity) {
+            return Err(crate::core::Error::Config(format!(
+                "duplicates.min_similarity = {similarity}: use a value from 0.0 to 1.0"
+            )));
+        }
+        let minimum = self.score.min;
+        if !(0.0..=100.0).contains(&minimum) {
+            return Err(crate::core::Error::Config(format!(
+                "score.min = {minimum}: use a value from 0 to 100"
+            )));
+        }
         if self.changes.since.is_all() {
             return Err(crate::core::Error::Config(
                 "changes.since: \"all\" is not a window of `changes`. Use a duration such as 30d."
@@ -172,6 +195,12 @@ impl Config {
                 "feature_flags.stale_days = 0: use 1 or more. A value of 0 makes each flag stale."
                     .to_string(),
             ));
+        }
+        for warning in crate::analyzers::flags::check_providers(
+            &self.feature_flags.providers,
+            &self.feature_flags.custom_providers,
+        )? {
+            eprintln!("Warning: {warning}");
         }
         Ok(())
     }
@@ -224,6 +253,15 @@ impl From<HistoryWindow> for String {
     fn from(window: HistoryWindow) -> Self {
         window.text
     }
+}
+
+/// The language of the file extensions that more than one language uses.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LanguagesConfig {
+    /// The language of the `.h` files: `auto`, `c`, or `cpp`. With `auto`, the
+    /// content of each file selects C or C++.
+    pub h: HeaderLanguage,
 }
 
 /// Complexity analyzer configuration.
@@ -353,6 +391,19 @@ pub struct StubsConfig {
     pub gate: GateMode,
 }
 
+/// The options of `omen weak-tests`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WeakTestsConfig {
+    /// Gate mode of `weak-tests`.
+    pub gate: GateMode,
+    /// The kinds that the gate counts. An empty list means each kind.
+    pub gate_kinds: Vec<crate::analyzers::weak_tests::Kind>,
+    /// More names of functions and macros that check something, for example
+    /// the assertion helpers of a company. A name has no path.
+    pub assertions: Vec<String>,
+}
+
 /// Mutation testing configuration.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -367,7 +418,7 @@ pub struct MutationConfig {
 pub struct FeatureFlagsConfig {
     /// Days before a flag is considered stale.
     pub stale_days: u32,
-    /// Built-in providers to enable (e.g., "launchdarkly", "flipper", "split", "unleash", "generic", "env").
+    /// Built-in providers to enable (e.g., "launchdarkly", "flipper", "split", "unleash", "env"). An unknown name is an error.
     /// If empty, no built-in providers are used; you must explicitly list providers to enable them.
     pub providers: Vec<String>,
     /// Custom providers defined via tree-sitter queries.
@@ -390,9 +441,10 @@ impl Default for FeatureFlagsConfig {
 pub struct CustomProvider {
     /// Provider name.
     pub name: String,
-    /// Supported languages.
+    /// The languages of the query. An empty list means each language whose
+    /// grammar accepts the query.
     pub languages: Vec<String>,
-    /// Tree-sitter query.
+    /// Tree-sitter query. The capture `@key` or `@flag_key` is the key of the flag.
     pub query: String,
 }
 
@@ -410,6 +462,33 @@ impl Default for ChangesConfig {
             since: HistoryWindow::built_in("30d"),
         }
     }
+}
+
+/// The gate of `omen diff`, which counts only the problems that the change adds.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DiffConfig {
+    /// Gate mode of `omen diff`. The `--gate` flag overrides it.
+    pub gate: GateMode,
+    /// The kinds of problems that the gate counts. An empty list means each
+    /// kind. The `--gate-kind` flag overrides it.
+    pub gate_kinds: Vec<GateKind>,
+}
+
+/// A kind of problem that the gate of `omen diff` counts.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, clap::ValueEnum,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum GateKind {
+    /// A function above a limit of `[complexity]` that is new, or that also grew
+    Complexity,
+    /// A new stub
+    Stubs,
+    /// A new debt comment
+    Satd,
+    /// A new sink, as `security --gate` counts it
+    Security,
 }
 
 /// What a gated command does when it finds a violation.
@@ -842,6 +921,63 @@ mod tests {
     }
 
     #[test]
+    fn test_flag_provider_that_can_find_nothing_is_rejected_with_its_key() {
+        let custom = |languages: &str, query: &str| {
+            format!(
+                "[[feature_flags.custom_providers]]\nname = \"own\"\nlanguages = {languages}\nquery = '{query}'\n"
+            )
+        };
+        let query = "(call arguments: (argument_list (simple_symbol) @key))";
+        for (text, expected) in [
+            (
+                "[feature_flags]\nproviders = [\"generic\"]\n".to_string(),
+                "feature_flags.providers",
+            ),
+            (custom("[\"rubby\"]", query), "\"rubby\""),
+            (custom("[\"ruby\"]", "(call"), "does not compile for Ruby"),
+            (custom("[\"ruby\"]", "(call) @flag"), "@flag_key"),
+        ] {
+            Jail::expect_with(|jail| {
+                jail.create_file("omen.toml", &text)?;
+                let error = Config::from_file("omen.toml").unwrap_err().to_string();
+                assert!(error.contains(expected), "{error}");
+                Ok(())
+            });
+        }
+    }
+
+    /// The example of omen 5.1.0 had a query for Ruby with this list.
+    #[test]
+    fn test_flag_provider_with_one_language_that_accepts_its_query_is_correct() {
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "omen.toml",
+                "[[feature_flags.custom_providers]]\nname = \"own\"\nlanguages = [\"ruby\", \"python\"]\nquery = '(call receiver: (constant) (argument_list (simple_symbol) @key))'\n",
+            )?;
+            assert!(Config::from_file("omen.toml").is_ok());
+            Ok(())
+        });
+    }
+
+    /// The custom provider in the comments of the example is correct.
+    #[test]
+    fn test_example_of_a_custom_provider_is_correct() {
+        let text = include_str!("../../omen.example.toml");
+        let start = text.find("# [[feature_flags.custom_providers]]").unwrap();
+        let example: String = text[start..]
+            .lines()
+            .take_while(|line| line.starts_with('#'))
+            .map(|line| format!("{}\n", line.trim_start_matches("# ")))
+            .collect();
+        Jail::expect_with(|jail| {
+            jail.create_file("omen.toml", &example)?;
+            let config = Config::from_file("omen.toml").unwrap();
+            assert_eq!(config.feature_flags.custom_providers.len(), 1);
+            Ok(())
+        });
+    }
+
+    #[test]
     fn test_all_is_not_a_window_of_changes() {
         Jail::expect_with(|jail| {
             jail.create_file("omen.toml", "[changes]\nsince = \"all\"\n")?;
@@ -971,6 +1107,40 @@ mod tests {
                 error.contains("gate.complexity was removed in 5.0; use complexity.gate"),
                 "{error}"
             );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_a_value_that_cannot_mean_anything_is_an_error_that_names_the_key() {
+        for (text, key) in [
+            ("exclude = [\"a/**\", \"[b\"]", "exclude: `[b`"),
+            (
+                "[duplicates]\nmin_similarity = 1.5",
+                "duplicates.min_similarity = 1.5",
+            ),
+            (
+                "[duplicates]\nmin_similarity = -0.1",
+                "duplicates.min_similarity = -0.1",
+            ),
+            (
+                "[duplicates]\nmin_similarity = nan",
+                "duplicates.min_similarity = NaN",
+            ),
+            ("[score]\nmin = 101", "score.min = 101"),
+            ("[score]\nmin = -1", "score.min = -1"),
+        ] {
+            Jail::expect_with(|jail| {
+                jail.create_file("omen.toml", text)?;
+                let error = Config::load_default(".").unwrap_err().to_string();
+                assert!(error.contains(key), "{text}: {error}");
+                Ok(())
+            });
+        }
+        Jail::expect_with(|jail| {
+            jail.set_env("OMEN_DUPLICATES__MIN_SIMILARITY", "90");
+            let error = Config::load_default(".").unwrap_err().to_string();
+            assert!(error.contains("use a value from 0.0 to 1.0"), "{error}");
             Ok(())
         });
     }

@@ -9,12 +9,26 @@ pub fn text<'a>(node: Node<'_>, source: &'a [u8]) -> &'a str {
     std::str::from_utf8(&source[node.byte_range()]).unwrap_or("")
 }
 
+/// The named children of a node without the comments. The position of an item in a list is the
+/// position that the language gives to it, whether comments are in the list or not.
+pub fn items(node: Node<'_>) -> Vec<Node<'_>> {
+    node.named_children(&mut node.walk())
+        .filter(|child| !child.is_extra())
+        .collect()
+}
+
+/// The first of the [`items`] of a node.
+pub fn first_item(node: Node<'_>) -> Option<Node<'_>> {
+    node.named_children(&mut node.walk())
+        .find(|child| !child.is_extra())
+}
+
 pub fn unwrap_parentheses(node: Node<'_>) -> Node<'_> {
     let mut node = node;
-    while node.kind() == "parenthesized_expression" && node.named_child_count() == 1 {
-        match node.named_child(0) {
-            Some(inner) => node = inner,
-            None => break,
+    while node.kind() == "parenthesized_expression" {
+        match items(node).as_slice() {
+            [inner] => node = *inner,
+            _ => break,
         }
     }
     node
@@ -44,7 +58,7 @@ pub fn is_constant_true_lambda(node: Node<'_>, source: &[u8]) -> bool {
         .collect();
     match statements.as_slice() {
         [statement] if statement.kind() == "return_statement" => {
-            statement.named_child(0).is_some_and(is_true)
+            first_item(*statement).is_some_and(is_true)
         }
         _ => false,
     }
@@ -183,10 +197,10 @@ pub fn key_value(node: Node<'_>, source: &[u8]) -> Option<(String, String)> {
 
 /// The expression of a Go `literal_element`, which wraps the key and the value of a field.
 pub fn literal_value(node: Node<'_>) -> Node<'_> {
-    if node.kind() == "literal_element" && node.named_child_count() == 1 {
-        return node.named_child(0).unwrap_or(node);
+    if node.kind() != "literal_element" {
+        return node;
     }
-    node
+    first_item(node).unwrap_or(node)
 }
 
 fn has_descendant(node: Node<'_>, test: &dyn Fn(Node<'_>) -> bool) -> bool {
@@ -277,7 +291,7 @@ pub fn is_built_string(node: Node<'_>, source: &[u8], syntax: &LanguageSyntax) -
             | "await_expression"
             | "argument"
     ) {
-        let Some(inner) = node.named_child(0) else {
+        let Some(inner) = first_item(node) else {
             return false;
         };
         node = inner;
@@ -360,7 +374,7 @@ fn literal_parts(node: Node<'_>) -> Option<Vec<Node<'_>>> {
     let not_comment = |part: &Node<'_>| !part.kind().contains("comment");
     let kind = node.kind();
     if matches!(kind, "parenthesized_expression" | "argument") {
-        return node.named_child(0).map(|inner| vec![inner]);
+        return first_item(node).map(|inner| vec![inner]);
     }
     if matches!(
         kind,
@@ -396,9 +410,11 @@ fn literal_parts(node: Node<'_>) -> Option<Vec<Node<'_>>> {
                 .collect(),
         );
     }
-    if kind.contains("string") {
-        if node.kind() == "encapsed_string"
-            && has_descendant(node, &|child| child.kind() == "variable_name")
+    if kind.contains("string") || matches!(kind, "subshell" | "shell_command_expression") {
+        if matches!(kind, "encapsed_string" | "shell_command_expression")
+            && has_descendant(node, &|child| {
+                matches!(child.kind(), "variable_name" | "dynamic_variable_name")
+            })
         {
             return None;
         }
@@ -459,8 +475,72 @@ fn keyword_value<'tree>(
     })
 }
 
+/// The value is a literal that counts as true. A number has a truth value in Python only: the
+/// option `shell` of Node takes a boolean or a string.
+fn is_true_literal(value: Node<'_>, source: &[u8]) -> bool {
+    let value = unwrap_parentheses(value);
+    let written = text(value, source);
+    match value.kind() {
+        "true" => true,
+        "integer" => {
+            // The prefix of a base, such as `0b`, has a letter that is a digit of base 16.
+            let base = written
+                .get(..2)
+                .filter(|start| matches!(*start, "0x" | "0X" | "0o" | "0O" | "0b" | "0B"));
+            written[base.map_or(0, str::len)..]
+                .chars()
+                .any(|digit| digit.is_ascii_hexdigit() && digit != '0')
+        }
+        "string" | "template_string" => is_literal(value) && !unquote(written).is_empty(),
+        _ => false,
+    }
+}
+
+/// Tells if the arguments have a command option. See [`Predicate::CommandOption`].
+fn has_command_option(
+    arguments: &[Node<'_>],
+    long: &str,
+    short: char,
+    with_value: &str,
+    source: &[u8],
+) -> bool {
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        let written = unquote(text(*argument, source));
+        if written == long {
+            return true;
+        }
+        if written == "--" {
+            return false;
+        }
+        let Some(group) = written
+            .strip_prefix('-')
+            .filter(|rest| !rest.starts_with('-'))
+        else {
+            continue;
+        };
+        for (at, option) in group.char_indices() {
+            if option == short {
+                return true;
+            }
+            if with_value.contains(option) {
+                if at + option.len_utf8() == group.len() {
+                    arguments.next();
+                }
+                break;
+            }
+            // The rest of the word is not known before the script runs, as in `-s${flags}`.
+            if !option.is_ascii_alphanumeric() && !matches!(option, '#' | ':') {
+                break;
+            }
+        }
+    }
+    false
+}
+
 /// The value turns the check off: it is one of the values, or it is not a literal.
 fn is_disabled_setting(value: Node<'_>, disabled: &[&str], source: &[u8]) -> bool {
+    let value = unwrap_parentheses(value);
     let found = unquote(text(value, source)).to_lowercase();
     disabled.contains(&found.as_str()) || !is_literal(value)
 }
@@ -591,9 +671,13 @@ pub fn holds(
         Predicate::AnyArgIn(values) => arguments
             .iter()
             .any(|node| values.contains(&argument_text(node).as_str())),
-        Predicate::AnyArgExact(values) => arguments
-            .iter()
-            .any(|node| values.contains(&unquote(text(*node, source)))),
+        Predicate::CommandOption {
+            long,
+            short,
+            with_value,
+        } => has_command_option(arguments, long, *short, with_value, source),
+        Predicate::KeywordTrue { name } => keyword_value(arguments, name, source)
+            .is_some_and(|value| is_true_literal(value, source)),
         Predicate::Without(inner) => !holds(inner, arguments, source, syntax),
         Predicate::HasArgument { index } => arguments.get(*index).is_some(),
         Predicate::BlockPass => arguments.iter().any(|node| node.kind() == "block_argument"),

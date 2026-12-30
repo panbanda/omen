@@ -70,6 +70,11 @@ pub fn row_lists(analyzer: &str) -> &'static [RowList] {
             places: &[("file", Some("line"))],
             children: None,
         }],
+        "weak-tests" => &[RowList {
+            list: "weak_tests",
+            places: &[("file", Some("line"))],
+            children: None,
+        }],
         "deadcode" => &[RowList {
             list: "items",
             places: &[],
@@ -200,7 +205,11 @@ fn collect(value: &Value, lists: &[RowList], ctx: &AnalysisContext<'_>) -> TestC
                     let parsed = crate::parser::Parser::new()
                         .parse(&content, language, path)
                         .ok()?;
-                    Some(test_lines_of_tree(parsed.root_node(), &content, language))
+                    Some(test_lines_of_tree(
+                        parsed.root_node(),
+                        &content,
+                        parsed.language,
+                    ))
                 })
                 .flatten();
             (file, false, lines)

@@ -1,8 +1,14 @@
 //! Git operations for repository analysis.
 
 mod blame;
+mod changed_files;
+#[cfg(test)]
+mod history_tests;
 mod log;
+mod range;
 mod remote;
+#[cfg(test)]
+pub(crate) mod test_repo;
 
 use std::path::{Path, PathBuf};
 
@@ -11,34 +17,44 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::{Error, Result};
 
-pub use blame::BlameInfo;
+pub use blame::{check_git_program, BlameInfo, Blamer};
+pub use changed_files::changed_files;
+pub(crate) use log::directory_tree;
 pub use log::{
     is_since_all, parse_since_to_days, since_to_days, ChangeType, Commit, CommitStats, FileChange,
     FileChurnEntry,
 };
+pub use range::Range;
+pub(crate) use remote::without_user_information;
 pub use remote::{clone_remote, is_remote_repo, CloneOptions};
 
 /// Parsed `git log --numstat` history shared by analyzers in one context.
+///
+/// The history of a directory has the commits that change a file of it, and
+/// its paths are relative to the directory.
 pub struct GitLogData {
     root: PathBuf,
+    anchor: Option<i64>,
     commits: Vec<Commit>,
     history_complete: bool,
 }
 
 impl GitLogData {
-    /// Load the complete repository history once so every requested window can
-    /// be produced without another numstat parse.
-    pub fn load(path: &Path) -> Result<Self> {
-        let repo = GitRepo::open(path)?;
+    /// Load the complete history of a directory once so every requested window
+    /// can be produced without another numstat parse.
+    pub fn load(directory: &Path) -> Result<Self> {
+        let repo = GitRepo::open(directory)?;
         let root = repo.root().to_path_buf();
         // Asked while the repository is open: in a worktree, a submodule or a
         // separate git dir, `.git` is a file and the shallow marker lives in
         // the resolved common directory, so looking for `root/.git/shallow`
         // would call a shallow clone complete.
         let history_complete = !repo.is_shallow();
+        let anchor = repo.head_commit_time()?;
         let commits = repo.log_with_stats(None, None)?;
         Ok(Self {
             root,
+            anchor,
             commits,
             history_complete,
         })
@@ -49,13 +65,10 @@ impl GitLogData {
         self.history_complete
     }
 
-    /// The committer time of the newest commit reachable from HEAD, which is
-    /// the date of the revision being analyzed.
-    ///
-    /// `log_with_stats(None, None)` is reverse-chronological from HEAD, so
-    /// this is `commits[0]`.
+    /// The committer time of HEAD, which is the date of the revision being
+    /// analyzed. It is the same for each directory of the repository.
     pub fn anchor(&self) -> Option<i64> {
-        self.commits.first().map(|commit| commit.commit_time)
+        self.anchor
     }
 
     /// Return the exact subset that `git log --since` would select.
@@ -99,6 +112,14 @@ impl GitLogData {
     }
 }
 
+/// The date of a commit time in seconds, or `None` for a time that is out of
+/// the range of `jiff::Timestamp`, which stops one day before the end of the
+/// year 9999. Git accepts such a time, and it is an error of a person or of a
+/// tool. A different date, such as the date of the run, would be a guess.
+pub fn commit_date(seconds: i64) -> Option<jiff::Timestamp> {
+    jiff::Timestamp::from_second(seconds).ok()
+}
+
 /// The churn window an analyzer actually used.
 ///
 /// Emitted so an empty window reads as "no data" rather than as "nothing to
@@ -108,7 +129,7 @@ pub struct ChurnWindow {
     /// Window width in days. `None` means all of history.
     pub days: Option<u32>,
     /// Date of the revision the window ends at (RFC 3339), or `None` when the
-    /// repository has no commits.
+    /// repository has no commits or the revision has no date (`commit_date`).
     pub anchor_date: Option<String>,
     /// Commits the window actually matched.
     pub commits_matched: usize,
@@ -154,9 +175,7 @@ impl ChurnWindow {
     ) -> Self {
         Self {
             days: (days != u32::MAX).then_some(days),
-            anchor_date: anchor
-                .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
-                .map(|date| date.to_rfc3339()),
+            anchor_date: anchor.and_then(commit_date).map(crate::core::rfc3339),
             commits_matched,
             history_complete,
             history_note: (!history_complete).then(|| SHALLOW_WINDOW_NOTE.to_string()),
@@ -185,30 +204,58 @@ impl ChurnWindow {
     }
 }
 
+/// The path of a directory relative to the root of its repository.
+pub(crate) fn prefix_of(root: &Path, directory: &Path) -> Result<PathBuf> {
+    // The root of a repository in the current directory can be an empty path.
+    let root = if root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        root
+    };
+    let root = root.canonicalize().map_err(Error::Io)?;
+    let directory = directory.canonicalize().map_err(Error::Io)?;
+    directory
+        .strip_prefix(&root)
+        .map(Path::to_path_buf)
+        .map_err(|_| Error::git("Analysis path is outside the discovered repository"))
+}
+
 /// Git repository wrapper for analysis operations.
+///
+/// The path that opens the repository can be a directory in it. The history,
+/// the differences, and the blame are then those of that directory, and their
+/// paths are relative to it.
 pub struct GitRepo {
     /// The gix repository handle.
     repo: Repository,
     /// Repository root path.
     root: PathBuf,
+    /// The opened directory, relative to the root.
+    prefix: PathBuf,
     /// The commits at which a shallow clone stops, read one time.
     shallow_boundary: std::sync::OnceLock<std::collections::HashSet<String>>,
 }
 
 impl GitRepo {
-    /// Open a git repository at the given path.
+    /// Open the git repository that has the given directory.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        let repo = gix::discover(path)
-            .map_err(|e| Error::git(format!("Failed to discover repository: {e}")))?;
+        Self::open_with_objects(path.as_ref(), None)
+    }
+
+    /// Like `open`, and read the objects from `objects`, whose alternate is the
+    /// object directory of the repository.
+    fn open_with_objects(path: &Path, objects: Option<&Path>) -> Result<Self> {
+        let repo = discover(path, objects)?;
         let root = repo
             .workdir()
             .ok_or_else(|| Error::git("Not a work tree"))?
             .to_path_buf();
+        let prefix = prefix_of(&root, path)?;
 
         Ok(Self {
             repo,
             root,
+            prefix,
             shallow_boundary: std::sync::OnceLock::new(),
         })
     }
@@ -244,7 +291,9 @@ impl GitRepo {
     /// Whether this is a shallow clone, where a valid HEAD coexists with
     /// truncated history.
     pub fn is_shallow(&self) -> bool {
-        self.repo.is_shallow()
+        // An error means that the shallow file cannot be read. The history is then not known
+        // to be complete, and omen must not say that it is.
+        self.repo.is_shallow().unwrap_or(true)
     }
 
     /// Get the current branch name.
@@ -288,12 +337,19 @@ impl GitRepo {
         paths: Option<&[PathBuf]>,
         limit: Option<usize>,
     ) -> Result<Vec<Commit>> {
-        log::get_log(&self.repo, since, paths, limit)
+        if self.prefix.as_os_str().is_empty() {
+            return log::get_log(&self.repo, since, paths, limit);
+        }
+        let paths: Vec<PathBuf> = match paths {
+            Some(paths) => paths.iter().map(|path| self.prefix.join(path)).collect(),
+            None => vec![self.prefix.clone()],
+        };
+        log::get_log(&self.repo, since, Some(&paths), limit)
     }
 
     /// Get commit log with file change statistics (equivalent to git log --numstat).
     pub fn log_with_stats(&self, since: Option<&str>, limit: Option<usize>) -> Result<Vec<Commit>> {
-        log::get_log_with_stats(&self.repo, since, limit)
+        log::get_log_with_stats(&self.repo, &self.prefix, since, limit)
     }
 
     /// Get per-file churn (commit count + authors) for specific paths.
@@ -304,12 +360,24 @@ impl GitRepo {
         &self,
         paths: &[String],
     ) -> Result<std::collections::HashMap<String, FileChurnEntry>> {
-        log::get_file_churn(&self.repo, paths)
+        log::get_file_churn(&self.repo, &self.prefix, paths)
     }
 
-    /// Get blame information for a file.
+    /// A reader of the blame of the files at `HEAD`. Threads can share it.
+    pub fn blamer(&self) -> Result<Blamer> {
+        Blamer::new(
+            &self.repo,
+            &self.root,
+            &self.prefix,
+            self.shallow_boundary().clone(),
+        )
+    }
+
+    /// Get blame information for a file at `HEAD`.
     pub fn blame(&self, path: &Path) -> Result<BlameInfo> {
-        blame::get_blame(&self.repo, &self.root, path, self.shallow_boundary())
+        self.blamer()?
+            .blame(path)?
+            .ok_or_else(|| Error::git(format!("{} is not a file of `HEAD`", path.display())))
     }
 
     /// Get commit statistics for a specific commit.
@@ -319,7 +387,7 @@ impl GitRepo {
 
     /// Get diff stats between two refs.
     pub fn diff_stats(&self, from: &str, to: &str) -> Result<Vec<FileChange>> {
-        log::get_diff_stats(&self.repo, from, to)
+        log::get_diff_stats(&self.repo, &self.prefix, from, to)
     }
 
     /// Get the merge base between two refs.
@@ -327,21 +395,75 @@ impl GitRepo {
         log::get_merge_base(&self.repo, ref1, ref2)
     }
 
+    /// The default branch: the first of `main`, `master`, `origin/main`, and
+    /// `origin/master` that exists.
+    pub fn default_branch(&self) -> Result<String> {
+        ["main", "master", "origin/main", "origin/master"]
+            .into_iter()
+            .find(|branch| self.ref_exists(branch))
+            .map(str::to_string)
+            .ok_or_else(|| Error::git("Could not detect default branch (main/master)"))
+    }
+
     /// Check if a ref (branch, tag, etc.) exists.
     pub fn ref_exists(&self, refname: &str) -> bool {
         self.repo.rev_parse_single(refname.as_bytes()).is_ok()
     }
 
-    /// Count commits between two refs (equivalent to git rev-list --count from..to).
-    pub fn commit_count(&self, from: &str, to: &str) -> Result<i32> {
-        log::get_commit_count(&self.repo, from, to)
+    /// The commits that `to` has and `from` does not have (equivalent to
+    /// git rev-list from..to).
+    pub fn commits_between(&self, from: &str, to: &str) -> Result<Vec<String>> {
+        log::get_commits_between(&self.repo, &self.prefix, from, to)
     }
+
+    /// The number of commits of each author in a revision or a range.
+    pub fn commits_by_author(&self, range: &str) -> Result<std::collections::HashMap<String, i32>> {
+        log::get_commits_by_author(&self.repo, &self.prefix, range)
+    }
+
+    /// Count the commits that `to` has and `from` does not have.
+    pub fn commit_count(&self, from: &str, to: &str) -> Result<i32> {
+        Ok(self.commits_between(from, to)?.len() as i32)
+    }
+}
+
+/// The repository that has the directory. With `objects`, it reads the objects
+/// from that directory, whose alternate is the object directory of the
+/// repository.
+pub(crate) fn discover(directory: &Path, objects: Option<&Path>) -> Result<Repository> {
+    let repo = gix::discover(directory)
+        .map_err(|e| Error::git(format!("Failed to discover repository: {e}")))?;
+    let Some(objects) = objects else {
+        return Ok(repo);
+    };
+    let hash = repo.object_hash();
+    let mut shared = repo.into_sync();
+    let store = gix::odb::Store::at_opts(
+        objects.to_path_buf(),
+        hash,
+        &mut std::iter::empty(),
+        gix::odb::store::init::Options::default(),
+    )
+    .map_err(Error::Io)?;
+    shared.objects = std::sync::Arc::new(store);
+    Ok(shared.to_thread_local())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn the_anchor_date_of_a_window_keeps_a_numeric_utc_offset() {
+        let date = |seconds| ChurnWindow::new(30, Some(seconds), 1, true).anchor_date;
+        assert_eq!(date(0).as_deref(), Some("1970-01-01T00:00:00+00:00"));
+        assert_eq!(
+            date(1_710_273_601).as_deref(),
+            Some("2024-03-12T20:00:01+00:00")
+        );
+        assert_eq!(date(i64::MAX), None);
+    }
 
     #[test]
     fn test_next_wider_window_is_the_next_step_or_all() {

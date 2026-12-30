@@ -8,7 +8,7 @@
     "watch": "tailwindcss -i ./input.css -o ../../src/report/report.css --watch"
   },
   "devDependencies": {
-    "@tailwindcss/cli": "^4.1.0",
-    "tailwindcss": "^4.1.0"
+    "@tailwindcss/cli": "^4.3.5",
+    "tailwindcss": "^4.3.5"
   }
 }

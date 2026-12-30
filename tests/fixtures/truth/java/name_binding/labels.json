@@ -1,0 +1,257 @@
+{
+  "version": 1,
+  "language": "java",
+  "split": "development",
+  "oracle": "Author-reviewed. `javac` accepts the file. The harness does not run the code. The case checks which definition a name names at a call.",
+  "closed_world": false,
+  "symbols": [
+    {
+      "label": "help",
+      "category": "method",
+      "file": "Outer.java",
+      "name": "help",
+      "kind": "method",
+      "container": "Outer",
+      "start_line": 4,
+      "end_line": 6,
+      "exported": false
+    },
+    {
+      "label": "both",
+      "category": "method",
+      "file": "Outer.java",
+      "name": "both",
+      "kind": "method",
+      "container": "Outer",
+      "start_line": 8,
+      "end_line": 10,
+      "exported": false
+    },
+    {
+      "label": "one_first",
+      "category": "method",
+      "file": "Outer.java",
+      "name": "one",
+      "kind": "method",
+      "container": "Outer",
+      "start_line": 12,
+      "end_line": 14,
+      "exported": false
+    },
+    {
+      "label": "one_two",
+      "category": "method",
+      "file": "Outer.java",
+      "name": "one",
+      "kind": "method",
+      "container": "Outer",
+      "start_line": 16,
+      "end_line": 18,
+      "exported": false
+    },
+    {
+      "label": "inner_both",
+      "category": "method",
+      "file": "Outer.java",
+      "name": "both",
+      "kind": "method",
+      "container": "Inner",
+      "start_line": 21,
+      "end_line": 23,
+      "exported": false
+    },
+    {
+      "label": "rest",
+      "category": "method",
+      "file": "Outer.java",
+      "name": "rest",
+      "kind": "method",
+      "container": "Outer",
+      "start_line": 53,
+      "end_line": 55,
+      "exported": false
+    },
+    {
+      "label": "color",
+      "category": "type",
+      "file": "Outer.java",
+      "name": "Color",
+      "kind": "enum",
+      "container": null,
+      "start_line": 62,
+      "end_line": 71,
+      "exported": false
+    },
+    {
+      "label": "color_empty",
+      "category": "constructor",
+      "file": "Outer.java",
+      "name": "Color",
+      "kind": "constructor",
+      "container": "Color",
+      "start_line": 66,
+      "end_line": 67,
+      "exported": false
+    },
+    {
+      "label": "color_code",
+      "category": "constructor",
+      "file": "Outer.java",
+      "name": "Color",
+      "kind": "constructor",
+      "container": "Color",
+      "start_line": 69,
+      "end_line": 70,
+      "exported": false
+    },
+    {
+      "label": "callsOuter",
+      "category": "method",
+      "file": "Outer.java",
+      "name": "callsOuter",
+      "kind": "method",
+      "container": "Inner",
+      "start_line": 25,
+      "end_line": 27,
+      "exported": false
+    },
+    {
+      "label": "callsInner",
+      "category": "method",
+      "file": "Outer.java",
+      "name": "callsInner",
+      "kind": "method",
+      "container": "Inner",
+      "start_line": 29,
+      "end_line": 31,
+      "exported": false
+    },
+    {
+      "label": "namesOuter",
+      "category": "method",
+      "file": "Outer.java",
+      "name": "namesOuter",
+      "kind": "method",
+      "container": "Inner",
+      "start_line": 33,
+      "end_line": 35,
+      "exported": false
+    },
+    {
+      "label": "comment",
+      "category": "method",
+      "file": "Outer.java",
+      "name": "comment",
+      "kind": "method",
+      "container": "Outer",
+      "start_line": 38,
+      "end_line": 40,
+      "exported": false
+    },
+    {
+      "label": "cast",
+      "category": "method",
+      "file": "Outer.java",
+      "name": "cast",
+      "kind": "method",
+      "container": "Outer",
+      "start_line": 42,
+      "end_line": 44,
+      "exported": false
+    },
+    {
+      "label": "pattern",
+      "category": "method",
+      "file": "Outer.java",
+      "name": "pattern",
+      "kind": "method",
+      "container": "Outer",
+      "start_line": 46,
+      "end_line": 51,
+      "exported": false
+    },
+    {
+      "label": "callsRest",
+      "category": "method",
+      "file": "Outer.java",
+      "name": "callsRest",
+      "kind": "method",
+      "container": "Outer",
+      "start_line": 57,
+      "end_line": 59,
+      "exported": false
+    }
+  ],
+  "calls": [
+    {
+      "label": "member_of_the_outer_class",
+      "category": "bare_local",
+      "caller": "callsOuter",
+      "line": 26,
+      "callee_text": "help",
+      "expected": [
+        "help"
+      ]
+    },
+    {
+      "label": "member_of_the_inner_class",
+      "category": "bare_local",
+      "caller": "callsInner",
+      "line": 30,
+      "callee_text": "both",
+      "expected": [
+        "inner_both"
+      ]
+    },
+    {
+      "label": "object_of_the_outer_class",
+      "category": "self_receiver",
+      "caller": "namesOuter",
+      "line": 34,
+      "callee_text": "both",
+      "expected": [
+        "both"
+      ]
+    },
+    {
+      "label": "comment_in_arguments",
+      "category": "self_receiver",
+      "caller": "comment",
+      "line": 39,
+      "callee_text": "one",
+      "expected": [
+        "one_first"
+      ]
+    },
+    {
+      "label": "cast_receiver",
+      "category": "declared_type_receiver",
+      "caller": "cast",
+      "line": 43,
+      "callee_text": "both",
+      "expected": [
+        "both"
+      ]
+    },
+    {
+      "label": "instanceof_pattern",
+      "category": "declared_type_receiver",
+      "caller": "pattern",
+      "line": 48,
+      "callee_text": "other.both",
+      "expected": [
+        "both"
+      ]
+    },
+    {
+      "label": "variable_arity",
+      "category": "bare_local",
+      "caller": "callsRest",
+      "line": 58,
+      "callee_text": "rest",
+      "expected": [
+        "rest"
+      ]
+    }
+  ]
+}

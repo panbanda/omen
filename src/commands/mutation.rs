@@ -8,23 +8,26 @@ use std::sync::Arc;
 use indicatif::{ProgressBar, ProgressStyle};
 
 use super::gate::{gate_dispatch, resolve_gate_mode};
+use super::not_analyzed::nothing_measured;
 use super::scope::{build_context, filtered_file_set, write_report_file};
+use crate::analyzers::mutation::ci::IncrementalMutation;
 use crate::cli::{GateMode, MutationArgs, MutationTrainArgs};
 use crate::config::Config;
 use crate::core::progress::is_tty;
-use crate::core::Analyzer;
+use crate::core::{Analyzer, FileSet, NotAnalyzed};
 use crate::output::{format_with_limits, Format};
 
 pub fn run(
     path: &PathBuf,
     config: &Config,
     args: &MutationArgs,
+    // The value of the global option `--jobs`.
+    jobs: Option<usize>,
     format: Format,
     mut out: &mut dyn Write,
 ) -> crate::core::Result<()> {
     use crate::analyzers::mutation;
-    use crate::analyzers::mutation::ml_predictor::{SurvivabilityPredictor, TrainingData};
-    use crate::analyzers::mutation::MutantStatus;
+    use crate::analyzers::mutation::ml_predictor::SurvivabilityPredictor;
 
     // Route glob/exclude/changed-since through the same shared helper every
     // other analyzer uses, instead of hand-rolling glob/exclude here. This
@@ -68,12 +71,16 @@ pub fn run(
         s.set_message(format!("Analyzing {} files...", file_set.len()));
     }
 
-    // Parse operators
     let operators: Vec<String> = args
         .operators
-        .split(',')
-        .map(|s| s.trim().to_uppercase())
+        .iter()
+        .map(|name| name.trim().to_string())
         .collect();
+    let mode = match args.mode {
+        crate::cli::MutationMode::All => mutation::MutationMode::All,
+        crate::cli::MutationMode::Fast => mutation::MutationMode::Fast,
+        crate::cli::MutationMode::Thorough => mutation::MutationMode::Thorough,
+    };
 
     // Build analyzer. Note: the gate threshold is intentionally
     // *not* wired through `mutation::Analyzer::min_score` here (that would
@@ -82,8 +89,15 @@ pub fn run(
     // the threshold itself below, after the report has been emitted.
     let mut analyzer = mutation::Analyzer::new()
         .operators(operators)
+        .mode(mode)
         .test_command(args.test_command.clone())
+        .build_command(args.build_command.clone())
         .timeout(args.timeout)
+        .jobs(jobs.unwrap_or(1))
+        .coverage_path(args.coverage.clone())
+        .incremental(args.incremental)
+        .base_ref(args.base_ref.clone())
+        .skip_equivalent(args.skip_equivalent)
         .dry_run(args.dry_run)
         .allow_dirty(args.allow_dirty);
 
@@ -114,15 +128,13 @@ pub fn run(
         s.finish_and_clear();
     }
 
-    write_report_file(
-        args.output.output.as_deref(),
-        &serde_json::to_value(&result)?,
-    )?;
+    let mut value = serde_json::to_value(&result)?;
+    super::not_analyzed::report(&ctx.not_analyzed(), &mut value);
+    write_report_file(args.output.output.as_deref(), &value)?;
 
     // Output results
     match format {
         Format::Json | Format::JsonCompact | Format::Mermaid => {
-            let value = serde_json::to_value(&result)?;
             format_with_limits(
                 value,
                 format,
@@ -146,6 +158,9 @@ pub fn run(
                     "- **Skipped**: {} (ML predicted)",
                     result.summary.skipped
                 );
+            }
+            for (name, count) in filtered_mutants(&result.summary) {
+                say!(out, "- **{name}**: {count}");
             }
             say!(
                 out,
@@ -239,6 +254,9 @@ pub fn run(
                     result.summary.error
                 );
             }
+            for (name, count) in filtered_mutants(&result.summary) {
+                say!(out, "{name}: {count}");
+            }
             say!(
                 out,
                 "Mutation Score: {:.1}%",
@@ -247,7 +265,6 @@ pub fn run(
             say!(out, "Duration: {}ms", result.summary.duration_ms);
         }
         Format::Sarif => {
-            let value = serde_json::to_value(&result)?;
             format_with_limits(
                 value,
                 format,
@@ -258,9 +275,33 @@ pub fn run(
         }
     }
 
+    // Write the history before the gate: a run with a low score has the
+    // surviving mutants that the model learns from. An error of the history
+    // must not hide the result of the gate.
+    let recorded = if args.record && !args.dry_run {
+        record_history(path, &result)
+    } else {
+        Ok(())
+    };
+    if let Err(error) = &recorded {
+        eprintln!("Warning: The results are not in the history: {error}");
+    }
+
     // The gate fails if the mutation score is below `--min-score`.
     let gate = resolve_gate_mode(args.gate.mode, config.mutation.gate);
-    if gate != GateMode::Off && result.summary.mutation_score < args.min_score {
+    let summary = &result.summary;
+    let reason = if args.dry_run {
+        Some("a dry run tests no mutant".to_string())
+    } else if args.incremental && summary.total_mutants + summary.uncovered == 0 {
+        Some("the changed files have no mutant".to_string())
+    } else {
+        summary.reason_without_result()
+    };
+    if let Some(verdict) = unread_files(path, args, &file_set, gate)? {
+        verdict?;
+    } else if let Some(reason) = reason.filter(|_| gate != GateMode::Off) {
+        eprintln!("The gate does not apply: {reason}.");
+    } else if gate != GateMode::Off && result.summary.mutation_score < args.min_score {
         let message = format!(
             "Mutation score {:.1}% is below minimum threshold {:.1}%",
             result.summary.mutation_score * 100.0,
@@ -273,64 +314,104 @@ pub fn run(
         )?;
     }
 
-    // Save results to history if --record flag is set
-    if args.record && !args.dry_run {
-        use std::io::Write;
+    recorded
+}
 
-        let history_path = path.join(".omen/mutation-history.jsonl");
+/// The verdict of the gate when the filters select no file that omen can read.
+/// With `--incremental`, also when the changed files are source code and omen
+/// can read none of them.
+fn unread_files(
+    path: &std::path::Path,
+    args: &MutationArgs,
+    files: &FileSet,
+    gate: GateMode,
+) -> crate::core::Result<Option<crate::core::Result<()>>> {
+    if gate == GateMode::Off || !files.is_empty() && !args.incremental {
+        return Ok(None);
+    }
+    let mut scope = files.clone();
+    if args.incremental {
+        let base = match &args.base_ref {
+            Some(base) => base.clone(),
+            None => crate::git::GitRepo::open(path)?.default_branch()?,
+        };
+        let changed: Vec<PathBuf> = IncrementalMutation::new(&base)
+            .get_changed_files(path)?
+            .iter()
+            .map(|file| file.strip_prefix(path).unwrap_or(file).to_path_buf())
+            .collect();
+        scope = files.filter_by_paths(&changed);
+    }
+    let block = NotAnalyzed::of_files(&scope, []);
+    if !files.is_empty() && !block.has_unread_files() {
+        return Ok(None);
+    }
+    Ok(nothing_measured(gate, scope.len(), &block))
+}
 
-        // Ensure .omen directory exists
-        if let Some(parent) = history_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
+/// The mutants that an option removed from the run, for each option.
+fn filtered_mutants(
+    summary: &crate::analyzers::mutation::Summary,
+) -> impl Iterator<Item = (&'static str, usize)> {
+    [
+        ("Skipped as equivalent (estimate)", summary.equivalent),
+        ("Skipped in files without a change", summary.unchanged),
+        ("Skipped on lines without coverage", summary.uncovered),
+    ]
+    .into_iter()
+    .filter(|(_, count)| *count > 0)
+}
 
-        // Append results to history file (JSONL format - one JSON object per line)
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&history_path);
+/// Add each killed and each surviving mutant to the history, as one line of
+/// JSON.
+fn record_history(
+    path: &std::path::Path,
+    result: &crate::analyzers::mutation::Analysis,
+) -> crate::core::Result<()> {
+    use crate::analyzers::mutation::ml_predictor::TrainingData;
+    use crate::analyzers::mutation::MutantStatus;
 
-        match file {
-            Ok(mut f) => {
-                let mut count = 0;
-                for file_result in &result.files {
-                    let source =
-                        std::fs::read_to_string(path.join(&file_result.file)).unwrap_or_default();
-
-                    for mutation_result in &file_result.mutants {
-                        let was_killed = match mutation_result.status {
-                            MutantStatus::Killed => true,
-                            MutantStatus::Survived => false,
-                            _ => continue,
-                        };
-
-                        let lines: Vec<&str> = source.lines().collect();
-                        let line_idx = mutation_result.mutant.line.saturating_sub(1) as usize;
-                        let start = line_idx.saturating_sub(5);
-                        let end = (line_idx + 6).min(lines.len());
-                        let source_context = lines[start..end].join("\n");
-
-                        let record = TrainingData {
-                            mutant: mutation_result.mutant.clone(),
-                            source_context,
-                            was_killed,
-                            execution_time_ms: mutation_result.duration_ms,
-                        };
-
-                        if let Ok(json) = serde_json::to_string(&record) {
-                            let _ = writeln!(f, "{}", json);
-                            count += 1;
-                        }
-                    }
-                }
-                eprintln!("Saved {} results to {}", count, history_path.display());
-            }
-            Err(e) => {
-                eprintln!("Warning: Failed to open history file: {}", e);
-            }
+    let mut lines = Vec::new();
+    let mut count = 0;
+    for file_result in &result.files {
+        let source = std::fs::read_to_string(path.join(&file_result.file)).unwrap_or_default();
+        let source: Vec<&str> = source.lines().collect();
+        for mutation_result in &file_result.mutants {
+            let was_killed = match mutation_result.status {
+                MutantStatus::Killed => true,
+                MutantStatus::Survived => false,
+                _ => continue,
+            };
+            let line = (mutation_result.mutant.line.saturating_sub(1) as usize).min(source.len());
+            let context = &source[line.saturating_sub(5)..(line + 6).min(source.len())];
+            let record = TrainingData {
+                mutant: mutation_result.mutant.clone(),
+                source_context: context.join("\n"),
+                was_killed,
+                execution_time_ms: mutation_result.duration_ms,
+            };
+            serde_json::to_writer(&mut lines, &record)?;
+            lines.push(b'\n');
+            count += 1;
         }
     }
 
+    let history_path = path.join(".omen/mutation-history.jsonl");
+    let write = || {
+        std::fs::create_dir_all(path.join(".omen"))?;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&history_path)?
+            .write_all(&lines)
+    };
+    write().map_err(|error: std::io::Error| {
+        crate::core::Error::analysis(format!(
+            "Failed to write {}: {error}",
+            history_path.display()
+        ))
+    })?;
+    eprintln!("Saved {count} results to {}", history_path.display());
     Ok(())
 }
 

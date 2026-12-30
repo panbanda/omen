@@ -106,11 +106,20 @@ impl CallSyntax {
         if calls_super {
             return (Some(Receiver::Super), None);
         }
-        if self.names.contains(&node.kind()) {
-            return (Some(Receiver::Name(context.text(node))), None);
+        // C# `Box<int>.Make()` names the type `Box`.
+        let named = match node.kind() {
+            "generic_name" => without_type_arguments(node).unwrap_or(node),
+            _ => node,
+        };
+        if self.names.contains(&named.kind()) {
+            return (Some(Receiver::Name(context.text(named))), None);
         }
         if self.is_name_chain(node) {
             let text: String = context.text(node).split_whitespace().collect();
+            let text = match text.contains('<') {
+                true => without_type_argument_text(&text),
+                false => text,
+            };
             return (None, Some(text));
         }
         (Some(Receiver::Expression), None)
@@ -137,7 +146,9 @@ impl CallSyntax {
             let rule = self.members.iter().chain(self.paths);
             for (_, before, name) in rule.filter(|(kind, _, _)| node.kind() == *kind) {
                 let name = node.child_by_field_name(name);
-                if name.is_some_and(|name| name.named_child_count() == 0) {
+                let is_name =
+                    |name: Node<'_>| name.named_child_count() == 0 || name.kind() == "generic_name";
+                if name.is_some_and(is_name) {
                     pending.extend(node.child_by_field_name(before));
                 }
             }
@@ -172,10 +183,28 @@ impl CallSyntax {
                 _ => None,
             };
         }
+        // Go `f[T]()` has the syntax of an index. The operand of `values[i]()`
+        // is a variable, thus the resolver finds no function for it. A method
+        // has no type parameters, thus a name before `.` can only be a package.
+        if callee.kind() == "index_expression" {
+            let operand = callee.child_by_field_name("operand")?;
+            let mut named = self
+                .callee(operand, context)
+                .filter(|_| ["identifier", "selector_expression"].contains(&operand.kind()))?;
+            if let Some(Receiver::Name(package)) = &named.receiver {
+                named.qualifier = Some(package.clone());
+                named.receiver = None;
+            }
+            return Some(named);
+        }
+        let is_template = callee.kind() == "template_function";
         let callee = without_type_arguments(callee)?;
+        if is_template && CPP_CASTS.contains(&context.text(callee).as_str()) {
+            return None;
+        }
         let kind = callee.kind();
         if let Some((_, receiver, name)) = self.members.iter().find(|rule| rule.0 == kind) {
-            let name_node = callee.child_by_field_name(name)?;
+            let name_node = without_type_arguments(callee.child_by_field_name(name)?)?;
             let (receiver, qualifier) = match callee.child_by_field_name(receiver) {
                 Some(receiver) => self.before_name(receiver, context),
                 None => (None, None),
@@ -188,18 +217,32 @@ impl CallSyntax {
             });
         }
         if let Some((_, qualifier, name)) = self.paths.iter().find(|rule| rule.0 == kind) {
-            let mut name_node = callee.child_by_field_name(name)?;
+            let mut name_node = without_type_arguments(callee.child_by_field_name(name)?)?;
             // A C++ path nests to the right: `a::b::c` is `a` and the path `b::c`.
             let mut inner = Vec::new();
             while name_node.kind() == kind {
                 let scope = name_node.child_by_field_name(qualifier)?;
-                inner.push(context.text(scope));
-                name_node = name_node.child_by_field_name(name)?;
+                inner.push(context.text(without_type_arguments(scope)?));
+                name_node = without_type_arguments(name_node.child_by_field_name(name)?)?;
             }
-            let (receiver, qualifier) = match callee.child_by_field_name(qualifier) {
+            // Rust `Stack::<u8>::new` has the type arguments in the path.
+            let scope = callee.child_by_field_name(qualifier).map(|scope| {
+                (scope.kind() == "generic_type")
+                    .then(|| scope.child_by_field_name("type"))
+                    .flatten()
+                    .unwrap_or(scope)
+            });
+            let (receiver, qualifier) = match scope {
                 Some(qualifier) => match self.before_name(qualifier, context) {
                     (Some(Receiver::Name(name)), _) => (None, Some(name)),
+                    // Rust `self::run()` names a function of the module.
+                    (Some(Receiver::SelfValue), _)
+                        if kind == "scoped_identifier" && context.text(qualifier) == "self" =>
+                    {
+                        (None, Some("self".to_string()))
+                    }
                     (Some(Receiver::Expression), _) => {
+                        let qualifier = without_type_arguments(qualifier)?;
                         let text: String = context.text(qualifier).split_whitespace().collect();
                         (None, Some(text))
                     }
@@ -209,6 +252,8 @@ impl CallSyntax {
             };
             let qualifier = match qualifier {
                 Some(first) if !inner.is_empty() => Some(format!("{first}::{}", inner.join("::"))),
+                // C++ `::a::b` starts at the global scope.
+                None if scope.is_none() && !inner.is_empty() => Some(inner.join("::")),
                 other => other,
             };
             return Some(Callee {
@@ -245,6 +290,20 @@ impl CallSyntax {
         self.member_receiver_range(callee)
     }
 
+    /// The type to which the receiver expression of a call node is converted,
+    /// as `Type` in `(value as Type).run()`.
+    pub fn receiver_cast(&self, node: Node<'_>, context: &Context<'_, '_>) -> Option<String> {
+        let (_, callee, _) = self.calls.iter().find(|rule| rule.0 == node.kind())?;
+        let callee = if callee.is_empty() {
+            node
+        } else {
+            node.child_by_field_name(callee)?
+        };
+        let member = without_type_arguments(callee)?;
+        let (_, receiver, _) = self.members.iter().find(|rule| rule.0 == member.kind())?;
+        cast_type_text(member.child_by_field_name(receiver)?, context)
+    }
+
     /// The byte range of the receiver expression of a member expression.
     pub fn member_receiver_range(&self, member: Node<'_>) -> Option<(usize, usize)> {
         let member = without_type_arguments(member)?;
@@ -267,6 +326,7 @@ impl CallSyntax {
             let mut cursor = arguments.walk();
             arguments
                 .named_children(&mut cursor)
+                .filter(|argument| !argument.is_extra())
                 .map(|argument| self.argument(argument, context))
                 .collect()
         };
@@ -301,6 +361,8 @@ impl CallSyntax {
     fn argument(&self, node: Node<'_>, context: &Context<'_, '_>) -> Argument {
         // Some grammars put each argument in a node of its own.
         let node = match node.kind() {
+            // C# and PHP `name: value`. The name tells the parameter.
+            "argument" if node.child_by_field_name("name").is_some() => return Argument::Named,
             "argument" => node.named_child(0).unwrap_or(node),
             _ => node,
         };
@@ -330,19 +392,17 @@ impl CallSyntax {
                 .flatten()
         };
         let type_name = field(type_field).map(|type_node| context.text(type_node));
-        let value_start = field(value_field).map(|value| value.start_byte());
+        let value = field(value_field);
         let mut cursor = node.walk();
         for name in node.children_by_field_name(name_field, &mut cursor) {
             if self.names.contains(&name.kind()) {
-                out.push(LocalName {
-                    name: context.text(name),
+                let local = LocalName {
                     type_name: type_name.clone(),
-                    value_start,
+                    value: value.map(value_range),
                     is_parameter,
-                    element: false,
-                    result_index: None,
-                    visible: None,
-                });
+                    ..LocalName::untyped(context.text(name))
+                };
+                out.push(local.with_cast(value, context));
             }
         }
     }
@@ -447,14 +507,48 @@ pub struct ValueUse<'tree> {
     pub variable: bool,
 }
 
-/// The callee without the type arguments after it. Rust `helper::<u8>` is a
-/// `generic_function` node that has the callee in its `function` field.
+/// The text of a chain of names without the type arguments of C#, as `a.Box` for
+/// `a.Box<int>`.
+fn without_type_argument_text(text: &str) -> String {
+    let mut depth = 0usize;
+    text.chars()
+        .filter(|character| {
+            match character {
+                '<' => depth += 1,
+                '>' => {
+                    depth = depth.saturating_sub(1);
+                    return false;
+                }
+                _ => {}
+            }
+            depth == 0
+        })
+        .collect()
+}
+
+/// The callee without the type arguments after it. Rust `helper::<u8>`, C# `Helper<int>`, and C++ `helper<int>`
+/// have a node that contains the name and the type arguments.
 fn without_type_arguments(callee: Node<'_>) -> Option<Node<'_>> {
-    match callee.kind() {
-        "generic_function" => callee.child_by_field_name("function"),
-        _ => Some(callee),
+    let mut callee = callee;
+    loop {
+        callee = match callee.kind() {
+            "generic_function" => callee.child_by_field_name("function")?,
+            "template_function" | "template_method" | "template_type" => {
+                callee.child_by_field_name("name")?
+            }
+            "generic_name" | "dependent_name" => callee.named_child(0)?,
+            _ => return Some(callee),
+        };
     }
 }
+
+/// The C++ casts. The syntax of a cast is the syntax of a call of a template.
+const CPP_CASTS: &[&str] = &[
+    "static_cast",
+    "dynamic_cast",
+    "const_cast",
+    "reinterpret_cast",
+];
 
 /// The callee expression of a call.
 #[derive(Debug, Clone)]
@@ -491,6 +585,9 @@ pub enum Argument {
     Literal(String),
     /// One name, for example a local variable.
     Name(String),
+    /// An argument that names its parameter, as C# `force: true` does. Its
+    /// position does not tell the parameter.
+    Named,
     Other,
 }
 
@@ -536,17 +633,155 @@ pub struct LocalName {
     pub name: String,
     /// The declared type, as the source has it.
     pub type_name: Option<String>,
-    /// The start byte of the expression that gives the first value.
-    pub value_start: Option<usize>,
+    /// The declared type of C and C++ with the pointer, reference, and array
+    /// marks of the declarator, which `type_name` does not have.
+    pub full_type: Option<String>,
+    /// The bytes of the expression that gives the first value. See `value_range`.
+    pub value: Option<std::ops::Range<usize>>,
     pub is_parameter: bool,
     /// The name is one element of the value, as a loop variable is.
     pub element: bool,
+    /// The name is the result of `__enter__` of the value, as `name` in
+    /// Python `with value as name` is.
+    pub entered: bool,
     /// The position of the name in a list of names that take the results of
     /// one call, as `a, b := f()` has.
     pub result_index: Option<usize>,
-    /// The bytes where the name is visible: from its declaration to the end
-    /// of the enclosing block. Only a C++ namespace alias has this range.
+    /// The bytes where the name is visible, when this is not the block that
+    /// contains the declaration.
     pub visible: Option<std::ops::Range<usize>>,
+    /// The scope that a C++ `using scope::name;` in a function names. It is
+    /// empty for `using ::name;`. The name is not a variable.
+    pub using_scope: Option<String>,
+    /// The name stays bound after `visible`, but its value is not known there.
+    pub stays_bound: bool,
+    /// The node writes a name that a different node declares, as `name = value`
+    /// in ECMAScript does. It does not bind a name itself.
+    pub is_write: bool,
+    /// The declaration has no value, as `let name;` in ECMAScript has.
+    pub is_empty: bool,
+}
+
+impl LocalName {
+    /// A name of which the syntax gives no type and no value.
+    pub fn untyped(name: String) -> Self {
+        LocalName {
+            name,
+            type_name: None,
+            full_type: None,
+            value: None,
+            is_parameter: false,
+            element: false,
+            entered: false,
+            result_index: None,
+            visible: None,
+            using_scope: None,
+            stays_bound: false,
+            is_write: false,
+            is_empty: false,
+        }
+    }
+
+    /// A write of a name that a different node declares.
+    pub fn write(name: String, value: Option<std::ops::Range<usize>>) -> Self {
+        LocalName {
+            value,
+            is_write: true,
+            ..LocalName::untyped(name)
+        }
+    }
+
+    /// The name with the type to which its value is converted, when the
+    /// declaration gives no type.
+    pub fn with_cast(mut self, value: Option<Node<'_>>, context: &Context<'_, '_>) -> Self {
+        let inferred = |name: &String| ["var", "auto"].contains(&name.trim());
+        if self.type_name.as_ref().is_none_or(inferred) {
+            if let Some(cast) = value.and_then(|value| cast_type_text(value, context)) {
+                self.type_name = Some(cast);
+            }
+        }
+        self
+    }
+
+    /// The byte after which the name is in scope in its block: the start of
+    /// the first value. The range of `visible` is already the exact scope.
+    pub fn scope_start(&self) -> Option<usize> {
+        self.value_start().filter(|_| self.visible.is_none())
+    }
+
+    /// The start byte of the expression that gives the first value.
+    pub fn value_start(&self) -> Option<usize> {
+        self.value.as_ref().map(|value| value.start)
+    }
+}
+
+/// The type to which a value is converted: `Type` in `(Type) value`,
+/// `value as Type`, Go `value.(Type)`, and C++ `static_cast<Type>(value)`.
+/// TypeScript `as const` names no type.
+fn cast_type<'tree>(value: Node<'tree>, context: &Context<'_, '_>) -> Option<Node<'tree>> {
+    let mut value = value;
+    while value.kind() == "parenthesized_expression" {
+        value = value.named_child(0)?;
+    }
+    match value.kind() {
+        "cast_expression" | "type_assertion_expression" => value.child_by_field_name("type"),
+        // The grammar of C# gives the type a field, and TypeScript does not.
+        "as_expression" => value
+            .child_by_field_name("right")
+            .or_else(|| value.named_child(1)),
+        "type_assertion" => value.named_child(0)?.named_child(0),
+        "call_expression" => {
+            let callee = value.child_by_field_name("function")?;
+            let name = callee.child_by_field_name("name")?;
+            let is_cast = callee.kind() == "template_function"
+                && CPP_CASTS.contains(&context.text(name).as_str());
+            callee
+                .child_by_field_name("arguments")
+                .filter(|_| is_cast)?
+                .named_child(0)
+        }
+        _ => None,
+    }
+}
+
+/// The text of the type to which a value is converted. TypeScript `any` and
+/// `unknown` tell nothing about the value.
+pub fn cast_type_text(value: Node<'_>, context: &Context<'_, '_>) -> Option<String> {
+    cast_type(value, context)
+        .map(|cast| context.text(cast))
+        .filter(|text| !["any", "unknown"].contains(&text.as_str()))
+}
+
+/// The bytes of the expression that gives a value. Parentheses, `await`, a
+/// non-null mark, and Rust `?` do not change the type that the resolver
+/// reads, thus the range is the range of the expression in them.
+pub fn value_range(value: Node<'_>) -> std::ops::Range<usize> {
+    const WRAPPERS: &[&str] = &[
+        "parenthesized_expression",
+        "parenthesized_statements",
+        "await",
+        "await_expression",
+        "co_await_expression",
+        "try_expression",
+        "non_null_expression",
+        "satisfies_expression",
+    ];
+    let mut value = value;
+    while WRAPPERS.contains(&value.kind()) {
+        let mut cursor = value.walk();
+        let mut inner = value
+            .named_children(&mut cursor)
+            .filter(|child| !child.is_extra());
+        let first = inner.next();
+        // Parentheses with two or more expressions give the last value.
+        // `satisfies` has its type after the expression.
+        let more = value.kind() != "satisfies_expression" && inner.next().is_some();
+        match first.filter(|_| !more) {
+            Some(first) => value = first,
+            None => break,
+        }
+    }
+    value.byte_range()
 }
 
 /// The type without the marks that make a value optional: a `:` before a

@@ -6,6 +6,7 @@
 //! package give [`ImportTarget::Package`], which is a certain target.
 
 pub mod cargo;
+pub mod msbuild;
 mod symbols;
 pub mod typescript;
 
@@ -22,6 +23,13 @@ use crate::core::Language;
 const GO_TEST_SUFFIX: &str = "_test.go";
 
 /// The facts of the repository that the module maps use.
+/// The names that the `__init__` file of a Python package binds.
+#[derive(Default)]
+struct PackageNames<'a> {
+    imports: HashMap<&'a str, Vec<usize>>,
+    assigned: HashSet<&'a str>,
+}
+
 struct Repository<'a> {
     files: &'a [FileSymbols],
     paths: BTreeSet<&'a str>,
@@ -58,6 +66,9 @@ struct Repository<'a> {
     /// The options of each TypeScript project file after `extends`.
     project_options: RwLock<HashMap<String, std::sync::Arc<typescript::ProjectOptions>>>,
     inherited_options: typescript::InheritedMemo,
+    /// For each `__init__` file of Python, by its position: the positions of
+    /// the imports that bind each name, and the names that it assigns.
+    python_packages: std::sync::OnceLock<HashMap<usize, PackageNames<'a>>>,
     /// The symbol table of each file that an import asked for.
     symbol_tables: std::sync::OnceLock<crate::index::export_tables::Tables<'a, &'a str>>,
 }
@@ -160,6 +171,7 @@ impl<'a> Repository<'a> {
             rust_parents: RwLock::new(HashMap::new()),
             project_options: RwLock::new(HashMap::new()),
             inherited_options: RwLock::new(HashMap::new()),
+            python_packages: std::sync::OnceLock::new(),
             symbol_tables: std::sync::OnceLock::new(),
         };
         repository.read_rust_packages();
@@ -268,6 +280,8 @@ pub struct Manifests {
     /// The test runners that each `package.json` file depends on, by the
     /// directory of the file.
     pub test_runners: BTreeMap<String, TestRunners>,
+    /// The `Using` items of the C# projects.
+    pub csharp_usings: msbuild::ProjectUsings,
 }
 
 /// A set of the test runners of ECMAScript that the index knows.
@@ -436,12 +450,14 @@ impl Default for Manifests {
             node_packages: Vec::new(),
             projects: typescript::ProjectConfigs::default(),
             test_runners: BTreeMap::new(),
+            csharp_usings: msbuild::ProjectUsings::default(),
         }
     }
 }
 
 impl Manifests {
-    /// Reads a `go.mod`, `.gemspec`, `Cargo.toml`, `package.json`, or TypeScript project file.
+    /// Reads a `go.mod`, `.gemspec`, `Cargo.toml`, `package.json`, `.csproj`,
+    /// `Directory.Build.props`, or TypeScript project file.
     /// `path` is relative to the root of the repository. A different file has
     /// no effect.
     /// Adds a TypeScript config whatever its name, as for a config that
@@ -483,6 +499,10 @@ impl Manifests {
         } else if file_name(path) == "go.mod" {
             self.go_modules
                 .extend(go_module_path(text).map(|module| (here.to_string(), module)));
+        } else if msbuild::is_csharp_project(file_name(path)) {
+            self.csharp_usings.add_project(here, text);
+        } else if msbuild::is_build_properties(file_name(path)) {
+            self.csharp_usings.add_properties(here, text);
         } else if path.ends_with(".gemspec") {
             for root in ruby_require_paths(text) {
                 self.ruby_load_roots.extend(join(here, &root));
@@ -604,6 +624,187 @@ fn join(directory: &str, relative: &str) -> Option<String> {
     }
     Some(parts.join("/"))
 }
+
+/// The top-level modules and packages of the Python standard library that
+/// each CPython version from 3.10 to 3.14 installs on each platform, in
+/// sorted order. The source is the intersection of
+/// `Python/stdlib_module_names.h` at the tags v3.10.0, v3.11.0, v3.12.0,
+/// v3.13.0, and v3.14.0, with only the names that are a `.py` file or a
+/// package in `Lib/` at each tag. An extension module can be absent from a
+/// build. Distributions put `tkinter`, `turtle`, `idlelib`, `turtledemo`,
+/// `test`, `ensurepip`, `lib2to3`, and `distutils` in separate packages, thus
+/// the list does not have them.
+const PYTHON_STANDARD_MODULES: &[&str] = &[
+    "__future__",
+    "_aix_support",
+    "_collections_abc",
+    "_compat_pickle",
+    "_markupbase",
+    "_osx_support",
+    "_py_abc",
+    "_pydecimal",
+    "_pyio",
+    "_sitebuiltins",
+    "_strptime",
+    "_threading_local",
+    "_weakrefset",
+    "abc",
+    "antigravity",
+    "argparse",
+    "ast",
+    "asyncio",
+    "base64",
+    "bdb",
+    "bisect",
+    "bz2",
+    "cProfile",
+    "calendar",
+    "cmd",
+    "code",
+    "codecs",
+    "codeop",
+    "collections",
+    "colorsys",
+    "compileall",
+    "concurrent",
+    "configparser",
+    "contextlib",
+    "contextvars",
+    "copy",
+    "copyreg",
+    "csv",
+    "ctypes",
+    "curses",
+    "dataclasses",
+    "datetime",
+    "dbm",
+    "decimal",
+    "difflib",
+    "dis",
+    "doctest",
+    "email",
+    "encodings",
+    "enum",
+    "filecmp",
+    "fileinput",
+    "fnmatch",
+    "fractions",
+    "ftplib",
+    "functools",
+    "genericpath",
+    "getopt",
+    "getpass",
+    "gettext",
+    "glob",
+    "graphlib",
+    "gzip",
+    "hashlib",
+    "heapq",
+    "hmac",
+    "html",
+    "http",
+    "imaplib",
+    "importlib",
+    "inspect",
+    "io",
+    "ipaddress",
+    "json",
+    "keyword",
+    "linecache",
+    "locale",
+    "logging",
+    "lzma",
+    "mailbox",
+    "mimetypes",
+    "modulefinder",
+    "multiprocessing",
+    "netrc",
+    "ntpath",
+    "nturl2path",
+    "numbers",
+    "opcode",
+    "operator",
+    "optparse",
+    "os",
+    "pathlib",
+    "pdb",
+    "pickle",
+    "pickletools",
+    "pkgutil",
+    "platform",
+    "plistlib",
+    "poplib",
+    "posixpath",
+    "pprint",
+    "profile",
+    "pstats",
+    "pty",
+    "py_compile",
+    "pyclbr",
+    "pydoc",
+    "pydoc_data",
+    "queue",
+    "quopri",
+    "random",
+    "re",
+    "reprlib",
+    "rlcompleter",
+    "runpy",
+    "sched",
+    "secrets",
+    "selectors",
+    "shelve",
+    "shlex",
+    "shutil",
+    "signal",
+    "site",
+    "smtplib",
+    "socket",
+    "socketserver",
+    "sqlite3",
+    "sre_compile",
+    "sre_constants",
+    "sre_parse",
+    "ssl",
+    "stat",
+    "statistics",
+    "string",
+    "stringprep",
+    "struct",
+    "subprocess",
+    "symtable",
+    "sysconfig",
+    "tabnanny",
+    "tarfile",
+    "tempfile",
+    "textwrap",
+    "this",
+    "threading",
+    "timeit",
+    "token",
+    "tokenize",
+    "trace",
+    "traceback",
+    "tracemalloc",
+    "tty",
+    "types",
+    "typing",
+    "unittest",
+    "urllib",
+    "uuid",
+    "venv",
+    "warnings",
+    "wave",
+    "weakref",
+    "webbrowser",
+    "wsgiref",
+    "xml",
+    "xmlrpc",
+    "zipapp",
+    "zipfile",
+    "zipimport",
+    "zoneinfo",
+];
 
 fn target_of(candidates: BTreeSet<String>, not_found: ImportTarget) -> ImportTarget {
     let mut candidates: Vec<String> = candidates.into_iter().collect();
@@ -793,29 +994,127 @@ impl Repository<'_> {
         }
     }
 
-    fn python(&self, binding: &ImportBinding) -> ImportTarget {
+    /// The directory from which a relative import starts, and the names of its
+    /// module path. `None` means that the dots go above the root.
+    fn python_path<'b>(
+        &self,
+        binding: &'b ImportBinding,
+    ) -> Option<(Option<String>, Vec<&'b str>)> {
         let path = binding.module_path.as_str();
         let dots = path.len() - path.trim_start_matches('.').len();
-        let mut segments: Vec<&str> = path[dots..].split('.').filter(|s| !s.is_empty()).collect();
-        let base = if dots == 0 {
-            None
-        } else {
-            let up = "../".repeat(dots - 1);
-            match join(directory(&binding.file), &up) {
-                Some(base) => Some(base),
-                None => return ImportTarget::Unresolved,
-            }
+        let segments: Vec<&str> = path[dots..].split('.').filter(|s| !s.is_empty()).collect();
+        if dots == 0 {
+            return Some((None, segments));
+        }
+        let up = "../".repeat(dots - 1);
+        Some((Some(join(directory(&binding.file), &up)?), segments))
+    }
+
+    fn python_packages(&self) -> &HashMap<usize, PackageNames<'_>> {
+        self.python_packages.get_or_init(|| {
+            let packages = self.files.iter().enumerate().filter(|(_, facts)| {
+                facts.language == Language::Python
+                    && file_name(&facts.file).starts_with("__init__.")
+            });
+            packages
+                .map(|(position, facts)| {
+                    let mut names = PackageNames::default();
+                    for (inner, binding) in facts.imports.iter().enumerate() {
+                        if let Some(local) = binding.local_name.as_deref() {
+                            names.imports.entry(local).or_default().push(inner);
+                        }
+                    }
+                    let module = facts.locals.iter().filter(|local| local.owner.is_none());
+                    names
+                        .assigned
+                        .extend(module.map(|local| local.name.name.as_str()));
+                    (position, names)
+                })
+                .collect()
+        })
+    }
+
+    /// Tells if `from package import name` binds the module `package.name`.
+    /// Python imports the module only when the package has no such name. A
+    /// package that imports the module itself has the module as the name.
+    fn is_python_submodule(&self, binding: &ImportBinding) -> bool {
+        let (ImportKind::Named, ImportTarget::Resolved(target), Some(name)) = (
+            binding.kind,
+            &binding.target_file,
+            binding.imported_name.as_deref(),
+        ) else {
+            return false;
         };
-        let not_found = if dots == 0 {
-            ImportTarget::External
-        } else {
+        let Some((base, mut segments)) = self.python_path(binding) else {
+            return false;
+        };
+        let packages = self.python_module(base.as_deref(), &segments);
+        segments.push(name);
+        if !self
+            .python_module(base.as_deref(), &segments)
+            .contains(target)
+        {
+            return false;
+        }
+        packages.iter().all(|package| {
+            let position = self.by_path[package.as_str()];
+            let facts = &self.files[position];
+            // The statement `from . import name` in the package itself.
+            let imports_module = |inner: &ImportBinding| {
+                inner.kind == ImportKind::Named
+                    && inner.imported_name.as_deref() == Some(name)
+                    && inner.target_file == binding.target_file
+                    && self.python_path(inner).is_some_and(|(base, segments)| {
+                        self.python_module(base.as_deref(), &segments)
+                            .contains(package)
+                    })
+            };
+            // A file that is not `__init__.py` is not a package.
+            let Some(names) = self.python_packages().get(&position) else {
+                return false;
+            };
+            if let Some(imports) = names.imports.get(name) {
+                return imports
+                    .iter()
+                    .all(|inner| imports_module(&facts.imports[*inner]));
+            }
+            !names.assigned.contains(name) && self.symbol_tables().get(position, name).is_none()
+        })
+    }
+
+    /// Tells if Python uses the file `package.py` in place of the directory
+    /// `package` that contains the module `file`. A directory without
+    /// `__init__.py` comes after a module with its name.
+    fn is_behind_a_module(&self, file: &str) -> bool {
+        let is_package = file_name(file).starts_with("__init__.");
+        let place = directory(file);
+        let package = if is_package { directory(place) } else { place };
+        let exists = |path: String| self.by_path.contains_key(path.as_str());
+        !package.is_empty()
+            && ["py", "pyi"]
+                .iter()
+                .any(|end| exists(format!("{package}.{end}")))
+            && !["py", "pyi"]
+                .iter()
+                .any(|end| exists(format!("{package}/__init__.{end}")))
+    }
+
+    fn python(&self, binding: &ImportBinding) -> ImportTarget {
+        let not_found = if binding.module_path.starts_with('.') {
             ImportTarget::Unresolved
+        } else {
+            ImportTarget::External
+        };
+        let Some((base, mut segments)) = self.python_path(binding) else {
+            return ImportTarget::Unresolved;
         };
         // `from package import name` refers to the module `package.name` if that module exists.
         let from_import = matches!(binding.kind, ImportKind::Named);
         if let (true, Some(name)) = (from_import, binding.imported_name.as_deref()) {
+            let of_package = !segments.is_empty();
             segments.push(name);
-            let submodule = self.python_module(base.as_deref(), &segments);
+            let mut submodule = self.python_module(base.as_deref(), &segments);
+            submodule.retain(|file| !(of_package && self.is_behind_a_module(file)));
             if !submodule.is_empty() {
                 return target_of(submodule, not_found);
             }
@@ -831,9 +1130,16 @@ impl Repository<'_> {
         }
         // A directory without `__init__.py` is a namespace package. Python
         // uses it only when no regular module or package of the name is on
-        // the search path, and the modules outside the repository are not known.
+        // the search path. The standard library is always on the search path,
+        // and the other modules outside the repository are not known. A
+        // package of the repository with the name of a standard module can
+        // come before it on the search path.
         let files: Vec<String> = directories.into_iter().flatten().collect();
-        if files.is_empty() {
+        let is_standard = || {
+            PYTHON_STANDARD_MODULES.binary_search(&segments[0]).is_ok()
+                && self.python_module(None, &segments[..1]).is_empty()
+        };
+        if files.is_empty() || is_standard() {
             not_found
         } else {
             ImportTarget::Ambiguous(files)
@@ -1448,7 +1754,7 @@ fn go_package_names(files: &mut [FileSymbols]) {
 pub fn resolve_imports(files: &mut [FileSymbols], manifests: &Manifests) {
     // The results of each binding, and the files whose symbol tables keep
     // only their own names.
-    type Results = (Vec<Vec<(ImportTarget, Option<String>)>>, Vec<usize>);
+    type Results = (Vec<Vec<(ImportTarget, Option<String>, bool)>>, Vec<usize>);
     let resolve = |files: &[FileSymbols], symbols: bool| -> Results {
         let repository = Repository::new(files, manifests);
         let results = files
@@ -1458,17 +1764,19 @@ pub fn resolve_imports(files: &mut [FileSymbols], manifests: &Manifests) {
                     .iter()
                     .map(|binding| {
                         if !symbols {
-                            return (repository.resolve(binding, file.language), None);
+                            return (repository.resolve(binding, file.language), None, false);
                         }
                         let named =
                             matches!(binding.kind, ImportKind::Named | ImportKind::ReExportNamed);
+                        let module = file.language == Language::Python
+                            && repository.is_python_submodule(binding);
                         let symbol = match (&binding.target_file, &binding.imported_name) {
-                            (ImportTarget::Resolved(target), Some(name)) if named => {
+                            (ImportTarget::Resolved(target), Some(name)) if named && !module => {
                                 repository.symbol_of(target, name)
                             }
                             _ => None,
                         };
-                        (binding.target_file.clone(), symbol)
+                        (binding.target_file.clone(), symbol, module)
                     })
                     .collect()
             })
@@ -1489,7 +1797,10 @@ pub fn resolve_imports(files: &mut [FileSymbols], manifests: &Manifests) {
                     .references
                     .iter()
                     .filter(|_| file.language == Language::Rust)
-                    .filter_map(|reference| reference.qualifier.as_deref())
+                    .zip(&file.reference_facts)
+                    .filter_map(|(reference, facts)| {
+                        facts.path.as_deref().or(reference.qualifier.as_deref())
+                    })
                     .chain(
                         file.value_sites
                             .qualifiers()
@@ -1501,6 +1812,16 @@ pub fn resolve_imports(files: &mut [FileSymbols], manifests: &Manifests) {
                         [Some(qualifier), module]
                     })
                     .flatten()
+                    // An import can name a module or an item of a module.
+                    .chain(
+                        file.imports
+                            .iter()
+                            .filter(|binding| {
+                                file.language == Language::Rust
+                                    && binding.kind != ImportKind::ModuleDeclaration
+                            })
+                            .map(|binding| binding.module_path.as_str()),
+                    )
                     .collect();
                 // A declared type can have a path, as `shapes::Circle` has.
                 if file.language == Language::Rust {
@@ -1548,9 +1869,10 @@ pub fn resolve_imports(files: &mut [FileSymbols], manifests: &Manifests) {
             files[position].barrel_not_resolved = true;
         }
         for (file, results) in files.iter_mut().zip(results) {
-            for (binding, (target, symbol)) in file.imports.iter_mut().zip(results) {
+            for (binding, (target, symbol, module)) in file.imports.iter_mut().zip(results) {
                 binding.target_file = target;
                 binding.target_symbol = symbol;
+                binding.names_module = module;
             }
         }
     }
@@ -1765,6 +2087,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_python_standard_modules_are_sorted_and_unique() {
+        assert!(PYTHON_STANDARD_MODULES
+            .windows(2)
+            .all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
     fn test_go_module_path() {
         assert_eq!(
             go_module_path("// c\nmodule example.com/shop\n\ngo 1.21\n").as_deref(),
@@ -1829,7 +2158,7 @@ mod tests {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_imports_of_a_module_of_many_roots_resolve_in_linear_time() {
-        crate::index::timing::assert_scales_linearly("roots", 2_000, |size| {
+        crate::index::timing::assert_scales_linearly("roots", 16_000, |size| {
             imports_of_a_module_of_many_roots_resolve_at(size, size)
         });
     }
@@ -2470,7 +2799,7 @@ mod typescript_timing_tests {
     fn timing_branching_extends_with_a_cycle_resolves_in_linear_time() {
         assert_scales_linearly(
             "branching extends",
-            1_000,
+            32_000,
             branching_extends_with_a_cycle_at,
         );
     }
@@ -2483,7 +2812,7 @@ mod typescript_timing_tests {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_chain_of_extends_resolves_in_linear_time() {
-        assert_scales_linearly("chain of extends", 500, chain_of_extends_at);
+        assert_scales_linearly("chain of extends", 8_000, chain_of_extends_at);
     }
 
     #[test]
@@ -2494,7 +2823,7 @@ mod typescript_timing_tests {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_many_path_patterns_resolve_in_linear_time() {
-        assert_scales_linearly("path patterns", 2_000, path_patterns_at);
+        assert_scales_linearly("path patterns", 8_000, path_patterns_at);
     }
 
     #[test]
@@ -2505,7 +2834,7 @@ mod typescript_timing_tests {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_export_patterns_resolve_in_linear_time() {
-        assert_scales_linearly("export patterns", 2_000, export_patterns_at);
+        assert_scales_linearly("export patterns", 4_000, export_patterns_at);
     }
 
     #[test]
@@ -2516,6 +2845,6 @@ mod typescript_timing_tests {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_patterns_with_one_prefix_resolve_in_linear_time() {
-        assert_scales_linearly("patterns with one prefix", 1_000, same_prefix_patterns_at);
+        assert_scales_linearly("patterns with one prefix", 4_000, same_prefix_patterns_at);
     }
 }

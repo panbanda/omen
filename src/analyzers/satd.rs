@@ -2,14 +2,18 @@
 //!
 //! Finds TODO, FIXME, HACK, and other debt markers in comments. omen:ignore
 
+use std::ops::Range;
+use std::path::Path;
 use std::time::Instant;
 
 use rayon::prelude::*;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use tree_sitter::Node;
 
 use crate::core::{AnalysisContext, Analyzer as AnalyzerTrait, Language, Result, SourceFile};
-use crate::parser::queries::satd;
+use crate::parser::queries::{get_comment_node_types, satd};
+use crate::parser::{walk_preorder, ParseResult, Parser, Walk};
 
 /// SATD analyzer.
 pub struct Analyzer {
@@ -54,53 +58,395 @@ impl Analyzer {
 
     /// Analyze a single file for SATD.
     pub fn analyze_file(&self, file: &SourceFile) -> Vec<SatdItem> {
-        let content = file.content_str();
-        let mut items = Vec::new();
+        Parser::new()
+            .parse_source(file)
+            .map(|parsed| self.analyze_tree(file, &parsed))
+            .unwrap_or_default()
+    }
 
-        for (line_num, line) in content.lines().enumerate() {
-            // Check if line is a comment
-            if !is_comment_line(line) {
+    fn analyze_tree(&self, file: &SourceFile, parsed: &ParseResult) -> Vec<SatdItem> {
+        let lines: Vec<&[u8]> = parsed.source.split(|byte| *byte == b'\n').collect();
+        let mut items: Vec<SatdItem> = Vec::new();
+        for comment in comment_lines(parsed) {
+            // One item for each line, also when the line has two comments.
+            if items.last().is_some_and(|item| item.line == comment.line) {
                 continue;
             }
-
-            // Skip lines with omen:ignore directive
-            if has_ignore_directive(line) {
+            let whole_line = lines.get(comment.line as usize - 1).copied();
+            if has_ignore_directive(&String::from_utf8_lossy(whole_line.unwrap_or_default())) {
                 continue;
             }
-
-            for (category, regex, weight) in &self.patterns {
-                if let Some(mat) = regex.find(line) {
-                    let marker = mat.as_str().to_uppercase();
-
-                    // A marker of the configuration is always debt. The tag rule
-                    // of a built-in security marker does not apply to it.
-                    let tag_rule =
-                        category != "custom" && satd::SECURITY.contains(&marker.as_str());
-                    let valid = if tag_rule {
-                        is_tag_at_comment_start(line, &mat, file.language)
-                    } else {
-                        is_valid_satd_marker(line, mat.start(), &marker)
-                    };
-                    if !valid {
-                        continue;
-                    }
-
-                    items.push(SatdItem {
-                        file: file.path.to_string_lossy().to_string(),
-                        line: line_num as u32 + 1,
-                        category: category.clone(),
-                        severity: severity_from_weight(*weight),
-                        marker,
-                        text: line.trim().chars().take(200).collect(),
-                        weight: *weight,
-                    });
-                    break; // One category per line
-                }
-            }
+            items.extend(self.item_of(file, &comment));
         }
-
         items
     }
+
+    /// The item of the first category that has a marker in the text.
+    fn item_of(&self, file: &SourceFile, comment: &CommentLine) -> Option<SatdItem> {
+        self.patterns.iter().find_map(|(category, regex, weight)| {
+            let mat = regex
+                .find_iter(&comment.text)
+                .find(|mat| category != "documentation" || !is_directive(&comment.text, mat))?;
+            let marker = mat.as_str().to_uppercase();
+
+            // A marker of the configuration is always debt. The tag rule
+            // of a built-in security marker does not apply to it.
+            let tag_rule = category != "custom" && satd::SECURITY.contains(&marker.as_str());
+            let valid = if tag_rule {
+                is_tag_at_comment_start(comment, &mat, file.language)
+            } else {
+                is_valid_satd_marker(&comment.text, mat.start(), &marker)
+            };
+            valid.then(|| SatdItem {
+                file: file.path.to_string_lossy().to_string(),
+                line: comment.line,
+                category: category.clone(),
+                severity: severity_from_weight(*weight),
+                marker,
+                text: comment.text.chars().take(200).collect(),
+                weight: *weight,
+            })
+        })
+    }
+}
+
+/// Whether the marker is between two colons, as in the RDoc directive
+/// `:nodoc:` and in the Sphinx role `:doc:`. These hide or link the
+/// documentation, and they are not debt.
+fn is_directive(text: &str, found: &regex::Match<'_>) -> bool {
+    text[..found.start()].ends_with(':') && text[found.end()..].starts_with(':')
+}
+
+/// The part of a comment that is on one line.
+struct CommentLine {
+    /// The line in the file. Lines start at 1.
+    line: u32,
+    /// The text without the spaces around it.
+    text: String,
+    /// The comment starts on this line, so the text starts with a delimiter.
+    first: bool,
+}
+
+/// The number of times that omen parses the rest of a Bash file again. It
+/// keeps the time linear in the size of the file.
+const MAX_RESTARTS: usize = 32;
+
+/// The lines of each comment, in the order of the source. The syntax tree
+/// gives the comments, so the text of a string is not a comment.
+fn comment_lines(parsed: &ParseResult) -> Vec<CommentLine> {
+    let mut scan = CommentScan {
+        language: parsed.language,
+        restarts: MAX_RESTARTS,
+        lines: Vec::new(),
+    };
+    let mut source = parsed.source.as_slice();
+    let mut row = 0;
+    let mut restart = scan.read(parsed.root_node(), source, row);
+    while let Some(start) = restart {
+        row += line_breaks(&source[..start]);
+        source = &source[start..];
+        let Ok(rest) = Parser::new().parse(source, parsed.language, Path::new("")) else {
+            break;
+        };
+        restart = scan.read(rest.root_node(), source, row);
+    }
+    // Only the comments of an error are not in the order of the source.
+    scan.lines.sort_by_key(|line| line.line);
+    scan.lines
+}
+
+struct CommentScan {
+    language: Language,
+    /// The restarts that remain. See `MAX_RESTARTS`.
+    restarts: usize,
+    lines: Vec<CommentLine>,
+}
+
+impl CommentScan {
+    /// Adds the comments of the tree of `source`, which starts on `first_row`
+    /// of the file. Rows start at 0.
+    ///
+    /// After an error, the Bash grammar can read a quotation mark as no part
+    /// of a string, as in the pattern `--lts=*' '*)` of a `case`. It then
+    /// reads the code after it as a string, or as one token to the end of the
+    /// file. The result is the start of the next line, from which the caller
+    /// must parse the text again.
+    fn read(&mut self, root: Node<'_>, source: &[u8], first_row: usize) -> Option<usize> {
+        let language = self.language;
+        let kinds = get_comment_node_types(language);
+        // The code that the grammar did not parse, and the text in it that a
+        // node identifies: a comment, a string, or a heredoc.
+        let mut errors: Vec<Range<usize>> = Vec::new();
+        let mut identified: Vec<Range<usize>> = Vec::new();
+        // The end of the tokens before the node, for Bash.
+        let mut read_to = 0;
+        let mut restart = None;
+        let can_restart = language == Language::Bash && root.has_error();
+        walk_preorder(root, |node| {
+            let kind = node.kind();
+            let bytes = node.byte_range();
+            let text = &source[bytes.clone()];
+            let row = first_row + node.start_position().row;
+            let in_error = errors.last().is_some_and(|error| bytes.start < error.end);
+            if can_restart && self.restarts > 0 {
+                let skipped = source.get(read_to..bytes.start).unwrap_or_default();
+                let is_token = node.child_count() == 0;
+                // The marks of a string are before `read_to`.
+                let is_new = is_token && bytes.start >= read_to && !is_text_kind(kind);
+                let lost_quote = skipped.iter().any(|byte| b"'\"".contains(byte))
+                    || (is_new && has_open_quote(text));
+                let one_token = node.is_error() && is_token;
+                let unread = match (lost_quote, one_token) {
+                    (true, _) => &source[bytes.start..],
+                    (false, true) => text,
+                    (false, false) => &[],
+                };
+                if let Some(end) = unread.iter().position(|byte| *byte == b'\n') {
+                    self.restarts -= 1;
+                    restart = Some(bytes.start + end + 1);
+                    return Walk::Stop;
+                }
+                let is_read = is_token || is_text_kind(kind);
+                read_to = read_to.max(if is_read { bytes.end } else { bytes.start });
+            }
+            if node.is_error() {
+                if !in_error {
+                    errors.push(bytes);
+                }
+                return Walk::Children;
+            }
+            let mut is_text = true;
+            if kinds.contains(&kind) || is_string_statement(&node, language) {
+                // Each `///` line of C# is a comment, and one node has all of them.
+                self.push(row, text, kind == "documentation_comment");
+            } else if kind == "preproc_arg" {
+                // The text of a C macro contains the `//` comment after it.
+                if let Some(start) = line_comment_start(text) {
+                    self.push(row + line_breaks(&text[..start]), &text[start..], false);
+                }
+            } else if kind == "preproc_else" && language == Language::CSharp {
+                // The `#elif` and `#else` branches of C# are one node without children.
+                let (mut row, mut read) = (row, 0);
+                for comment in comments_of_skipped_text(text) {
+                    row += line_breaks(&text[read..comment.start]);
+                    read = comment.start;
+                    self.push(row, &text[comment], false);
+                }
+            } else {
+                is_text = false;
+            }
+            if in_error && (is_text || is_text_kind(kind)) {
+                identified.push(bytes);
+            }
+            if is_text {
+                Walk::SkipChildren
+            } else {
+                Walk::Children
+            }
+        });
+        if !errors.is_empty() {
+            let source = &source[..restart.unwrap_or(source.len())];
+            self.read_errors(source, first_row, &errors, &identified);
+        }
+        restart
+    }
+
+    /// Adds the lines of one comment that starts on the row.
+    fn push(&mut self, row: usize, text: &[u8], each_line_starts: bool) {
+        let text = String::from_utf8_lossy(text);
+        let lines = text.lines().enumerate().map(|(offset, line)| CommentLine {
+            line: (row + offset) as u32 + 1,
+            text: line.trim().to_string(),
+            first: offset == 0 || each_line_starts,
+        });
+        self.lines.extend(lines);
+    }
+
+    /// Adds the comments in the code that the grammar did not parse and that
+    /// have no node.
+    ///
+    /// Such code has no reliable tokens. Thus only a line whose first text is
+    /// the delimiter of a comment is a comment: the `--` of `--skip-packages)`
+    /// and a `#` in the middle of a line are not. `errors` and `identified`
+    /// are in the order of the source, so one pass over the lines is
+    /// sufficient.
+    fn read_errors(
+        &mut self,
+        source: &[u8],
+        first_row: usize,
+        errors: &[Range<usize>],
+        identified: &[Range<usize>],
+    ) {
+        let mut errors = errors.iter().peekable();
+        let mut identified = identified.iter().peekable();
+        let mut identified_end = 0;
+        let mut line_start = 0;
+        for (row, line) in source.split(|byte| *byte == b'\n').enumerate() {
+            let text = line.trim_ascii_start();
+            let start = line_start + line.len() - text.len();
+            line_start += line.len() + 1;
+            while errors.next_if(|error| error.end <= start).is_some() {}
+            while let Some(range) = identified.next_if(|range| range.start <= start) {
+                identified_end = identified_end.max(range.end);
+            }
+            let in_error = errors.peek().is_some_and(|error| error.start <= start);
+            if in_error && identified_end <= start && starts_comment(text, self.language) {
+                self.push(first_row + row, text, false);
+            }
+        }
+    }
+}
+
+/// Whether a quotation mark in the Bash text has no closing mark.
+fn has_open_quote(text: &[u8]) -> bool {
+    let mut open = None;
+    let mut position = 0;
+    while position < text.len() {
+        match (open, text[position]) {
+            // In single quotation marks, a backslash is text.
+            (None | Some(b'"'), b'\\') => position += 1,
+            (Some(quote), byte) if byte == quote => open = None,
+            (None, byte @ (b'"' | b'\'')) => open = Some(byte),
+            _ => {}
+        }
+        position += 1;
+    }
+    open.is_some()
+}
+
+fn line_breaks(text: &[u8]) -> usize {
+    text.iter().filter(|byte| **byte == b'\n').count()
+}
+
+/// Whether the node has text and not code: a comment, a string, a heredoc, or
+/// the text of a template.
+fn is_text_kind(kind: &str) -> bool {
+    ["comment", "string", "heredoc", "nowdoc", "text"]
+        .iter()
+        .any(|part| kind.contains(part))
+}
+
+/// Whether the text starts with a delimiter of a comment in the language.
+fn starts_comment(text: &[u8], language: Language) -> bool {
+    let slashes = text.starts_with(b"//") || text.starts_with(b"/*");
+    match language {
+        Language::Python | Language::Ruby | Language::Bash => text.starts_with(b"#"),
+        // `#[` starts an attribute.
+        Language::Php => slashes || (text.starts_with(b"#") && !text.starts_with(b"#[")),
+        Language::Go
+        | Language::Rust
+        | Language::TypeScript
+        | Language::JavaScript
+        | Language::Tsx
+        | Language::Jsx
+        | Language::Java
+        | Language::C
+        | Language::Cpp
+        | Language::CSharp => slashes,
+    }
+}
+
+/// The comments in C# text that the grammar does not parse. A `//` in a
+/// string or in a character is not a comment.
+fn comments_of_skipped_text(text: &[u8]) -> Vec<Range<usize>> {
+    let line_end = |from: usize| {
+        let length = text[from..].iter().position(|byte| *byte == b'\n');
+        length.map_or(text.len(), |length| from + length)
+    };
+    let mut comments = Vec::new();
+    let mut position = 0;
+    while position < text.len() {
+        let rest = &text[position..];
+        position = if rest.starts_with(b"//") {
+            let end = line_end(position);
+            comments.push(position..end);
+            end
+        } else if rest.starts_with(b"/*") {
+            let close = rest[2..].windows(2).position(|pair| pair == b"*/");
+            let end = close.map_or(text.len(), |close| position + close + 4);
+            comments.push(position..end);
+            end
+        } else if rest[0] == b'"' || rest[0] == b'\'' {
+            let verbatim = text[..position]
+                .iter()
+                .rev()
+                .take_while(|byte| matches!(byte, b'@' | b'$'))
+                .any(|byte| *byte == b'@');
+            // A literal without an end is text, such as the apostrophe in
+            // the title of a `#region`. It has no effect on the next line.
+            literal_length(rest, verbatim)
+                .map_or_else(|| line_end(position), |length| position + length)
+        } else {
+            position + 1
+        };
+    }
+    comments
+}
+
+/// The length of the C# string or character at the start of the text.
+fn literal_length(text: &[u8], verbatim: bool) -> Option<usize> {
+    let quote = text[0];
+    let quotes = text.iter().take_while(|byte| **byte == b'"').count();
+    let mut position = 1;
+    if verbatim {
+        // Two quotation marks are one mark in the string.
+        while position < text.len() {
+            let pair = text.get(position + 1) == Some(&b'"');
+            match text[position] {
+                b'"' if pair => position += 2,
+                b'"' => return Some(position + 1),
+                _ => position += 1,
+            }
+        }
+        return None;
+    }
+    if quotes >= 3 {
+        // A raw string ends at the same number of quotation marks.
+        position = quotes;
+        while position < text.len() {
+            let run = text[position..].iter().take_while(|byte| **byte == b'"');
+            match run.count() {
+                0 => position += 1,
+                run if run >= quotes => return Some(position + run),
+                run => position += run,
+            }
+        }
+        return None;
+    }
+    while position < text.len() && text[position] != b'\n' {
+        match text[position] {
+            b'\\' => position += 2,
+            byte if byte == quote => return Some(position + 1),
+            _ => position += 1,
+        }
+    }
+    None
+}
+
+/// A Python statement that is only a string: a docstring, or a string that
+/// the source uses as a comment. The string has no effect.
+fn is_string_statement(node: &Node<'_>, language: Language) -> bool {
+    language == Language::Python
+        && node.kind() == "expression_statement"
+        && node.child_count() == 1
+        && node.child(0).is_some_and(|child| child.kind() == "string")
+}
+
+/// The first `//` in the text of a C macro that is not in a literal.
+fn line_comment_start(text: &[u8]) -> Option<usize> {
+    let mut quote = None;
+    let mut position = 0;
+    while position < text.len() {
+        match (quote, text[position]) {
+            (Some(_), b'\\') => position += 1,
+            (Some(open), byte) if byte == open => quote = None,
+            (None, byte @ (b'"' | b'\'')) => quote = Some(byte),
+            (None, b'/') if text.get(position + 1) == Some(&b'/') => return Some(position),
+            _ => {}
+        }
+        position += 1;
+    }
+    None
 }
 
 /// Markers that are commonly false positives when not at the start of a comment.
@@ -155,30 +501,40 @@ fn is_valid_satd_marker(line: &str, match_start: usize, marker: &str) -> bool {
     false
 }
 
-/// The prefixes that start a comment line in the language, longest first.
+/// The delimiters that start a comment in the language, longest first.
 fn comment_prefixes(lang: Language) -> &'static [&'static str] {
     match lang {
         Language::Python => &["'''", "\"\"\"", "#"],
-        Language::Ruby | Language::Bash => &["#"],
-        Language::Php => &["/**", "//", "/*", "#", "*"],
-        Language::Rust => &["///", "//!", "//", "/**", "/*!", "/*", "*"],
-        _ => &["///", "//", "/**", "/*", "*"],
+        Language::Ruby => &["=begin", "#"],
+        Language::Bash => &["#"],
+        Language::Php => &["/**", "//", "/*", "#"],
+        Language::Rust => &["///", "//!", "//", "/**", "/*!", "/*"],
+        _ => &["///", "//", "/**", "/*"],
     }
 }
 
 /// Whether the marker is a tag at the start of the comment text: `XXX:`,
 /// `UNSAFE(name)`, or an uppercase `XXX` alone. omen:ignore
-fn is_tag_at_comment_start(line: &str, found: &regex::Match<'_>, lang: Language) -> bool {
-    let trimmed = line.trim_start();
-    let Some(prefix) = comment_prefixes(lang)
-        .iter()
-        .find(|prefix| trimmed.starts_with(*prefix))
-    else {
-        return false;
+fn is_tag_at_comment_start(
+    comment: &CommentLine,
+    found: &regex::Match<'_>,
+    lang: Language,
+) -> bool {
+    let line = comment.text.as_str();
+    let text = if comment.first {
+        let Some(text) = comment_prefixes(lang)
+            .iter()
+            .find_map(|prefix| line.strip_prefix(prefix))
+        else {
+            return false;
+        };
+        text
+    } else {
+        // A line in a block comment can start with `*`.
+        line.strip_prefix('*').unwrap_or(line)
     };
-    let text = trimmed[prefix.len()..].trim_start();
-    let text_start = line.len() - text.len();
-    if found.start() != text_start {
+    let text = text.trim_start();
+    if found.start() != line.len() - text.len() {
         return false;
     }
     // The match span, not the uppercase marker: `\u{17f}` (long s) is two
@@ -218,7 +574,13 @@ impl AnalyzerTrait for Analyzer {
             })
             .map(|file| {
                 let loc = file.lines_of_code();
-                let file_items = self.analyze_file(&file);
+                let file_items = match Parser::new().parse_source(&file) {
+                    Ok(parsed) => {
+                        ctx.note_tree(&file.path, &parsed);
+                        self.analyze_tree(&file, &parsed)
+                    }
+                    Err(_) => Vec::new(),
+                };
                 (file_items, loc)
             })
             .reduce(
@@ -324,6 +686,16 @@ pub struct AnalysisSummary {
 }
 
 impl Severity {
+    /// The name of the severity in the output.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Critical => "critical",
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+        }
+    }
+
     /// The place of the severity in a list: 0 is the most severe.
     fn rank(self) -> u8 {
         match self {
@@ -345,19 +717,6 @@ fn rank_items(items: &mut [SatdItem]) {
             .then_with(|| left.file.cmp(&right.file))
             .then_with(|| left.line.cmp(&right.line))
     });
-}
-
-/// Check if a line is a comment.
-fn is_comment_line(line: &str) -> bool {
-    let trimmed = line.trim();
-    trimmed.starts_with("//")
-        || trimmed.starts_with('#')
-        || trimmed.starts_with("/*")
-        || trimmed.starts_with('*')
-        || trimmed.starts_with("'''")
-        || trimmed.starts_with("\"\"\"")
-        || trimmed.starts_with("--")
-        || trimmed.starts_with(';')
 }
 
 /// Convert weight to severity level.
@@ -502,11 +861,11 @@ mod tests {
             (Language::Python, "# XXX fix the lock order"),
             (Language::Ruby, "# UNSAFE: no escape of the name"),
             (Language::Bash, "# VULN: the argument is not quoted"),
-            (Language::Php, "# XXX(jo): the buffer can overflow"),
+            (Language::Php, "<?php # XXX(jo): the buffer can overflow"),
             (Language::Java, "/* VULN: the input is not escaped */"),
             (
                 Language::Java,
-                " * INSECURE: the token goes over plain HTTP",
+                "/*\n * INSECURE: the token goes over plain HTTP\n */",
             ),
             (Language::Rust, "/// XXX: check the bounds"),
             (Language::Rust, "//! UNSAFE(review): raw pointer"),
@@ -530,7 +889,7 @@ mod tests {
             (Language::Go, "// findLdapSecurityProtocolByName finds security protocol by its name ignoring case."),
             (Language::Python, "# ignore update to refs/pull/xxx/head, so we don't need to output any information"),
             (Language::Go, "/* keep the old \"octicon-xxx\" class name */"),
-            (Language::Java, " * Security settings"),
+            (Language::Java, "/*\n * Security settings\n */"),
             (Language::JavaScript, "// 'unsafe-inline' is needed by inline script"),
             (Language::Go, "// Xxx returns the value"),
             (Language::Rust, "/// The security facts of the first resolved symbol."),
@@ -545,6 +904,305 @@ mod tests {
             .filter(|(lang, line)| !security_items(*lang, line).is_empty())
             .collect();
         assert!(found.is_empty(), "{found:?}");
+    }
+
+    fn found_lines(path: &str, code: &str) -> Vec<(u32, String, String)> {
+        let language = Language::detect(std::path::Path::new(path)).unwrap();
+        Analyzer::new()
+            .analyze_file(&SourceFile::from_content(
+                path,
+                language,
+                code.as_bytes().to_vec(),
+            ))
+            .into_iter()
+            .map(|item| (item.line, item.marker, item.text))
+            .collect()
+    }
+
+    /// The syntax tree gives the comments: a comment after code, each line of
+    /// a block comment, and no text of a string, of a directive, or of code.
+    #[test]
+    fn test_comments_come_from_the_syntax_in_each_language() {
+        let c = "/*\n  text\n  TODO: body\n*/\nint f(int *p) {\n  int HACK = 1; // TODO: after\n  int y = 3; /* FIXME: block */\n  *p = HACK;\n  char *s = \"// BUG in a string\";\n  return y;\n}\n";
+        let class = "class A {\n  /*\n    TODO: body\n  */\n  int x = 1; // TODO: after\n  String s = \"// BUG in a string\";\n}\n";
+        let script = "/*\n  TODO: body\n*/\nfoo(); // TODO: after\nconst s = `\n# BUG in a string\n// FIXME in a string\n`;\n";
+        let hash = "x = 1 # TODO: after\ny = \"\n# BUG in a string\n\"\n";
+        type Case<'a> = (&'a str, &'a str, &'a [(u32, &'a str)]);
+        let cases: &[Case<'_>] = &[
+            ("a.c", c, &[(3, "TODO"), (6, "TODO"), (7, "FIXME")]),
+            ("a.h", c, &[(3, "TODO"), (6, "TODO"), (7, "FIXME")]),
+            ("a.cpp", c, &[(3, "TODO"), (6, "TODO"), (7, "FIXME")]),
+            ("A.java", class, &[(3, "TODO"), (5, "TODO")]),
+            ("A.cs", class, &[(3, "TODO"), (5, "TODO")]),
+            ("a.js", script, &[(2, "TODO"), (4, "TODO")]),
+            ("a.jsx", script, &[(2, "TODO"), (4, "TODO")]),
+            ("a.ts", script, &[(2, "TODO"), (4, "TODO")]),
+            ("a.tsx", script, &[(2, "TODO"), (4, "TODO")]),
+            (
+                "a.go",
+                "package a\n\n/*\n  TODO: body\n*/\nvar x = 1 // TODO: after\nvar s = `\n// BUG in a string\n`\n",
+                &[(4, "TODO"), (6, "TODO")],
+            ),
+            (
+                "a.rs",
+                "/*\n  TODO: body\n*/\nconst X: u8 = 1; // TODO: after\nconst S: &str = \"\n// BUG in a string\n\";\nfn f() { println!(\n  \"a\", // FIXME: argument\n  1); }\n",
+                &[(2, "TODO"), (4, "TODO"), (9, "FIXME")],
+            ),
+            (
+                "a.php",
+                "TODO text\n<?php\n/*\n  TODO: body\n*/\n$x = 1; // TODO: after\n$y = 2; # FIXME: after\n$s = \"\n# BUG in a string\n\";\n",
+                &[(4, "TODO"), (6, "TODO"), (7, "FIXME")],
+            ),
+            (
+                "a.rb",
+                &format!("=begin\nTODO: body\n=end\n{hash}"),
+                &[(2, "TODO"), (4, "TODO")],
+            ),
+            (
+                "a.sh",
+                "x=1 # TODO: after\ncat <<EOF\n# BUG in a heredoc\nEOF\n",
+                &[(1, "TODO")],
+            ),
+            (
+                "a.py",
+                "\"\"\"Text.\n\nTODO: docstring\n\"\"\"\nx = 1  # TODO: after\ns = \"\"\"\n# BUG in a string\n\"\"\"\nd = {\"a\": 1}\nd[\"hack\"]\n",
+                &[(3, "TODO"), (5, "TODO")],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (path, code, expected) in cases {
+            let found = found_lines(path, code);
+            let short: Vec<(u32, &str)> = found
+                .iter()
+                .map(|(line, marker, _)| (*line, marker.as_str()))
+                .collect();
+            if short != *expected {
+                failures.push(format!("{path}: {found:?}, expected {expected:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn test_a_macro_line_is_debt_only_in_its_comment() {
+        let code = "#define HACK 1\n#define URL \"http://TODO\"\n#define LIMIT 10 // TODO: raise\n#define LONG 1 + \\\n  2 // FIXME: shorten\n#define SIZE 4 /* BUG: too small */\n";
+        for path in ["a.c", "a.cpp"] {
+            assert_eq!(
+                found_lines(path, code),
+                [
+                    (3, "TODO".to_string(), "// TODO: raise".to_string()),
+                    (5, "FIXME".to_string(), "// FIXME: shorten".to_string()),
+                    (6, "BUG".to_string(), "/* BUG: too small */".to_string()),
+                ],
+                "{path}"
+            );
+        }
+    }
+
+    /// The directive applies to the whole line, and a line with two comments
+    /// gives one item.
+    fn markers_of(path: &str, code: &str) -> Vec<(u32, String)> {
+        found_lines(path, code)
+            .into_iter()
+            .map(|(line, marker, _)| (line, marker))
+            .collect()
+    }
+
+    fn marked(expected: &[(u32, &str)]) -> Vec<(u32, String)> {
+        expected
+            .iter()
+            .map(|(line, marker)| (*line, marker.to_string()))
+            .collect()
+    }
+
+    /// The grammar gives one node for all the `///` lines before a declaration.
+    #[test]
+    fn test_each_line_of_a_csharp_documentation_comment_is_a_comment() {
+        let code = "/// TODO: one line\nclass A {\n  /// <summary>\n  /// TODO: handle null\n  /// XXX: check\n  /// </summary>\n  /// <remarks>HACK: x64 only</remarks>\n  void F() {} // FIXME: rename\n}\n";
+        assert_eq!(
+            markers_of("A.cs", code),
+            marked(&[
+                (1, "TODO"),
+                (4, "TODO"),
+                (5, "XXX"),
+                (7, "HACK"),
+                (8, "FIXME")
+            ])
+        );
+    }
+
+    /// The grammar gives one node without children for the branches after the
+    /// first branch of an `#if`.
+    #[test]
+    fn test_the_comments_of_each_csharp_preprocessor_branch_are_comments() {
+        let code = r##"class A {
+#if X // TODO: one
+  // TODO: two
+#elif Y // TODO: three
+  int a; // FIXME: four
+  string s = "http://x // TODO"; char c = '"'; // HACK: five
+  string p = @"C:\"; // BUG: six
+  string q = @"
+// TODO: text
+"; string r = """
+// TODO: text "" too
+""";
+  /* TODO: seven
+     XXX: eight */ int b; /* BUG: nine */
+#else
+  #region don't // TODO: a title
+  /// TODO: ten
+#endif
+  // TODO: last
+}
+"##;
+        assert_eq!(
+            markers_of("A.cs", code),
+            marked(&[
+                (2, "TODO"),
+                (3, "TODO"),
+                (4, "TODO"),
+                (5, "FIXME"),
+                (6, "HACK"),
+                (7, "BUG"),
+                (13, "TODO"),
+                (14, "XXX"),
+                (17, "TODO"),
+                (19, "TODO"),
+            ])
+        );
+        // C and C++ parse each branch.
+        for path in ["a.c", "a.cpp"] {
+            let code = "#if X\n// TODO: a\n#elif Y\n// TODO: b\n#else\n// TODO: c\n#endif\n";
+            assert_eq!(
+                markers_of(path, code),
+                marked(&[(2, "TODO"), (4, "TODO"), (6, "TODO")])
+            );
+        }
+    }
+
+    /// `:nodoc:` is a directive of RDoc and `:doc:` is a role of Sphinx.
+    #[test]
+    fn test_a_documentation_directive_is_not_debt() {
+        for (path, code) in [
+            ("a.rb", "class A # :nodoc:\n  def a; end # :nodoc:\nend\n"),
+            ("a.rb", "# :nodoc: all\nclass A; end\n"),
+            ("a.rb", "# :nodoc:\nclass A; end\n# :doc:\n"),
+            ("a.c", "static int f(void) /* :nodoc: */ { return 1; }\n"),
+            ("a.py", "\"\"\"See :doc:`guide`.\"\"\"\n"),
+        ] {
+            assert_eq!(markers_of(path, code), [], "{code}");
+        }
+        assert_eq!(
+            markers_of(
+                "a.rb",
+                "# NODOC write this\n# :nodoc: UNDOCUMENTED\n# :nodoc: TODO: x\n"
+            ),
+            marked(&[(1, "NODOC"), (2, "UNDOCUMENTED"), (3, "TODO")])
+        );
+    }
+
+    /// The grammar gives one error node for all the text after this pattern.
+    #[test]
+    fn test_comments_after_a_bash_pattern_that_does_not_parse() {
+        let code = "case \"$t\" in\n  --lts=*' '*) X=1 ;;\n  --skip-todo-packages) Y=1 ;;\nesac\n# TODO: one\necho \"a\n# TODO: text\n\"\ncat <<EOF\n# TODO: text\nEOF\nx=${y#TODO} # not first: TODO\nf() {\n  # FIXME: two\n  echo\n}\n";
+        assert_eq!(
+            markers_of("a.sh", code),
+            marked(&[(5, "TODO"), (12, "TODO"), (14, "FIXME")])
+        );
+        // The grammar does not parse `a=` before the `case`.
+        let code = "for arg do\n  [ \"$arg\" = -- ] && a=\n  case $a,$arg in\n  yes,-x) set -- \"$@\" \"$arg\" ;;\n  *) set -- \"$@\" \"$arg\" ;;\n  esac\ndone\n# TODO: one\necho \"a\"\n# TODO: two\n";
+        assert_eq!(
+            markers_of("a.sh", code),
+            marked(&[(8, "TODO"), (10, "TODO")])
+        );
+        // The quotation marks of two patterns are not one string, and after the
+        // last restart a line that starts with a comment still counts.
+        let case = "case \"$t\" in\n  --lts=*' '*) X=1 ;;\nesac\n# TODO: one\n";
+        for count in [2, MAX_RESTARTS, MAX_RESTARTS + 1] {
+            let expected: Vec<(u32, String)> = (1..=count as u32)
+                .map(|n| (n * 4, "TODO".to_string()))
+                .collect();
+            assert_eq!(markers_of("a.sh", &case.repeat(count)), expected);
+        }
+    }
+
+    #[test]
+    fn test_comments_near_an_error_are_found_one_time_in_each_language() {
+        for (path, broken) in [
+            ("a.go", "package a\nfunc ( {{ ]\n"),
+            ("a.rs", "fn ( {{ ]\n"),
+            ("a.py", "def (:: ]\n"),
+            ("a.ts", "function ( {{ ]\n"),
+            ("a.js", "function ( {{ ]\n"),
+            ("a.tsx", "function ( {{ ]\n"),
+            ("a.jsx", "function ( {{ ]\n"),
+            ("A.java", "class ( {{ ]\n"),
+            ("a.c", "int ( {{ ]\n"),
+            ("a.cpp", "int ( {{ ]\n"),
+            ("A.cs", "class ( {{ ]\n"),
+            ("a.rb", "def ( {{ ]\n"),
+            ("a.php", "<?php\nfunction ( {{ ]\n"),
+            ("a.sh", "if ; ]] fi ) {\n"),
+        ] {
+            let hash = [".py", ".rb", ".sh"].iter().any(|end| path.ends_with(end));
+            let mark = if hash { "#" } else { "//" };
+            let call = if path == "a.sh" {
+                "f \"TODO\""
+            } else {
+                "f(\"TODO\")"
+            };
+            let code = format!("{broken}{mark} TODO: one\n{call} {mark} FIXME: two\n");
+            let line = broken.lines().count() as u32 + 1;
+            assert_eq!(
+                markers_of(path, &code),
+                marked(&[(line, "TODO"), (line + 1, "FIXME")]),
+                "{path}"
+            );
+        }
+    }
+
+    /// The `#` of a PHP attribute and the `//` in the middle of a line that
+    /// does not parse start no comment.
+    #[test]
+    fn test_only_a_delimiter_at_the_start_of_the_line_is_a_comment_in_an_error() {
+        for (text, language, expected) in [
+            ("# TODO", Language::Php, true),
+            ("#[Todo]", Language::Php, false),
+            ("// TODO", Language::Php, true),
+            ("/* TODO", Language::Cpp, true),
+            ("# TODO", Language::Cpp, false),
+            ("// TODO", Language::Python, false),
+            ("--todo)", Language::Bash, false),
+        ] {
+            assert_eq!(
+                starts_comment(text.as_bytes(), language),
+                expected,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_one_item_for_each_line_with_comments() {
+        let code = "f(/* TODO: a */ 1); // FIXME: b\ng(\"omen:ignore\"); // TODO: c\n/* x */ h(); // TODO: d\r\n";
+        assert_eq!(
+            found_lines("a.js", code),
+            [
+                (1, "TODO".to_string(), "/* TODO: a */".to_string()),
+                (3, "TODO".to_string(), "// TODO: d".to_string()),
+            ]
+        );
+    }
+
+    /// A tag on its own line of a block comment is debt, with or without `*`.
+    #[test]
+    fn test_security_tag_in_the_body_of_a_block_comment() {
+        for body in ["INSECURE: plain HTTP", " * INSECURE: plain HTTP", "XXX"] {
+            let code = format!("/*\n{body}\n*/\n");
+            assert_eq!(found_lines("a.c", &code).len(), 1, "{body}");
+        }
+        assert!(found_lines("a.c", "/*\n  the INSECURE: mode\n*/\n").is_empty());
     }
 
     /// A marker of the configuration is always debt, also in the middle of a

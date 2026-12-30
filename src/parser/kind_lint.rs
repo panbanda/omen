@@ -4,7 +4,9 @@
 
 use std::collections::BTreeSet;
 
-use super::{get_function_node_types, get_tree_sitter_language, queries};
+use super::{
+    get_anonymous_function_node_types, get_function_node_types, get_tree_sitter_language, queries,
+};
 use crate::core::Language;
 use crate::index::extract::{self, language_spec, NameRule};
 use crate::index::members;
@@ -48,7 +50,7 @@ fn listed(language: Language) -> bool {
 
 /// Kinds that the grammars do not have, as `table/language/kind`. Remove an
 /// entry in the change that corrects the table. Do not add an entry.
-const KNOWN_UNKNOWN_KINDS: &[&str] = &["decision/Python/comprehension"];
+const KNOWN_UNKNOWN_KINDS: &[&str] = &[];
 
 /// The node kinds of the symbol extraction of the shared index.
 fn index_tables(language: Language) -> Vec<(&'static str, Vec<&'static str>)> {
@@ -65,8 +67,11 @@ fn index_tables(language: Language) -> Vec<(&'static str, Vec<&'static str>)> {
         ("index_import", spec.import_kinds()),
         ("index_import_hook", spec.import_hook_kinds()),
         ("index_module", spec.module_kinds()),
+        ("index_scoped_name", spec.scoped_name_kinds()),
+        ("index_conversion", spec.conversion_kinds()),
         ("index_call", spec.call_syntax().kinds()),
         ("index_call_hook", spec.call_hook_kinds()),
+        ("index_region", spec.region_kinds().kinds()),
         ("index_value", spec.value_syntax().kinds()),
         ("index_value_hook", spec.value_hook_kinds()),
         ("index_comment", spec.comment_kinds().to_vec()),
@@ -82,6 +87,10 @@ fn index_tables(language: Language) -> Vec<(&'static str, Vec<&'static str>)> {
 fn tables(language: Language) -> Vec<(&'static str, Vec<&'static str>)> {
     let mut tables = analyzer_tables(language);
     tables.extend(index_tables(language));
+    #[cfg(feature = "mutation")]
+    tables.extend(crate::analyzers::mutation::operators::node_kind_tables(
+        language,
+    ));
     tables
 }
 
@@ -117,7 +126,26 @@ fn analyzer_tables(language: Language) -> Vec<(&'static str, Vec<&'static str>)>
             "comment",
             queries::get_comment_node_types(language).to_vec(),
         ),
-        ("function", get_function_node_types(language)),
+        ("function", get_function_node_types(language).to_vec()),
+        (
+            "anonymous_function",
+            get_anonymous_function_node_types(language).to_vec(),
+        ),
+        (
+            "logical_expression",
+            queries::get_logical_expression_types(language).to_vec(),
+        ),
+        (
+            "constant",
+            queries::get_constant_node_types(language).to_vec(),
+        ),
+        (
+            "cpp_construct",
+            match language {
+                Language::Cpp => super::header::CPP_CONSTRUCTS.to_vec(),
+                _ => Vec::new(),
+            },
+        ),
     ]
 }
 

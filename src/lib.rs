@@ -42,5 +42,6 @@ pub mod score;
 pub mod semantic;
 pub mod symbol;
 pub mod task_context;
+pub mod test_coverage;
 
 pub use core::{AnalysisContext, AnalysisResult, Analyzer};

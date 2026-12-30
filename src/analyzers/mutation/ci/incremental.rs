@@ -32,52 +32,37 @@ impl IncrementalMutation {
         &self.base_ref
     }
 
-    /// Get files changed since the base reference using git diff.
+    /// Get the files that changed since the merge base of the base reference
+    /// and `HEAD`, from the working tree. A file that git does not track is a
+    /// changed file.
     ///
-    /// Returns absolute paths to changed files.
+    /// Returns absolute paths to the changed files in `repo_path`.
     pub fn get_changed_files(&self, repo_path: &Path) -> Result<Vec<PathBuf>> {
         if self.base_ref.starts_with('-') {
             return Err(Error::git("base reference must not start with '-'"));
         }
-        // Check if we're in a git repository
-        if !repo_path.join(".git").exists() && self.find_git_root(repo_path).is_none() {
+        if self.find_git_root(repo_path).is_none() {
             return Err(Error::git("Not a git repository"));
         }
+        let repository = crate::git::GitRepo::open(repo_path)?;
+        let merge_base = repository
+            .merge_base(&self.base_ref, "HEAD")
+            .map_err(|error| {
+                Error::git(format!(
+                    "No merge base of '{}' and HEAD: {error}. The reference must exist, and a shallow clone must have the history up to the merge base",
+                    self.base_ref
+                ))
+            })?;
 
-        let output = Command::new("git")
-            .args([
-                "diff",
-                "--name-only",
-                "--end-of-options",
-                &self.base_ref,
-                "--",
-            ])
-            .current_dir(repo_path)
-            .output()
-            .map_err(|e| Error::git(format!("Failed to run git diff: {}", e)))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            // Handle the case where base_ref doesn't exist
-            if stderr.contains("unknown revision") || stderr.contains("bad revision") {
-                return Err(Error::git(format!(
-                    "Unknown reference '{}': {}",
-                    self.base_ref, stderr
-                )));
-            }
-            return Err(Error::git(format!("git diff failed: {}", stderr)));
-        }
-
-        let files = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter(|line| !line.is_empty())
-            .map(|line| repo_path.join(line))
-            .collect();
-
-        Ok(files)
+        let changed = crate::git::changed_files(repo_path, &merge_base, None)?;
+        Ok(changed
+            .into_iter()
+            .map(|file| repo_path.join(file))
+            .collect())
     }
 
-    /// Filter mutants to only those in changed files.
+    /// Filter mutants to only those in changed files. A relative path of a
+    /// mutant is relative to `repo_path`.
     pub fn filter_to_changes(&self, mutants: Vec<Mutant>, repo_path: &Path) -> Result<Vec<Mutant>> {
         let changed_files: HashSet<PathBuf> = self
             .get_changed_files(repo_path)?
@@ -88,7 +73,8 @@ impl IncrementalMutation {
         let filtered = mutants
             .into_iter()
             .filter(|m| {
-                m.file_path
+                repo_path
+                    .join(&m.file_path)
                     .canonicalize()
                     .map(|p| changed_files.contains(&p))
                     .unwrap_or(false)
@@ -175,15 +161,9 @@ impl IncrementalMutation {
 
     /// Find the git root directory from a given path.
     fn find_git_root(&self, path: &Path) -> Option<PathBuf> {
-        let mut current = path.to_path_buf();
-        loop {
-            if current.join(".git").exists() {
-                return Some(current);
-            }
-            if !current.pop() {
-                return None;
-            }
-        }
+        crate::git::GitRepo::open(path)
+            .ok()
+            .map(|repo| repo.root().to_path_buf())
     }
 }
 
@@ -338,6 +318,22 @@ mod tests {
     }
 
     #[test]
+    fn test_filter_to_changes_in_a_subdirectory_keeps_the_changed_file() {
+        let temp = tempfile::tempdir().unwrap();
+        init_git_repo(temp.path());
+        let sub = temp.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let file = sub.join("caf\u{e9}.rs");
+        std::fs::write(&file, "fn a() {}").unwrap();
+        make_commit(temp.path(), "initial");
+        std::fs::write(&file, "fn a() { 1; }").unwrap();
+
+        let mutant = Mutant::new("1", file, "CRR", 1, 1, "1", "0", "desc", (0, 1));
+        let inc = IncrementalMutation::new("HEAD");
+        assert_eq!(inc.filter_to_changes(vec![mutant], &sub).unwrap().len(), 1);
+    }
+
+    #[test]
     fn test_get_changed_files_no_changes() {
         let temp = tempfile::tempdir().unwrap();
         init_git_repo(temp.path());
@@ -401,6 +397,65 @@ mod tests {
 
         assert_eq!(filtered.len(), 1);
         assert!(filtered[0].file_path.ends_with("changed.rs"));
+    }
+
+    #[test]
+    fn test_a_file_with_changes_in_a_subdirectory() {
+        let temp = tempfile::tempdir().unwrap();
+        init_git_repo(temp.path());
+        let project = temp.path().join("app");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("old.py"), "a = 1").unwrap();
+        make_commit(temp.path(), "initial");
+        StdCommand::new("git")
+            .args(["branch", "base"])
+            .current_dir(temp.path())
+            .output()
+            .unwrap();
+        std::fs::write(project.join("caf\u{e9}.py"), "a = 1").unwrap();
+        make_commit(temp.path(), "second");
+        std::fs::write(project.join("untracked.py"), "a = 1").unwrap();
+
+        // The paths of the mutants are relative to the project, and the
+        // working directory of the process is a different directory.
+        let mutants = ["old.py", "caf\u{e9}.py", "untracked.py"]
+            .map(|name| Mutant::new(name, name, "CRR", 1, 5, "1", "0", "", (4, 5)))
+            .to_vec();
+        let kept = IncrementalMutation::new("base")
+            .filter_to_changes(mutants, &project)
+            .unwrap();
+
+        let ids: Vec<_> = kept.iter().map(|mutant| mutant.id.as_str()).collect();
+        assert_eq!(ids, ["caf\u{e9}.py", "untracked.py"]);
+    }
+
+    /// A change on the base branch after the merge base is not a change of
+    /// this branch.
+    #[test]
+    fn test_a_change_of_the_base_branch_is_not_a_change() {
+        let temp = tempfile::tempdir().unwrap();
+        init_git_repo(temp.path());
+        std::fs::write(temp.path().join("a.py"), "a = 1").unwrap();
+        make_commit(temp.path(), "initial");
+        let git = |arguments: &[&str]| {
+            let status = StdCommand::new("git")
+                .args(arguments)
+                .current_dir(temp.path())
+                .status()
+                .unwrap();
+            assert!(status.success(), "{arguments:?}");
+        };
+        git(&["branch", "topic"]);
+        git(&["branch", "-M", "base"]);
+        std::fs::write(temp.path().join("a.py"), "a = 2").unwrap();
+        make_commit(temp.path(), "base only");
+        git(&["checkout", "-q", "topic"]);
+
+        let changed = IncrementalMutation::new("base")
+            .get_changed_files(temp.path())
+            .unwrap();
+
+        assert!(changed.is_empty(), "{changed:?}");
     }
 
     #[test]

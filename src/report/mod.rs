@@ -4,7 +4,9 @@
 
 pub mod generation;
 mod render;
+mod serve;
 mod types;
 
 pub use render::Renderer;
+pub use serve::serve;
 pub use types::*;

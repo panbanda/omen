@@ -320,6 +320,15 @@ fn test_flags_runs_successfully() {
 }
 
 #[test]
+fn test_flags_with_an_unknown_provider_fails() {
+    omen()
+        .args(["-p", fixtures_dir(), "flags", "--provider", "generic"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("\"generic\" does not exist"));
+}
+
+#[test]
 fn test_clones_runs_successfully() {
     omen()
         .args(["-p", fixtures_dir(), "-f", "json", "clones"])
@@ -733,8 +742,10 @@ fn assert_signal_restores_active_source_file(
             .unwrap()
             .success());
     }
+    // The run without a mutant passes. The marker tells that a mutant is in
+    // the file that the test command reads.
     let test_command = format!(
-        "{test_command_prefix}touch '{}' && sleep 2",
+        "if ! grep -q '{{ 1 }}' lib.rs; then {test_command_prefix}touch '{}' && sleep 2; fi",
         marker.display()
     );
     #[allow(deprecated)]
@@ -762,7 +773,9 @@ fn assert_signal_restores_active_source_file(
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert!(marker.exists(), "mutation test command did not start");
-    assert_ne!(std::fs::read_to_string(&source).unwrap(), original);
+    // The mutant is in a copy of the checkout.
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), original);
+    assert!(!mutation_trees(scratch.path()).is_empty());
 
     let target = if to_group {
         -(child.id() as i32)
@@ -774,6 +787,18 @@ fn assert_signal_restores_active_source_file(
 
     assert_eq!(status.code(), Some(expected_code));
     assert_eq!(std::fs::read_to_string(source).unwrap(), original);
+    assert_eq!(mutation_trees(scratch.path()), Vec::<String>::new());
+}
+
+/// The copies of a checkout that mutation runs left in a temporary directory.
+#[cfg(unix)]
+#[cfg(feature = "mutation")]
+fn mutation_trees(directory: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|name| name.starts_with("omen-mutation-tree-"))
+        .collect()
 }
 
 #[cfg(unix)]
@@ -1211,6 +1236,7 @@ fn test_score_records_git_components_skipped_outside_repository() {
     use omen::core::{AnalysisContext, Analyzer as _, FileSet};
 
     let temp = TempDir::new().unwrap();
+    std::fs::write(temp.path().join("a.py"), "value = 1\n").unwrap();
     let config = omen::config::Config::default();
     let files = FileSet::from_path(temp.path(), &config).unwrap();
     let ctx = AnalysisContext::new(&files, &config, Some(temp.path()));
@@ -1219,7 +1245,7 @@ fn test_score_records_git_components_skipped_outside_repository() {
         ownership: 1.0,
         defect: 1.0,
         complexity: 0.0,
-        satd: 0.0,
+        satd: 1.0,
         deadcode: 0.0,
         duplicates: 0.0,
         cohesion: 0.0,
@@ -1664,10 +1690,9 @@ fn test_score_default_gate_off_exits_zero_on_violation() {
 }
 
 #[cfg(feature = "mutation")]
-/// `--dry-run` only generates mutants (no test execution), so the mutation
-/// score is always 0.0 (0 killed / 0 scored) -- reliably below the default
-/// `--min-score` of 0.8. This lets the gate be exercised deterministically
-/// without running real tests.
+/// The test command `exit 0` kills no mutant, thus the mutation score is always
+/// 0.0 -- reliably below the default `--min-score` of 0.8. This lets the gate be
+/// exercised deterministically without running real tests.
 fn write_mutation_gate_fixture() -> TempDir {
     let temp = TempDir::new().unwrap();
     std::fs::write(
@@ -1696,7 +1721,8 @@ fn test_mutation_gate_error_exits_two_and_emits_report_before_failing() {
             "-f",
             "json",
             "mutation",
-            "--dry-run",
+            "--test-command",
+            "exit 0",
             "--gate",
             "error",
         ])
@@ -1713,7 +1739,7 @@ fn test_mutation_gate_error_exits_two_and_emits_report_before_failing() {
     );
     assert_eq!(
         parsed["summary"]["mutation_score"], 0.0,
-        "dry-run mutation score should be 0.0: {parsed:#?}"
+        "the score should be 0.0, because each mutant survives: {parsed:#?}"
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -1724,7 +1750,7 @@ fn test_mutation_gate_error_exits_two_and_emits_report_before_failing() {
 
 #[cfg(feature = "mutation")]
 #[test]
-fn test_mutation_gate_warn_exits_zero_on_dry_run() {
+fn test_mutation_gate_warn_exits_zero_on_a_low_score() {
     let temp = write_mutation_gate_fixture();
 
     omen()
@@ -1732,7 +1758,8 @@ fn test_mutation_gate_warn_exits_zero_on_dry_run() {
             "-p",
             temp.path().to_str().unwrap(),
             "mutation",
-            "--dry-run",
+            "--test-command",
+            "exit 0",
             "--gate",
             "warn",
         ])
@@ -2801,7 +2828,7 @@ fn test_mutation_runs_and_records_in_the_repository_from_another_directory() {
         .current_dir(elsewhere.path())
         .args(["-p", repository.path().to_str().unwrap(), "-f", "json"])
         .args(["mutation", "--record", "--test-command"])
-        .arg(format!("touch {marker}"))
+        .arg(format!("test -f src/lib.rs && touch {marker}"))
         .output()
         .expect("command runs");
     assert!(
@@ -2815,7 +2842,8 @@ fn test_mutation_runs_and_records_in_the_repository_from_another_directory() {
         parsed["summary"]["survived"].as_u64().unwrap() > 0,
         "{parsed:#?}"
     );
-    assert!(repository.path().join(marker).exists());
+    // The test command runs in a copy of the repository.
+    assert!(!repository.path().join(marker).exists());
     assert!(!elsewhere.path().join(marker).exists());
     let history =
         std::fs::read_to_string(repository.path().join(".omen/mutation-history.jsonl")).unwrap();
@@ -2850,6 +2878,7 @@ fn test_each_repository_command_gives_the_same_output_from_each_working_director
         &["complexity"],
         &["satd"],
         &["stubs"],
+        &["weak-tests"],
         &["deadcode"],
         &["churn"],
         &["clones"],
@@ -2992,7 +3021,7 @@ fn test_all_applies_top_to_each_section_as_the_single_command_does() {
     let all: serde_json::Value =
         serde_json::from_str(&all_output(&["-f", "json", "all", "--top", "1"])).unwrap();
     let sections = all["analyzers"].as_array().unwrap();
-    assert_eq!(sections.len(), 19, "`--top` must not remove a section");
+    assert_eq!(sections.len(), 20, "`--top` must not remove a section");
 
     for command in ["satd", "stubs", "complexity"] {
         let single: serde_json::Value =
@@ -3043,10 +3072,16 @@ const GATE_CASES: &[GateCase] = &[
         thresholds: "",
         source: "pub fn later() -> u32 { todo!() }\n",
     },
+    GateCase {
+        command: "weak_tests",
+        arguments: &["weak-tests"],
+        thresholds: "",
+        source: "#[test]\nfn nothing() {}\n",
+    },
     #[cfg(feature = "mutation")]
     GateCase {
         command: "mutation",
-        arguments: &["mutation", "--dry-run"],
+        arguments: &["mutation", "--test-command", "exit 0"],
         thresholds: "",
         source: "pub fn is_positive(x: i32) -> bool { x > 0 }\n",
     },
@@ -3262,6 +3297,7 @@ fn test_top_lists_the_same_items_in_json_and_markdown_for_each_command() {
         (&["complexity"], None),
         (&["satd"], None),
         (&["stubs"], None),
+        (&["weak-tests"], None),
         (&["deadcode"], None),
         (&["churn"], None),
         (&["clones"], None),
@@ -3742,4 +3778,182 @@ fn test_mutation_interrupt_at_the_end_of_a_test_command_exits_130() {
         original
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+}
+
+// ---------------------------------------------------------------------------
+// The language of a `.h` file
+// ---------------------------------------------------------------------------
+
+/// A C++ header that the C grammar cannot read.
+const CPP_HEADER: &str = r#"#include "base.h"
+
+namespace shop {
+
+template <typename T>
+class Cart : public Base {
+ public:
+  explicit Cart(int size) : size_(size) {}
+
+  // TODO: count the free items.
+  int total(const std::vector<T>& items) const {
+    int sum = 0;
+    for (const auto& item : items) {
+      if (item.price > 0 && size_ > 0) {
+        sum += item.price;
+      }
+    }
+    return sum;
+  }
+
+  void clear() { throw std::logic_error("not implemented"); }
+
+  bool beta() const { return getenv("FEATURE_BETA") != nullptr; }
+
+ private:
+  int size_;
+};
+
+}  // namespace shop
+"#;
+
+const C_HEADER: &str = r#"#ifndef AREA_H
+#define AREA_H
+
+struct shape { int side; };
+
+static inline int area(struct shape s) {
+  int class = s.side;
+  if (class > 0) { return class * class; }
+  return 0;
+}
+
+#endif
+"#;
+
+fn json_of(directory: &std::path::Path, arguments: &[&str]) -> String {
+    let output = omen()
+        .arg("-p")
+        .arg(directory)
+        .args(["-f", "json", "--compact"])
+        .args(arguments)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{arguments:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn test_each_analyzer_reads_a_cpp_header_with_the_extension_h_as_cpp() {
+    let project = |header: &str| {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join(header), CPP_HEADER).unwrap();
+        (temp, root)
+    };
+    let (_h, h) = project("cart.h");
+    let (_hpp, hpp) = project("cart.hpp");
+    let commands: &[&[&str]] = &[
+        &["complexity"],
+        &["cohesion"],
+        &["deadcode"],
+        &["stubs"],
+        &["weak-tests"],
+        &["satd"],
+        &["tdg"],
+        &["repomap"],
+        &["graph"],
+        &["smells"],
+        &["flags"],
+        &["clones"],
+        &["outline"],
+        &["symbol", "total"],
+        &["context"],
+        &["security", "sinks"],
+    ];
+    for command in commands {
+        let expected = json_of(&hpp, command).replace("cart.hpp", "cart.h");
+        let mut expected: serde_json::Value = serde_json::from_str(&expected).unwrap();
+        let mut actual: serde_json::Value = serde_json::from_str(&json_of(&h, command)).unwrap();
+        for report in [&mut expected, &mut actual] {
+            remove_measured_values(report);
+        }
+        assert_eq!(actual, expected, "{command:?}");
+    }
+    let complexity = json_of(&h, &["complexity"]);
+    assert!(complexity.contains("\"language\":\"C++\""), "{complexity}");
+}
+
+/// Removes the values that differ in each run.
+fn remove_measured_values(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            for field in ["generated_at", "analysis_time_ms", "duration_ms"] {
+                fields.remove(field);
+            }
+            fields.values_mut().for_each(remove_measured_values);
+        }
+        serde_json::Value::Array(rows) => rows.iter_mut().for_each(remove_measured_values),
+        _ => {}
+    }
+}
+
+#[test]
+fn test_the_configuration_gives_the_language_of_a_dot_h_file() {
+    let temp = TempDir::new().unwrap();
+    std::fs::write(temp.path().join("cart.h"), CPP_HEADER).unwrap();
+    std::fs::write(temp.path().join("area.h"), C_HEADER).unwrap();
+    let languages = || {
+        let report: serde_json::Value =
+            serde_json::from_str(&json_of(temp.path(), &["complexity"])).unwrap();
+        let mut rows: Vec<String> = report["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| format!("{} {}", file["file"], file["language"]).replace('"', ""))
+            .collect();
+        rows.sort();
+        rows
+    };
+    assert_eq!(languages(), ["area.h C", "cart.h C++"]);
+
+    let configure = |language: &str| {
+        std::fs::write(
+            temp.path().join("omen.toml"),
+            format!("[languages]\nh = \"{language}\"\n"),
+        )
+        .unwrap();
+    };
+    configure("auto");
+    assert_eq!(languages(), ["area.h C", "cart.h C++"]);
+    configure("cpp");
+    assert_eq!(languages(), ["area.h C++", "cart.h C++"]);
+    configure("c");
+    assert!(languages().iter().all(|row| row.ends_with(" C")));
+
+    configure("rust");
+    omen()
+        .arg("-p")
+        .arg(temp.path())
+        .arg("complexity")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("languages.h"));
+}
+
+/// Without the `git` program, the analysis has no data. An empty report would
+/// say that the repository has no owner.
+#[cfg(unix)]
+#[test]
+fn test_a_history_command_without_the_git_program_is_an_error() {
+    let repository = write_path_fixture();
+    let empty = TempDir::new().unwrap();
+    for command in ["ownership", "churn"] {
+        omen()
+            .env("PATH", empty.path())
+            .args(["-p", repository.path().to_str().unwrap(), command])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("Failed to run git"));
+    }
 }

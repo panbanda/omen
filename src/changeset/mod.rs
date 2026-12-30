@@ -5,8 +5,11 @@
 //! the two indexes by symbol key.
 
 pub mod build;
+mod coverage;
 pub mod graph;
+mod growth;
 pub mod markdown;
 pub mod mermaid;
 pub mod model;
+mod moves;
 pub mod security;

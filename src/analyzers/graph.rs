@@ -33,7 +33,7 @@ use petgraph::Direction;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::core::{AnalysisContext, Analyzer as AnalyzerTrait, Result};
+use crate::core::{AnalysisContext, Analyzer as AnalyzerTrait, Result, RowFilter};
 use crate::index::dependencies::{
     build_dependency_graph, file_dependencies, file_import_specifiers,
 };
@@ -455,6 +455,35 @@ impl AnalyzerTrait for Analyzer {
 
     fn description(&self) -> &'static str {
         "Map module dependencies, calculate PageRank/centrality"
+    }
+
+    /// The rank and the degrees of a file come from the full graph. An edge is
+    /// a row when one of its two files is selected, and a cycle is a row when
+    /// one of its files is.
+    fn row_filter(&self) -> Option<RowFilter<Self::Output>> {
+        Some(|analysis, selection| {
+            analysis.nodes.retain(|row| selection.contains(&row.file));
+            analysis
+                .edges
+                .retain(|row| selection.contains(&row.from) || selection.contains(&row.to));
+            analysis
+                .cycles
+                .retain(|files| files.iter().any(|file| selection.contains(file)));
+            let connections: usize = analysis
+                .nodes
+                .iter()
+                .map(|node| node.in_degree + node.out_degree)
+                .sum();
+            analysis.summary = AnalysisSummary {
+                total_nodes: analysis.nodes.len(),
+                total_edges: analysis.edges.len(),
+                avg_degree: match analysis.nodes.len() {
+                    0 => 0.0,
+                    nodes => connections as f64 / nodes as f64,
+                },
+                cycle_count: analysis.cycles.len(),
+            };
+        })
     }
 
     fn analyze(&self, ctx: &AnalysisContext<'_>) -> Result<Self::Output> {

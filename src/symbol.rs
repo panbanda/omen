@@ -141,6 +141,9 @@ pub fn report_with_reader(
         let analyzed = content
             .ok_or_else(|| crate::core::Error::analysis("the file has no content"))
             .and_then(|content| complexity_analyzer.analyze_content(Path::new(&sym.file), content));
+        if let Err(error @ crate::core::Error::FileTooLarge { .. }) = &analyzed {
+            eprintln!("Warning: the complexity is not measured. {error}");
+        }
         if let Ok(file_result) = analyzed {
             // Find the function matching name + start_line
             let same_name = || file_result.functions.iter().filter(|f| f.name == sym.name);
@@ -319,7 +322,32 @@ pub fn select(
     name: &str,
     start_line: Option<u32>,
 ) -> std::result::Result<Selection, Box<LookupFailure>> {
-    let resolved = index.resolve(name);
+    select_in(index, name, start_line, None)
+}
+
+/// The key of the one definition that `name` and `start_line` select in the
+/// files that the filters of the command select. The filters limit the
+/// definition, and not its callers and its callees.
+pub fn selected_key(
+    index: &CallView,
+    name: &str,
+    start_line: Option<u32>,
+    files: &crate::core::Selection,
+) -> Result<String> {
+    let selected = select_in(index, name, start_line, Some(files))?;
+    Ok(index.symbols[selected.definition].qualified_name.clone())
+}
+
+fn select_in(
+    index: &CallView,
+    name: &str,
+    start_line: Option<u32>,
+    files: Option<&crate::core::Selection>,
+) -> std::result::Result<Selection, Box<LookupFailure>> {
+    let is_selected =
+        |position: usize| files.is_none_or(|files| files.contains(&index.symbols[position].file));
+    let mut resolved = index.resolve(name);
+    resolved.retain(|&position| is_selected(position));
     let matches: Vec<usize> = resolved
         .iter()
         .copied()
@@ -338,7 +366,14 @@ pub fn select(
             _ => LookupFailure::NotFound {
                 name: name.to_string(),
                 start_line,
-                suggestions: suggestions(&index.by_name, name),
+                suggestions: match files {
+                    None => suggestions(&index.by_name, name),
+                    Some(_) => {
+                        let mut by_name = index.by_name.clone();
+                        by_name.retain(|_, symbols| symbols.iter().any(|&at| is_selected(at)));
+                        suggestions(&by_name, name)
+                    }
+                },
             },
         }));
     }
@@ -1337,11 +1372,6 @@ mod timing {
     #[test]
     #[ignore = "timing: run in release"]
     fn timing_lookup_failures_are_linear_in_the_number_of_definitions() {
-        crate::index::timing::assert_scales_linearly_above(
-            "definitions",
-            5_000,
-            Duration::from_millis(50),
-            lookups,
-        );
+        crate::index::timing::assert_scales_linearly("definitions", 80_000, lookups);
     }
 }

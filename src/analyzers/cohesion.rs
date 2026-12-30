@@ -4,7 +4,7 @@
 //! - WMC: Weighted Methods per Class (sum of cyclomatic complexity)
 //! - CBO: Coupling Between Objects (number of classes referenced)
 //! - RFC: Response for Class (methods that can be invoked)
-//! - LCOM: Lack of Cohesion in Methods (LCOM3 via connected components in method-field graph)
+//! - LCOM: Lack of Cohesion in Methods (LCOM4 via connected components in the graph of the methods)
 //! - DIT: Depth of Inheritance Tree
 //! - NOC: Number of Children (direct subclasses)
 //!
@@ -17,27 +17,29 @@
 //! - Chidamber, S.R., Kemerer, C.F. (1994) "A Metrics Suite for Object Oriented Design"
 //!   IEEE TSE 20(6), pp. 476-493
 //! - Hitz, M., Montazeri, B. (1995) "Measuring Coupling and Cohesion in OO Systems"
-//!   (LCOM3 definition using connected components)
+//!   (LCOM definition using connected components)
 //! - Basili, V.R., Briand, L.C., Melo, W.L. (1996) "A Validation of Object-Oriented
 //!   Design Metrics as Quality Indicators" IEEE TSE 22(10) (threshold validation)
 //!
-//! Note: LCOM uses LCOM3 (Hitz & Montazeri 1995), which counts connected components
-//! where methods are connected if they share instance variables. This differs from
-//! LCOM4 which also connects methods that call each other.
+//! Note: LCOM is LCOM4 (Hitz & Montazeri 1995). Two methods are connected when they
+//! share a field or when one calls the other on the object itself.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
-use chrono::Utc;
+use jiff::Timestamp;
 use petgraph::graph::{DiGraph, NodeIndex};
 use serde::{Deserialize, Serialize};
 
-use crate::core::{is_test_file, AnalysisContext, Analyzer as AnalyzerTrait, Language, Result};
+use crate::core::{
+    is_test_file, rfc3339, AnalysisContext, Analyzer as AnalyzerTrait, Language, Result, RowFilter,
+};
 use crate::index::build::CodeIndex;
-use crate::index::extract::FileSymbols;
+use crate::index::extract::{csharp_scope, FileSymbols};
 use crate::index::graph::strongly_connected_components;
 use crate::index::members::{class_model, ClassModel, ClassSyntax};
 use crate::index::model::{Receiver, ReferenceKind, ResolutionStatus, SharedStr, SymbolKind};
+use crate::index::name_path::NamePath;
 
 /// Default threshold for WMC above which a class is considered complex.
 /// Research suggests 20-24 is appropriate (Chidamber & Kemerer 1994 IEEE TSE).
@@ -140,16 +142,7 @@ impl Analyzer {
             })
             .collect();
 
-        let measured = Classes::new(&views).metrics();
-        let mut hierarchy = ClassHierarchy::new();
-        for (cls, bases) in &measured {
-            hierarchy.add_class_with_bases(&cls.class_name, bases);
-        }
-        let mut all_classes: Vec<ClassMetrics> = measured.into_iter().map(|(cls, _)| cls).collect();
-        for cls in &mut all_classes {
-            cls.dit = hierarchy.get_dit(&cls.class_name);
-            cls.noc = hierarchy.get_noc(&cls.class_name);
-        }
+        let mut all_classes = Classes::new(&views).metrics();
 
         // Sort by LCOM (least cohesive first)
         all_classes.sort_by_key(|class| std::cmp::Reverse(class.lcom));
@@ -157,7 +150,7 @@ impl Analyzer {
         let summary = calculate_summary(&all_classes);
 
         Analysis {
-            generated_at: Utc::now().to_rfc3339(),
+            generated_at: rfc3339(Timestamp::now()),
             classes: all_classes,
             summary,
         }
@@ -173,6 +166,14 @@ impl AnalyzerTrait for Analyzer {
 
     fn description(&self) -> &'static str {
         "Calculate CK object-oriented metrics (WMC, CBO, RFC, LCOM, DIT, NOC)"
+    }
+
+    /// The base classes and the subclasses of a class are in other files.
+    fn row_filter(&self) -> Option<RowFilter<Self::Output>> {
+        Some(|analysis, selection| {
+            analysis.classes.retain(|row| selection.contains(&row.file));
+            analysis.summary = calculate_summary(&analysis.classes);
+        })
     }
 
     fn analyze(&self, ctx: &AnalysisContext<'_>) -> Result<Self::Output> {
@@ -204,6 +205,9 @@ struct Builder {
     called: HashSet<String>,
     /// The calls from a method of the class to a method of the same class.
     edges: Vec<(Slot, Callee)>,
+    /// The complexity of the functions of the class that are not methods. See
+    /// `MemberFacts::accessors`.
+    accessor_complexity: u32,
     end_line: u32,
 }
 
@@ -230,22 +234,74 @@ struct Classes<'a, 'v> {
     /// For each view, the class number of each symbol that is a class.
     class_of_symbol: Vec<Vec<Option<usize>>>,
     /// The class numbers for each language and path of a class.
-    by_path: HashMap<String, Vec<usize>>,
+    by_path: HashMap<(Language, NamePath), Vec<usize>>,
     builders: Vec<Builder>,
     /// The names of the C# interfaces that no C# class has as a name.
     interfaces: HashSet<String>,
+    /// For each class, the name of its node in the class hierarchy.
+    nodes: Vec<String>,
+    class_of_key: HashMap<&'a str, usize>,
+    /// The candidates of each list of keys, by the address of the list.
+    candidates: HashMap<usize, Candidates>,
 }
 
-fn path_key(language: Language, path: &[String], name: Option<&str>) -> String {
-    let mut key = format!("{language}\u{1f}");
-    key.push_str(&path.join("\u{1f}"));
-    if let Some(name) = name {
-        if !path.is_empty() {
-            key.push('\u{1f}');
+/// A base type of a class.
+struct BaseType<'a> {
+    name: &'a String,
+    /// The node of the class in the hierarchy. `None` when the class is
+    /// outside the repository or when more than one class can be the base.
+    node: Option<&'a str>,
+}
+
+/// What the classes that one supertype can be are for the hierarchy. The
+/// supertypes that can be the same classes share one list, and the list has
+/// one entry of this type. Thus the work is linear in the size of the lists.
+#[derive(Debug, Clone, Copy)]
+struct Candidates {
+    /// A class of the node, when all the classes are parts of one node.
+    class: Option<usize>,
+    is_empty: bool,
+    all_interfaces: bool,
+}
+
+/// The name of the node of a class in the class hierarchy. Two definitions
+/// with the same node are parts of one class: a Ruby class that a file opens
+/// again, the parts of a C# partial class, and the declarations of a
+/// TypeScript interface in one file. In the other languages, each definition
+/// is a class. Two definitions can have one name and one path, because a
+/// callback without a name is not a part of the path.
+pub(crate) fn hierarchy_node(facts: &FileSymbols, position: usize) -> String {
+    let symbol = &facts.symbols[position];
+    let link = &facts.link_facts[position];
+    let path = link.container_path.child(&symbol.name);
+    let path = format!("{}\u{1f}{:032x}", facts.language, path.digest());
+    match facts.language {
+        Language::Ruby => path,
+        Language::CSharp => {
+            let scope = csharp_scope(facts.file_namespace.as_deref(), &link.container_path);
+            format!(
+                "{}\u{1f}{}\u{1f}{}\u{1f}{}",
+                facts.language,
+                facts.csharp_project.as_deref().unwrap_or(""),
+                format!("{scope}.{}", symbol.name).trim_start_matches('.'),
+                link.type_parameters.len()
+            )
         }
-        key.push_str(name);
+        Language::TypeScript | Language::Tsx if symbol.kind == SymbolKind::Interface => {
+            format!("{}\u{1f}{path}", facts.file)
+        }
+        _ => symbol.key.to_string(),
     }
-    key
+}
+
+/// The node of a base type that is not one class of the repository. Such a
+/// type is a root.
+fn outside_node(language: Language, name: &str) -> String {
+    let family = match language {
+        Language::JavaScript | Language::Jsx | Language::Tsx => Language::TypeScript,
+        other => other,
+    };
+    format!("\u{1f}{family}\u{1f}{name}")
 }
 
 fn directory_of(file: &str) -> &str {
@@ -256,7 +312,7 @@ impl<'a, 'v> Classes<'a, 'v> {
     fn new(views: &'v [View<'a>]) -> Self {
         let mut slots = Vec::new();
         let mut class_of_symbol = Vec::new();
-        let mut by_path: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_path: HashMap<(Language, NamePath), Vec<usize>> = HashMap::new();
         for (view_index, view) in views.iter().enumerate() {
             let mut of_symbol = vec![None; view.facts.symbols.len()];
             for (position, symbol) in view.facts.symbols.iter().enumerate() {
@@ -264,10 +320,9 @@ impl<'a, 'v> Classes<'a, 'v> {
                     continue;
                 }
                 let facts = &view.facts.link_facts[position];
-                let key = path_key(
+                let key = (
                     view.facts.language,
-                    &facts.container_path,
-                    Some(&symbol.name),
+                    facts.container_path.child(&symbol.name),
                 );
                 of_symbol[position] = Some(slots.len());
                 by_path.entry(key).or_default().push(slots.len());
@@ -279,6 +334,18 @@ impl<'a, 'v> Classes<'a, 'v> {
             class_of_symbol.push(of_symbol);
         }
         let builders = slots.iter().map(|_| Builder::default()).collect();
+        let nodes = slots
+            .iter()
+            .map(|slot| hierarchy_node(views[slot.view].facts, slot.position))
+            .collect();
+        let class_of_key = slots
+            .iter()
+            .enumerate()
+            .map(|(class, slot)| {
+                let symbol = &views[slot.view].facts.symbols[slot.position];
+                (symbol.key.as_str(), class)
+            })
+            .collect();
         let named = |interface: bool| -> HashSet<String> {
             slots
                 .iter()
@@ -302,7 +369,11 @@ impl<'a, 'v> Classes<'a, 'v> {
             by_path,
             builders,
             interfaces,
+            nodes,
+            class_of_key,
+            candidates: HashMap::new(),
         };
+        classes.read_supertypes();
         classes.collect();
         classes
     }
@@ -310,20 +381,21 @@ impl<'a, 'v> Classes<'a, 'v> {
     /// The class that contains the members of `path` in the file `view`. A
     /// definition at the byte `at` is in the class whose range contains it.
     /// A Go method or a C++ method can be in a different file of the same directory.
-    fn class_of_path(&self, view: usize, path: &[String], at: usize) -> Option<usize> {
+    fn class_of_path(&self, view: usize, path: &NamePath, at: usize) -> Option<usize> {
         let language = self.views[view].facts.language;
-        let candidates = self.by_path.get(&path_key(language, path, None))?;
-        let same_file: Vec<usize> = candidates
-            .iter()
-            .copied()
-            .filter(|class| self.slots[*class].view == view)
-            .collect();
-        if !same_file.is_empty() {
-            let containing = same_file.iter().copied().find(|class| {
-                let range = &self.symbol_of(*class).range;
-                range.start_byte <= at && at < range.end_byte
-            });
-            return containing.or_else(|| same_file.first().copied());
+        let candidates = self.by_path.get(&(language, path.clone()))?;
+        // The classes are in the order of the files and of the source, and
+        // two classes with one path do not contain each other.
+        let start = candidates.partition_point(|class| self.slots[*class].view < view);
+        let end = candidates.partition_point(|class| self.slots[*class].view <= view);
+        let same_file = &candidates[start..end];
+        if let Some(first) = same_file.first() {
+            let after =
+                same_file.partition_point(|class| self.symbol_of(*class).range.start_byte <= at);
+            let containing = same_file[..after]
+                .last()
+                .filter(|class| at < self.symbol_of(**class).range.end_byte);
+            return Some(*containing.unwrap_or(first));
         }
         if !matches!(language, Language::Go | Language::Cpp) {
             return None;
@@ -409,6 +481,18 @@ impl<'a, 'v> Classes<'a, 'v> {
                 if let Some(class) = self.class_of_symbol[view_index][block.class as usize] {
                     let builder = &mut self.builders[class];
                     builder.end_line = builder.end_line.max(block.end_line);
+                }
+            }
+            for accessor in &facts.members.accessors {
+                // The accessor of a type that is not a class is in no class.
+                let owner = accessor.owner as usize;
+                if facts.symbols[owner].kind.is_type()
+                    && self.class_of_symbol[view_index][owner].is_none()
+                {
+                    continue;
+                }
+                if let Some(found) = self.attribute(view_index, accessor.owner as usize) {
+                    self.builders[found.class].accessor_complexity += 1 + accessor.decision_points;
                 }
             }
             for declaration in &facts.members.declarations {
@@ -511,13 +595,114 @@ impl<'a, 'v> Classes<'a, 'v> {
         }
     }
 
+    /// Reads the list of keys of each supertype one time.
+    fn read_supertypes(&mut self) {
+        let mut candidates = HashMap::new();
+        for slot in &self.slots {
+            let facts = self.views[slot.view].facts;
+            for keys in &facts.link_facts[slot.position].supertype_keys {
+                candidates
+                    .entry(keys.as_ptr() as usize)
+                    .or_insert_with(|| self.candidates_of(facts.language, keys));
+            }
+        }
+        self.candidates = candidates;
+    }
+
+    fn candidates_of(&self, language: Language, keys: &[SharedStr]) -> Candidates {
+        let is_interface = |class: &usize| self.symbol_of(*class).kind == SymbolKind::Interface;
+        let mut classes: Vec<usize> = keys
+            .iter()
+            .filter_map(|key| self.class_of_key.get(key.as_str()).copied())
+            .collect();
+        let all_interfaces = classes.iter().all(is_interface);
+        // A TypeScript class and an interface can have one name. A class
+        // extends the class.
+        if matches!(language, Language::TypeScript | Language::Tsx) && !all_interfaces {
+            classes.retain(|class| !is_interface(class));
+        }
+        let one_node = classes
+            .windows(2)
+            .all(|pair| self.nodes[pair[0]] == self.nodes[pair[1]]);
+        Candidates {
+            class: classes.first().copied().filter(|_| one_node),
+            is_empty: classes.is_empty(),
+            all_interfaces,
+        }
+    }
+
+    /// The base types of a class. A C# interface is not a base type.
+    fn base_types(&self, class: usize) -> Vec<BaseType<'_>> {
+        let slot = self.slots[class];
+        let facts = self.views[slot.view].facts;
+        let link = &facts.link_facts[slot.position];
+        // The bases are some of the supertypes, in the same order.
+        let mut supertypes = facts.symbols[slot.position]
+            .supertypes
+            .iter()
+            .zip(&link.supertype_keys);
+        let mut bases = Vec::new();
+        for name in &link.bases {
+            let mut rest = supertypes.clone();
+            let keys = rest
+                .find(|(text, _)| crate::index::calls::split_type(text).1 == *name)
+                .map(|(_, keys)| keys);
+            if keys.is_some() {
+                supertypes = rest;
+            }
+            let found = keys
+                .and_then(|keys| self.candidates.get(&(keys.as_ptr() as usize)))
+                .copied()
+                .unwrap_or(Candidates {
+                    class: None,
+                    is_empty: true,
+                    all_interfaces: true,
+                });
+            let is_interface = if found.is_empty {
+                self.interfaces.contains(name)
+            } else {
+                found.all_interfaces
+            };
+            if facts.language == Language::CSharp && is_interface {
+                continue;
+            }
+            let node = found
+                .class
+                .map(|base| self.nodes[base].as_str())
+                .filter(|node| *node != self.nodes[class]);
+            bases.push(BaseType { name, node });
+        }
+        bases
+    }
+
+    /// The hierarchy of the classes. A class that has parts has the base
+    /// types of all the parts.
+    fn hierarchy(&self) -> ClassHierarchy {
+        let mut bases_of: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for (class, node) in self.nodes.iter().enumerate() {
+            let language = self.views[self.slots[class].view].facts.language;
+            let bases = self.base_types(class).into_iter().map(|base| {
+                base.node
+                    .map_or_else(|| outside_node(language, base.name), str::to_string)
+            });
+            bases_of.entry(node).or_default().extend(bases);
+        }
+        let mut hierarchy = ClassHierarchy::new();
+        for (node, bases) in &bases_of {
+            hierarchy.add_class_with_bases(node, bases);
+        }
+        hierarchy
+    }
+
     /// The metrics of each class, in the order of the classes in the files.
-    fn metrics(self) -> Vec<(ClassMetrics, Vec<String>)> {
+    fn metrics(self) -> Vec<ClassMetrics> {
         let views = self.views;
+        let hierarchy = self.hierarchy();
         self.slots
             .iter()
             .zip(&self.builders)
-            .map(|(slot, builder)| {
+            .enumerate()
+            .map(|(class_index, (slot, builder))| {
                 let view = &views[slot.view];
                 let facts = view.facts;
                 let class = &facts.symbols[slot.position];
@@ -657,7 +842,8 @@ impl<'a, 'v> Classes<'a, 'v> {
                 }
 
                 let nom = method_infos.len() as u32;
-                let wmc: u32 = method_infos.iter().map(|method| method.complexity).sum();
+                let of_methods: u32 = method_infos.iter().map(|method| method.complexity).sum();
+                let wmc = of_methods + builder.accessor_complexity;
                 // RFC is the size of the union of the methods and the called methods.
                 let method_keys: HashSet<&str> = builder
                     .methods
@@ -687,17 +873,16 @@ impl<'a, 'v> Classes<'a, 'v> {
                 let start_line = class.range.start_line as usize;
                 let end_line = class.range.end_line.max(builder.end_line) as usize;
                 let violations = build_violations(wmc, cbo, lcom);
-                let bases: Vec<String> = facts.link_facts[slot.position]
-                    .bases
-                    .iter()
-                    .filter(|base| !self.interfaces.contains(*base))
-                    .cloned()
-                    .collect();
+                let parent_class = self
+                    .base_types(class_index)
+                    .first()
+                    .map(|base| base.name.clone());
+                let node = &self.nodes[class_index];
 
-                let metrics = ClassMetrics {
+                ClassMetrics {
                     file: facts.file.clone(),
                     class_name: class.name.clone(),
-                    parent_class: bases.first().cloned(),
+                    parent_class,
                     language: facts.language.to_string(),
                     start_line,
                     end_line,
@@ -706,8 +891,8 @@ impl<'a, 'v> Classes<'a, 'v> {
                     cbo,
                     rfc,
                     lcom,
-                    dit: 0,
-                    noc: 0,
+                    dit: hierarchy.get_dit(node),
+                    noc: hierarchy.get_noc(node),
                     nom,
                     nof: fields.len() as u32,
                     methods: method_infos
@@ -717,8 +902,7 @@ impl<'a, 'v> Classes<'a, 'v> {
                     fields,
                     coupled_classes: coupled,
                     violations,
-                };
-                (metrics, bases)
+                }
             })
             .collect()
     }

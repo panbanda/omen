@@ -43,7 +43,7 @@ use tree_sitter::Node;
 
 use crate::core::{AnalysisContext, Analyzer as AnalyzerTrait, Language, Result, SourceFile};
 use crate::parser::queries::get_comment_node_types;
-use crate::parser::Parser as TsParser;
+use crate::parser::{ParseResult, Parser as TsParser};
 
 /// Unambiguous "skipped work" phrasing: always treated as a stub when found
 /// in a comment inside a function body, regardless of what else is in that
@@ -111,20 +111,22 @@ impl Analyzer {
 
     /// Analyze a single file for stubs.
     pub fn analyze_file(&self, file: &SourceFile) -> Vec<Stub> {
-        let parser = TsParser::new();
-        let Ok(parsed) = parser.parse(&file.content, file.language, &file.path) else {
-            return Vec::new();
-        };
+        TsParser::new()
+            .parse_source(file)
+            .map(|parsed| self.analyze_tree(file, &parsed))
+            .unwrap_or_default()
+    }
 
+    fn analyze_tree(&self, file: &SourceFile, parsed: &ParseResult) -> Vec<Stub> {
         let mut raws = Vec::new();
         walk(
             parsed.root_node(),
             &parsed.source,
-            file.language,
+            parsed.language,
             &file.path,
             &mut raws,
         );
-        finalize(raws, &parsed.source, file.language, &file.path)
+        finalize(raws, &parsed.source, parsed.language, &file.path)
     }
 }
 
@@ -150,7 +152,13 @@ impl AnalyzerTrait for Analyzer {
                 let language = Language::detect(path)?;
                 Some(SourceFile::from_content(*path, language, content))
             })
-            .map(|file| self.analyze_file(&file))
+            .map(|file| match TsParser::new().parse_source(&file) {
+                Ok(parsed) => {
+                    ctx.note_tree(&file.path, &parsed);
+                    self.analyze_tree(&file, &parsed)
+                }
+                Err(_) => Vec::new(),
+            })
             .reduce(Vec::new, |mut acc, items| {
                 acc.extend(items);
                 acc
@@ -249,7 +257,7 @@ pub enum Category {
 }
 
 impl Category {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Category::NotImplemented => "not_implemented",
             Category::Elision => "elision",
@@ -556,21 +564,62 @@ fn is_doc_comment_text(text: &str, lang: Language) -> bool {
     }
 }
 
-/// Whether `kind` is a function/method declaration node for `lang`.
-fn is_function_like(kind: &str, lang: Language) -> bool {
+/// The kinds of a function, a method, or a constructor declaration in `lang`.
+fn declaration_kinds(lang: Language) -> &'static [&'static str] {
     match lang {
-        Language::Rust => kind == "function_item",
-        Language::Go => matches!(kind, "function_declaration" | "method_declaration"),
-        Language::Python => kind == "function_definition",
-        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
-            matches!(kind, "function_declaration" | "method_definition")
-        }
-        Language::Java | Language::CSharp => kind == "method_declaration",
-        Language::C | Language::Cpp => kind == "function_definition",
-        Language::Php => matches!(kind, "function_definition" | "method_declaration"),
-        Language::Ruby => kind == "method",
-        Language::Bash => kind == "function_definition",
+        Language::Rust => &["function_item"],
+        Language::Go => &["function_declaration", "method_declaration"],
+        Language::Python | Language::C | Language::Cpp | Language::Bash => &["function_definition"],
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => &[
+            "function_declaration",
+            "generator_function_declaration",
+            "method_definition",
+        ],
+        Language::Java => &[
+            "method_declaration",
+            "constructor_declaration",
+            "compact_constructor_declaration",
+        ],
+        Language::CSharp => &[
+            "method_declaration",
+            "constructor_declaration",
+            "local_function_statement",
+        ],
+        Language::Php => &["function_definition", "method_declaration"],
+        Language::Ruby => &["method", "singleton_method"],
     }
+}
+
+/// The kinds of a function value in `lang`. A function value with an
+/// expression as its body has no statement and no comment of its own.
+fn function_value_kinds(lang: Language) -> &'static [&'static str] {
+    match lang {
+        Language::Rust => &["closure_expression"],
+        Language::Go => &["func_literal"],
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => &[
+            "arrow_function",
+            "function_expression",
+            "generator_function",
+        ],
+        Language::Java | Language::Cpp => &["lambda_expression"],
+        Language::CSharp => &["lambda_expression", "anonymous_method_expression"],
+        Language::Php => &["anonymous_function"],
+        Language::Python | Language::Ruby | Language::C | Language::Bash => &[],
+    }
+}
+
+/// The kinds of a body that has statements.
+const BLOCK_KINDS: &[&str] = &["block", "statement_block", "compound_statement"];
+
+/// The body of a function value when it is a block of statements.
+fn function_value_block(node: Node, lang: Language) -> Option<Node> {
+    if !function_value_kinds(lang).contains(&node.kind()) {
+        return None;
+    }
+    // The block of a C# `delegate { }` has no field.
+    node.child_by_field_name("body")
+        .or_else(|| find_child_by_kind(&node, "block"))
+        .filter(|body| BLOCK_KINDS.contains(&body.kind()))
 }
 
 /// Find the nearest enclosing function/method whose `body` field contains
@@ -591,7 +640,10 @@ fn enclosing_function_body(node: Node, lang: Language) -> Option<Node> {
     let mut current = node;
     loop {
         let parent = current.parent()?;
-        if is_function_like(parent.kind(), lang) {
+        if function_value_block(parent, lang).is_some_and(|body| body.id() == current.id()) {
+            return Some(parent);
+        }
+        if declaration_kinds(lang).contains(&parent.kind()) {
             if lang == Language::Ruby {
                 return Some(parent);
             }
@@ -1076,23 +1128,25 @@ fn match_c_not_implemented(node: Node, source: &[u8]) -> bool {
 /// suppresses `.pyi` files and `@overload`/`@abstractmethod`/`Protocol`/`ABC`
 /// contexts.
 fn match_empty_body(node: Node, source: &[u8], lang: Language, path: &Path) -> bool {
+    // An empty function value is a correct callback, also with a type, thus
+    // only a comment makes it a stub.
+    if let Some(body) = function_value_block(node, lang) {
+        return stmt_children(body, lang).is_empty()
+            && body_has_elision_comment(body, source, lang);
+    }
     match lang {
         Language::Rust => empty_body_rust(node, source),
         Language::Go => empty_body_go(node, source),
         Language::Python => empty_body_python(node, source, path),
         Language::TypeScript | Language::Tsx => empty_body_ts(node, source, lang),
-        Language::JavaScript | Language::Jsx => empty_body_comment_only(
-            node,
-            source,
-            lang,
-            &["function_declaration", "method_definition"],
-        ),
+        Language::JavaScript | Language::Jsx | Language::Bash => {
+            empty_body_comment_only(node, source, lang)
+        }
         Language::Java => empty_body_java(node, source),
         Language::CSharp => empty_body_csharp(node, source),
         Language::C | Language::Cpp => empty_body_c(node, source, lang),
         Language::Php => empty_body_php(node, source),
         Language::Ruby => empty_body_ruby(node, source),
-        Language::Bash => empty_body_comment_only(node, source, lang, &["function_definition"]),
     }
 }
 
@@ -1153,7 +1207,7 @@ fn empty_body_python(node: Node, source: &[u8], path: &Path) -> bool {
 }
 
 fn empty_body_ts(node: Node, source: &[u8], lang: Language) -> bool {
-    if node.kind() != "function_declaration" && node.kind() != "method_definition" {
+    if !declaration_kinds(lang).contains(&node.kind()) {
         return false;
     }
     let Some(body) = node.child_by_field_name("body") else {
@@ -1165,21 +1219,56 @@ fn empty_body_ts(node: Node, source: &[u8], lang: Language) -> bool {
     if body_has_elision_comment(body, source, lang) {
         return true;
     }
-    let Some(rt) = node.child_by_field_name("return_type") else {
+    // An empty generator gives no values, and that is a correct result.
+    if node.kind() == "generator_function_declaration" || find_child_by_kind(&node, "*").is_some() {
         return false;
-    };
-    let Ok(text) = rt.utf8_text(source) else {
-        return false;
-    };
-    let type_text = text.trim_start_matches(':').trim();
-    !matches!(type_text, "void" | "any" | "unknown" | "never")
+    }
+    node.child_by_field_name("return_type")
+        .is_some_and(|return_type| !permits_no_value_ts(return_type, source))
+}
+
+/// The return type permits a function that gives no value: `void`,
+/// `undefined`, a `Promise` of one of them, an assertion, or a union with one
+/// of them.
+fn permits_no_value_ts(return_type: Node, source: &[u8]) -> bool {
+    if return_type.kind() == "asserts_annotation" {
+        return true;
+    }
+    let mut pending: Vec<Node> = return_type.named_child(0).into_iter().collect();
+    while let Some(node) = pending.pop() {
+        match node.kind() {
+            "union_type" | "parenthesized_type" => {
+                let mut cursor = node.walk();
+                pending.extend(node.named_children(&mut cursor));
+            }
+            "generic_type" => {
+                let name = node.child_by_field_name("name");
+                let is_promise = name
+                    .and_then(|name| name.utf8_text(source).ok())
+                    .is_some_and(|name| matches!(name, "Promise" | "PromiseLike"));
+                let arguments = node.child_by_field_name("type_arguments");
+                pending.extend(
+                    arguments
+                        .filter(|_| is_promise)
+                        .and_then(|arguments| arguments.named_child(0)),
+                );
+            }
+            _ => {
+                let text = node.utf8_text(source).unwrap_or("");
+                if matches!(text, "void" | "undefined" | "any" | "unknown" | "never") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Shared comment-only empty-body rule for languages without a static
 /// return-type signal: flag only when the body is empty except for an
 /// elision comment.
-fn empty_body_comment_only(node: Node, source: &[u8], lang: Language, node_kinds: &[&str]) -> bool {
-    if !node_kinds.contains(&node.kind()) {
+fn empty_body_comment_only(node: Node, source: &[u8], lang: Language) -> bool {
+    if !declaration_kinds(lang).contains(&node.kind()) {
         return false;
     }
     let Some(body) = node.child_by_field_name("body") else {
@@ -1192,7 +1281,7 @@ fn empty_body_comment_only(node: Node, source: &[u8], lang: Language, node_kinds
 }
 
 fn empty_body_java(node: Node, source: &[u8]) -> bool {
-    if node.kind() != "method_declaration" {
+    if !declaration_kinds(Language::Java).contains(&node.kind()) {
         return false;
     }
     let Some(body) = node.child_by_field_name("body") else {
@@ -1204,12 +1293,13 @@ fn empty_body_java(node: Node, source: &[u8]) -> bool {
     if body_has_elision_comment(body, source, Language::Java) {
         return true;
     }
+    // A constructor has no type.
     node.child_by_field_name("type")
         .is_some_and(|t| t.kind() != "void_type")
 }
 
 fn empty_body_csharp(node: Node, source: &[u8]) -> bool {
-    if node.kind() != "method_declaration" {
+    if !declaration_kinds(Language::CSharp).contains(&node.kind()) {
         return false;
     }
     let Some(body) = node.child_by_field_name("body") else {
@@ -1221,9 +1311,16 @@ fn empty_body_csharp(node: Node, source: &[u8]) -> bool {
     if body_has_elision_comment(body, source, Language::CSharp) {
         return true;
     }
+    // A constructor has no type. The type of a local function is in `type`,
+    // and the type of a method is in `returns`.
     node.child_by_field_name("returns")
+        .or_else(|| node.child_by_field_name("type"))
         .and_then(|rt| rt.utf8_text(source).ok())
-        .is_some_and(|text| text.trim() != "void")
+        .is_some_and(|text| {
+            // `System.Threading.Tasks.Task` and `global::Name.Task` are `Task`.
+            let name = text.rsplit(['.', ':']).next().unwrap_or(text).trim();
+            !matches!(name, "void" | "Task" | "ValueTask")
+        })
 }
 
 fn empty_body_c(node: Node, source: &[u8], lang: Language) -> bool {
@@ -1268,7 +1365,7 @@ fn empty_body_php(node: Node, source: &[u8]) -> bool {
 /// `enclosing_function_body` for the shared rationale on why only the
 /// comment-branch is supported here).
 fn empty_body_ruby(node: Node, source: &[u8]) -> bool {
-    if node.kind() != "method" {
+    if !declaration_kinds(Language::Ruby).contains(&node.kind()) {
         return false;
     }
     if node.child_by_field_name("body").is_some() {
@@ -1355,6 +1452,130 @@ mod tests {
     // -----------------------------------------------------------------
     // not_implemented: true positives
     // -----------------------------------------------------------------
+
+    /// Each form of a function in each language, with only a comment that
+    /// tells of missing code. The same form with no comment is correct.
+    #[test]
+    fn test_unfinished_body_in_each_function_form() {
+        use CoreLang::*;
+        let cases: &[(&str, CoreLang, &str)] = &[
+            ("a.ts", TypeScript, "function f(x: number) {@}"),
+            ("a.ts", TypeScript, "function* f(): Generator<number> {@}"),
+            ("a.ts", TypeScript, "class A { constructor() {@} }"),
+            ("a.ts", TypeScript, "class A { run(): Promise<void> {@} }"),
+            (
+                "a.ts",
+                TypeScript,
+                "class A { *run(): Generator<number> {@} }",
+            ),
+            ("a.ts", TypeScript, "class A { bar = (): number => {@}; }"),
+            (
+                "a.ts",
+                TypeScript,
+                "export const f = (x: number): number => {@};",
+            ),
+            ("a.tsx", Tsx, "const f = function (): number {@};"),
+            ("a.tsx", Tsx, "const f = <div onClick={() => {@}} />;"),
+            ("a.js", JavaScript, "const f = () => {@};"),
+            ("a.js", JavaScript, "const f = function () {@};"),
+            ("a.js", JavaScript, "const f = function* () {@};"),
+            ("a.js", JavaScript, "function* f() {@}"),
+            ("a.jsx", Jsx, "const f = async () => {@};"),
+            ("a.rb", Ruby, "class A\n  def self.build@\n  end\nend"),
+            ("a.rb", Ruby, "def build@\nend"),
+            ("A.java", Java, "class A { A() {@} }"),
+            ("A.java", Java, "record A(int a) { A {@} }"),
+            ("A.java", Java, "class A { void run() {@} }"),
+            ("A.java", Java, "class A { Runnable r = () -> {@}; }"),
+            ("A.cs", CSharp, "class A { A() {@} }"),
+            ("A.cs", CSharp, "class A { void M() { void L() {@} L(); } }"),
+            ("A.cs", CSharp, "class A { Action a = () => {@}; }"),
+            ("A.cs", CSharp, "class A { Action a = delegate {@}; }"),
+            ("a.go", Go, "package a\nvar f = func() {@}"),
+            ("a.php", Php, "<?php\n$f = function () {@};"),
+            ("a.cpp", Cpp, "auto f = [] {@};"),
+            ("a.cpp", Cpp, "struct A { A() {@} };"),
+            ("a.rs", Rust, "fn f() { let g = || {@}; }"),
+        ];
+        let mut failures = Vec::new();
+        for (path, lang, source) in cases {
+            let comment = if *lang == Ruby { "#" } else { "//" };
+            let unfinished = source.replace('@', &format!("\n{comment} your code here\n"));
+            let stubs = stubs_for(path, *lang, &unfinished);
+            let found: Vec<_> = stubs.iter().map(|stub| stub.categories.clone()).collect();
+            if found != [[Category::Elision, Category::EmptyBody]] {
+                failures.push(format!("{path}: {source}: {found:?}"));
+            }
+            let empty = stubs_for(path, *lang, &source.replace('@', ""));
+            if !empty.is_empty() {
+                failures.push(format!("{path}: {source}: empty: {empty:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// A comment in an arrow function with an expression as its body belongs
+    /// to the function that contains the arrow function.
+    #[test]
+    fn test_comment_in_an_expression_arrow_belongs_to_the_outer_function() {
+        let code = "function f(xs) {\n  return xs.map((x) => [\n    // rest of the code\n    x,\n  ]);\n}\n";
+        let stubs = stubs_for("a.js", CoreLang::JavaScript, code);
+        assert_eq!(categories(&stubs), [Category::Elision]);
+        let code = "const f = (x) => [\n  // rest of the code\n  x,\n];\n";
+        assert!(stubs_for("a.js", CoreLang::JavaScript, code).is_empty());
+    }
+
+    #[test]
+    fn test_empty_body_with_a_type_that_permits_no_value() {
+        for return_type in [
+            "void",
+            "undefined",
+            "Promise<void>",
+            "Promise<undefined>",
+            "Promise<void | undefined>",
+            "void | Promise<void>",
+            "(void | number)",
+            "asserts x is string",
+        ] {
+            let code = format!("class A {{ async init(x: any): {return_type} {{}} }}");
+            let stubs = stubs_for("a.ts", CoreLang::TypeScript, &code);
+            assert!(stubs.is_empty(), "{return_type}: {stubs:?}");
+        }
+        for return_type in ["number", "Promise<number>", "Map<void, void>", "Promise"] {
+            let code = format!("function f(): {return_type} {{}}");
+            let stubs = stubs_for("a.ts", CoreLang::TypeScript, &code);
+            assert_eq!(categories(&stubs), [Category::EmptyBody], "{return_type}");
+        }
+        for return_type in [
+            "void",
+            "Task",
+            "ValueTask",
+            "System.Threading.Tasks.Task",
+            "global::System.Threading.Tasks.ValueTask",
+        ] {
+            let code = format!(
+                "class A {{ async {return_type} M() {{ }} void N() {{ async {return_type} L() {{ }} L(); }} }}"
+            );
+            let stubs = stubs_for("A.cs", CoreLang::CSharp, &code);
+            assert!(stubs.is_empty(), "{return_type}: {stubs:?}");
+        }
+        for return_type in [
+            "int",
+            "Task<int>",
+            "System.Threading.Tasks.Task<int>",
+            "MyTask",
+        ] {
+            let code = format!(
+                "class A {{ {return_type} M() {{ }} void N() {{ {return_type} L() {{ }} L(); }} }}"
+            );
+            let stubs = stubs_for("A.cs", CoreLang::CSharp, &code);
+            assert_eq!(
+                categories(&stubs),
+                [Category::EmptyBody, Category::EmptyBody],
+                "{return_type}"
+            );
+        }
+    }
 
     #[test]
     fn test_rust_todo_macro_detected() {

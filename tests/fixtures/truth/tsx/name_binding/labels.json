@@ -1,0 +1,198 @@
+{
+  "version": 1,
+  "language": "tsx",
+  "split": "development",
+  "oracle": "Author-reviewed. `tsc --noEmit --jsx preserve` accepts each file with a stand-in for React, which is not in the case. The harness does not run the code. The case checks which definition a name names at a call.",
+  "closed_world": false,
+  "symbols": [
+    {
+      "label": "child",
+      "category": "free_function",
+      "file": "app.tsx",
+      "name": "Child",
+      "kind": "function",
+      "container": null,
+      "start_line": 5,
+      "end_line": 7,
+      "exported": false
+    },
+    {
+      "label": "panel",
+      "category": "type",
+      "file": "app.tsx",
+      "name": "Panel",
+      "kind": "class",
+      "container": null,
+      "start_line": 9,
+      "end_line": 13,
+      "exported": false
+    },
+    {
+      "label": "menu",
+      "category": "free_function",
+      "file": "menu.tsx",
+      "name": "Menu",
+      "kind": "function",
+      "container": null,
+      "start_line": 1,
+      "end_line": 3,
+      "exported": true
+    },
+    {
+      "label": "item",
+      "category": "free_function",
+      "file": "menu.tsx",
+      "name": "Item",
+      "kind": "function",
+      "container": null,
+      "start_line": 5,
+      "end_line": 7,
+      "exported": true
+    },
+    {
+      "label": "LocalComponent",
+      "category": "free_function",
+      "file": "app.tsx",
+      "name": "LocalComponent",
+      "kind": "function",
+      "container": null,
+      "start_line": 15,
+      "end_line": 17,
+      "exported": true
+    },
+    {
+      "label": "DefaultImport",
+      "category": "free_function",
+      "file": "app.tsx",
+      "name": "DefaultImport",
+      "kind": "function",
+      "container": null,
+      "start_line": 19,
+      "end_line": 21,
+      "exported": true
+    },
+    {
+      "label": "NamedImport",
+      "category": "free_function",
+      "file": "app.tsx",
+      "name": "NamedImport",
+      "kind": "function",
+      "container": null,
+      "start_line": 23,
+      "end_line": 25,
+      "exported": true
+    },
+    {
+      "label": "MemberComponent",
+      "category": "free_function",
+      "file": "app.tsx",
+      "name": "MemberComponent",
+      "kind": "function",
+      "container": null,
+      "start_line": 27,
+      "end_line": 29,
+      "exported": true
+    },
+    {
+      "label": "ClassComponent",
+      "category": "free_function",
+      "file": "app.tsx",
+      "name": "ClassComponent",
+      "kind": "function",
+      "container": null,
+      "start_line": 31,
+      "end_line": 33,
+      "exported": true
+    },
+    {
+      "label": "HostElement",
+      "category": "free_function",
+      "file": "app.tsx",
+      "name": "HostElement",
+      "kind": "function",
+      "container": null,
+      "start_line": 35,
+      "end_line": 37,
+      "exported": true
+    },
+    {
+      "label": "PropertyComponent",
+      "category": "free_function",
+      "file": "app.tsx",
+      "name": "PropertyComponent",
+      "kind": "function",
+      "container": null,
+      "start_line": 39,
+      "end_line": 41,
+      "exported": true
+    }
+  ],
+  "calls": [
+    {
+      "label": "local_component",
+      "category": "bare_local",
+      "caller": "LocalComponent",
+      "line": 16,
+      "callee_text": "Child",
+      "expected": [
+        "child"
+      ]
+    },
+    {
+      "label": "default_import",
+      "category": "cross_file_import",
+      "caller": "DefaultImport",
+      "line": 20,
+      "callee_text": "Menu",
+      "expected": [
+        "menu"
+      ]
+    },
+    {
+      "label": "renamed_import",
+      "category": "alias",
+      "caller": "NamedImport",
+      "line": 24,
+      "callee_text": "Row",
+      "expected": [
+        "item"
+      ]
+    },
+    {
+      "label": "namespace_member",
+      "category": "static_qualified",
+      "caller": "MemberComponent",
+      "line": 28,
+      "callee_text": "ui.Item",
+      "expected": [
+        "item"
+      ]
+    },
+    {
+      "label": "class_component",
+      "category": "constructor",
+      "caller": "ClassComponent",
+      "line": 32,
+      "callee_text": "Panel",
+      "expected": [
+        "panel"
+      ]
+    },
+    {
+      "label": "host_element",
+      "category": "external",
+      "caller": "HostElement",
+      "line": 36,
+      "callee_text": "section",
+      "expected": []
+    },
+    {
+      "label": "property_component",
+      "category": "shadowing",
+      "caller": "PropertyComponent",
+      "line": 40,
+      "callee_text": "Child",
+      "expected": []
+    }
+  ]
+}

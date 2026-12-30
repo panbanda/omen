@@ -11,7 +11,7 @@ bindings; excluded edges do not establish that an edit is safe. See the
 
 <img src="assets/omen-logo.jpg" alt="Omen - Code Analysis CLI" width="100%">
 
-[![Rust Version](https://img.shields.io/badge/rust-1.92%2B-orange)](https://www.rust-lang.org/)
+[![Rust Version](https://img.shields.io/badge/rust-1.95%2B-orange)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/github/license/panbanda/omen)](https://github.com/panbanda/omen/blob/main/LICENSE)
 [![CI](https://github.com/panbanda/omen/actions/workflows/ci.yml/badge.svg)](https://github.com/panbanda/omen/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/panbanda/omen)](https://github.com/panbanda/omen/releases)
@@ -42,6 +42,10 @@ There are two types of complexity:
 
 > [!TIP]
 > Keep cyclomatic complexity under 10 and cognitive complexity under 15 per function.
+
+Omen does not measure a file of more than 1 MB, because it is usually generated. `summary.files_over_size_limit` gives the number of these files, and `summary.skipped_files` gives their names.
+
+[docs/COMPLEXITY.md](docs/COMPLEXITY.md) gives the rules for each construct, for a function in a function, and for a closure.
 
 </details>
 
@@ -96,14 +100,30 @@ omen stubs --gate warn
 </details>
 
 <details>
+<summary><strong>Weak Tests</strong> - Tests that cannot fail on a wrong result</summary>
+
+A green test run says little when the tests check nothing. Omen reads each test and the functions that it calls, in each of the 13 languages, and finds four kinds of weak tests:
+
+| Kind | Example |
+| ---- | ------- |
+| `no_assertion` | A test with an empty body, or a test that only calls code that cannot fail |
+| `tautology` | `assert!(true)`, `assertEquals(1, 1)`, `expect(true).toBe(true)` |
+| `conditional_skip` | `if !path.exists() { return; }` before the assertions |
+| `disabled` | `#[ignore]`, `@Disabled`, `it.skip`, `@pytest.mark.skip`, `t.Skip()` as the first statement |
+
+```bash
+omen weak-tests
+omen weak-tests --changed-since main --gate error --gate-kind no_assertion --gate-kind tautology
+```
+
+Omen reports `no_assertion` and `tautology` only when it can evaluate each part of the test. A call that leaves the repository, or a construct that omen does not evaluate, gives the answer "not known". `summary.not_known` counts these tests, and they are not findings. `docs/WEAK_TESTS.md` gives the rules, the configuration, and the limits.
+
+</details>
+
+<details>
 <summary><strong>Dead Code Detection</strong> - Code that exists but never runs</summary>
 
-Dead code includes:
-
-- Functions that are never called
-- Variables that are assigned but never used
-- Classes that are never instantiated
-- Code after a `return` statement that can never execute
+Omen finds the functions and the methods that no entry point reaches. It does not examine variables, classes, or the statements in a function.
 
 **Why it matters:** Dead code isn't just clutter. It confuses new developers who think it must be important. It increases build times and binary sizes. Worst of all, it can hide bugs - if someone "fixes" dead code thinking it runs, they've wasted time. [Romano et al. (2020)](https://ieeexplore.ieee.org/document/8370748) found that dead code is a strong predictor of other code quality problems.
 
@@ -146,6 +166,8 @@ There are three types of clones:
 | Type-1 | Exact copies (maybe different whitespace/comments) | Copy-pasted code                        |
 | Type-2 | Same structure, different names                    | Same function with renamed variables    |
 | Type-3 | Similar code with some modifications               | Functions that do almost the same thing |
+
+Omen compares functions, also those in the braces of a Rust macro call such as `cfg_net! { ... }`. A file without a large function is compared as a whole.
 
 **Why it matters:** When you fix a bug in one copy, you have to remember to fix all the other copies too. [Juergens et al. (2009)](https://ieeexplore.ieee.org/document/5070547) found that cloned code has significantly more bugs because fixes don't get applied consistently. The more clones you have, the more likely you'll miss one during updates.
 
@@ -215,7 +237,7 @@ Risk levels use percentile-based thresholds following JIT defect prediction best
 
 This approach aligns with the 80/20 rule from defect prediction research: ~20% of code changes contain ~80% of defects. It ensures actionable results regardless of repository characteristics - well-disciplined repos will have lower thresholds, while high-churn repos will have higher ones.
 
-A window with fewer than 20 commits has the fixed thresholds 0.6 and 0.3, because a percentile of a few scores is one of those scores. `risk_thresholds.basis` is `percentile` or `absolute`. Use `omen changes --since 3m` for a wider window. See [docs/LISTS_AND_WINDOWS.md](docs/LISTS_AND_WINDOWS.md).
+A window with fewer than 20 commits has the fixed thresholds 0.6 and 0.3, because a percentile of a few scores is one of those scores. A window in which most commits have the same lowest score has them too. An automated commit always has a low risk and has no part in the percentiles. `risk_thresholds.basis` is `percentile` or `absolute`. Use `omen changes --since 3m` for a wider window. See [docs/LISTS_AND_WINDOWS.md](docs/LISTS_AND_WINDOWS.md).
 
 **Why it matters:** [Kamei et al. (2013)](https://ieeexplore.ieee.org/document/6341763) demonstrated that JIT prediction catches risky changes at commit time, before bugs propagate. Their effort-aware approach uses ranking rather than fixed thresholds, focusing limited review resources on the riskiest ~20% of commits. [Zeng et al. (2021)](https://ieeexplore.ieee.org/document/9463091) showed that simple JIT models match deep learning accuracy (~65%) with better interpretability.
 
@@ -240,11 +262,52 @@ omen diff --target abc123
 
 # Output as markdown for PR comments
 omen -f markdown diff --target main
+
+# Check an edit before the commit
+omen diff --target main --worktree
+
+# Fail when the branch adds a problem
+omen diff --target main --gate error
+
+# Find the changed lines that no test ran
+omen -f json diff --target main --coverage lcov.info
 ```
+
+**The working tree:**
+
+Without a flag, `omen diff` compares the merge base with `HEAD`. With `--worktree`, it compares the merge base with the files on disk: the staged changes, the other changes, and the files that git does not track. A file that git ignores is not in the result. The result is the one that the command gives after a commit of these files, and `worktree` is `true` in the JSON. Omen does not change the index of git or the repository.
+
+**The gate:**
+
+`--gate off|warn|error` counts the problems that the change adds. A problem that the base has is not one of them. The kinds are:
+
+| Kind | What the gate counts |
+| ---- | -------------------- |
+| `complexity` | An added function above `cyclomatic_max` or `cognitive_max` of `[complexity]`, and a changed function above a limit when the same value also grew. |
+| `stubs` | A new stub. |
+| `satd` | A new debt comment. |
+| `security` | A new sink, with the rule of `omen security --gate`. |
+
+- `--gate-kind KIND` counts only that kind. Use the flag again for a second kind. `gate_kinds` in the `[diff]` table does the same.
+- A function or a file that moved or has a new name is not new. Omen pairs a removed function with an added one when their text is the same, or when more than half of the lines are the same. `moved_from` of the added symbol gives the old key. A function that moved and has fewer lines in common is a new function.
+- The report goes to stdout first, and the result of the gate goes to stderr. `error` exits with the status 2. When omen can read none of the changed source files, the gate says that it measured nothing, and `error` fails.
+
+**The coverage of the changed lines:**
+
+`--coverage FILE` reads the report of a test run. Omen does not run the tests. The formats are LCOV, LLVM-cov JSON, Istanbul JSON, coverage.py JSON, and a Go cover profile.
+
+- Each entry of `symbols` has `executable_changed_lines`, the number of the added or changed lines that the report has as executable, and `uncovered_lines`, the lines of them that no test ran. `summary` has `executable_changed_lines` and `uncovered_changed_lines` for the lines of all the changed files. They are absent when no changed line is executable. The Markdown comment has one more column.
+- `coverage.not_in_report` has the changed source files that the report does not have. Their symbols have no number: omen does not give 0% or 100%. A file that the configuration excludes, and a file without an added or changed line, are not in a list.
+- `coverage.out_of_date` has the files for which the report has an executable line that is not in the file. The report is for a different content, thus the symbols have no number.
+- `coverage.newer_than_report` has the files that changed after the report. Their numbers can be wrong. The time of a file on disk gives this answer, thus a checkout after the test run can also give it.
+- Omen cannot find each old report. Write the report from the content that you compare: for an edit without a commit, add `--worktree`.
+- The coverage is not a part of the gate.
 
 **Change set as JSON:**
 
-With `-f json`, `omen diff` gives the risk and the change set. The change set has `summary`, `symbols`, `files`, `new_findings`, `notes`, and `security`. The MCP tool `diff` gives the same data. Each entry of `symbols` has the state of the symbol, its signature and its complexity before and after, its direct callers, and its number of transitive callers.
+With `-f json`, `omen diff` gives the risk and the change set. The change set has `summary`, `symbols`, `files`, `new_findings`, `notes`, and `security`. The MCP tool `diff` gives the same data. Each entry of `symbols` has the state of the symbol, its signature and its complexity before and after, its direct callers, and its number of transitive callers. `test_caller_count` counts the callers that are test code, and `disabled_test_caller_count` is the number of these callers that the source disables.
+
+`test_changes` has each test that the branch removes, and each test that the branch disables with a form such as `#[ignore]` or `it.skip`. `summary` has `tests_added`, `tests_removed`, and `tests_disabled`. A test that has a new name or a new file, but the same body, is not removed.
 
 The order of `symbols` is the same in the JSON and in the comment:
 
@@ -264,6 +327,10 @@ omen -f json diff --target main --top 20
 
 The text format gives the risk only.
 
+**A directory of a repository:**
+
+When `-p` is a directory of a repository, `omen diff` is for that directory only, in each format. The risk, the change set, the comment, and the "Changes since" view of `omen report generate --ref` have only the files of the directory, with paths relative to it. A file that moves into the directory is added, and a file that moves out of it is removed. A caller in a different directory is not in the result. Run the command in the root of the repository for the full branch.
+
 **Pull-request comment:**
 
 With `-f markdown`, `omen diff` writes a comment for a pull request. The first line is `<!-- omen:diff -->`, so a CI step can find and replace its own comment. A CI step can pipe the text into `gh pr comment --body-file -`. Omen does not call a forge API.
@@ -277,8 +344,8 @@ The comment has a summary table, a table of the changed symbols, a Mermaid call 
 
 Limits of the comment:
 
-- A symbol that moved to another file, or that has a new name, shows as one removal and one addition. A file that git renamed keeps its symbols.
-- The hotspot data comes from the working tree. When a tracked file has uncommitted changes, or an untracked file is not ignored, omen skips the hotspots and the comment says so.
+- A symbol that moved to another file, or that has a new name, shows as one removal and one addition. `moved_from` in the JSON gives the old key. A file that git renamed keeps its symbols.
+- The hotspot data comes from the working tree. When a tracked file has uncommitted changes, or an untracked file is not ignored, omen skips the hotspots and the comment says so. With `--worktree`, the hotspots are always present.
 
 `omen report generate --ref REF` adds a "Changes since" view to the HTML report.
 
@@ -372,15 +439,23 @@ TDG combines multiple metrics into a single score (0-100 scale, higher is better
 
 | Component             | Max Points | What it measures                        |
 | --------------------- | ---------- | --------------------------------------- |
-| Structural Complexity | 20         | Cyclomatic complexity and nesting depth |
-| Semantic Complexity   | 15         | Cognitive complexity                    |
+| Structural Complexity | 20         | Largest cyclomatic value of a function  |
+| Semantic Complexity   | 15         | Largest nesting depth of a function     |
 | Duplication           | 15         | Amount of cloned code                   |
-| Coupling              | 15         | Dependencies on other modules           |
+| Coupling              | 15         | Number of different imported modules    |
 | Hotspot               | 10         | Churn x complexity interaction          |
 | Temporal Coupling     | 10         | Co-change patterns with other files     |
 | Consistency           | 10         | Code style and pattern adherence        |
-| Entropy               | 10         | Pattern entropy and code uniformity     |
-| Documentation         | 5          | Comment coverage                        |
+| Documentation         | 5          | Part of the lines that have a comment   |
+
+The structural complexity loses points above a cyclomatic complexity of 30, the semantic complexity above a nesting depth of 4, and the coupling above 20 modules. The code outside the functions counts as one function. A Python docstring is a comment, and a shebang line is not. A file with a critical defect, such as `eval` of a variable or `.unwrap()` in Rust, has the score 0. Test code has no critical defect.
+
+`critical_defects` gives the line, the kind, and the source line of each critical defect, and `critical_defects_count` gives their number. The kind is `unwrap` or `panic` (Rust), `panic` (Go), `system_exit` (Java), or the category that `omen security` gives the sink, for example `code_evaluation`. `total_reason` says that the score is 0 because of these defects, and not because of the components:
+
+```
+Total: 0
+Total Reason: The score is 0 because the file has 3 critical defects (1 panic, 2 unwrap), not because of its components.
+```
 
 **Why it matters:** Technical debt is like financial debt - a little is fine, too much kills you. [Cunningham coined the term in 1992](http://c2.com/doc/oopsla92.html), and [Kruchten et al. (2012)](https://ieeexplore.ieee.org/document/6336722) formalized how to measure and manage it. TDG gives you a single number to track over time and compare across files.
 
@@ -455,10 +530,22 @@ Omen analyzes your git history to find file pairs that change together:
 | 20-50%            | Moderately coupled - may be coincidental                |
 | < 20%             | Weakly coupled - probably independent                   |
 
+Each pair has a `dependency`, which tells what omen knows about an edge between the two files:
+
+| `dependency` | Meaning                                                                                          |
+| ------------ | ------------------------------------------------------------------------------------------------ |
+| `import`     | One file imports, includes, or loads the other one, or a Rust path names its module              |
+| `call`       | One file calls the other one without an import, for example in a Go package                      |
+| `module`     | One file only declares the other one as its module, as Rust `mod name;` does                     |
+| `none`       | omen read the two files and resolves no edge between them                                        |
+| `unknown`    | omen cannot tell, for example for a deleted file, a lock file, or an import with two candidates |
+
+A pair with `none` and without a test file is a hidden coupling. `hidden_couplings` in the summary gives their number, and `omen temporal --hidden-only` lists only these pairs. `none` means "no edge that omen resolves". It does not prove that the files are independent. See [docs/LISTS_AND_WINDOWS.md](docs/LISTS_AND_WINDOWS.md#the-dependency-of-a-coupling).
+
 **Why it matters:** [Ball et al. (1997)](https://www.researchgate.net/publication/2791666_If_Your_Version_Control_System_Could_Talk) first studied co-change patterns at AT&T and found they reveal architectural violations invisible to static analysis. [Beyer and Noack (2005)](https://www.semanticscholar.org/paper/Clustering-software-artifacts-based-on-frequent-Beyer-Noack/1afc4eeb182d92631c3ce400e6999eebbca71c12) showed that temporal coupling predicts future changes - if files changed together before, they'll likely change together again.
 
 > [!TIP]
-> If two files have >50% temporal coupling but no import relationship, consider extracting a shared module or merging them.
+> Run `omen temporal --hidden-only`. If two of these files have >50% temporal coupling, consider extracting a shared module or merging them.
 
 </details>
 
@@ -472,14 +559,13 @@ Omen uses git blame to calculate:
 - **Primary owner** - Who wrote most of the code
 - **Ownership ratio** - What percentage one person owns
 - **Contributor count** - How many people have touched the file
-- **Bus factor** - Number of major contributors (>5% of code)
+- **Bus factor** - The smallest number of contributors that together own 50% of the lines
 
-| Ownership Ratio | Risk Level  | What it means             |
-| --------------- | ----------- | ------------------------- |
-| > 90%           | High risk   | Single point of failure   |
-| 70-90%          | Medium risk | Limited knowledge sharing |
-| 50-70%          | Low risk    | Healthy distribution      |
-| < 50%           | Very low    | Broad ownership           |
+| Ownership of the file                                             | Risk Level | What it means             |
+| ----------------------------------------------------------------- | ---------- | ------------------------- |
+| One contributor, or one contributor owns 80% or more              | High       | Single point of failure   |
+| Two contributors, or one contributor owns 60% or more             | Medium     | Limited knowledge sharing |
+| Three or more contributors, and each contributor owns less than 60% | Low        | Healthy distribution      |
 
 **Why it matters:** [Bird et al. (2011)](https://ieeexplore.ieee.org/document/6032488) found that code with many minor contributors has more bugs than code with clear ownership, but code owned by a single person creates organizational risk. The sweet spot is 2-4 significant contributors per module. [Nagappan et al. (2008)](https://www.microsoft.com/en-us/research/publication/the-influence-of-organizational-structure-on-software-quality/) showed that organizational metrics (like ownership) predict defects better than code metrics alone.
 
@@ -495,7 +581,7 @@ The Chidamber-Kemerer (CK) metrics suite measures object-oriented design quality
 
 | Metric | Name                        | What it measures             | Threshold |
 | ------ | --------------------------- | ---------------------------- | --------- |
-| WMC    | Weighted Methods per Class  | Sum of method complexities   | < 20      |
+| WMC    | Weighted Methods per Class  | Sum of method complexities, with C# accessors and operators and PHP property hooks | < 20      |
 | CBO    | Coupling Between Objects    | Number of other classes used | < 10      |
 | RFC    | Response for Class          | Methods that can be invoked  | < 50      |
 | LCOM   | Lack of Cohesion in Methods | Methods not sharing fields   | < 3       |
@@ -503,6 +589,10 @@ The Chidamber-Kemerer (CK) metrics suite measures object-oriented design quality
 | NOC    | Number of Children          | Direct subclasses            | < 6       |
 
 **LCOM (Lack of Cohesion)** is particularly important. Low LCOM means methods in a class use similar instance variables - the class is focused. High LCOM means the class is doing unrelated things and should probably be split.
+
+Two methods share a field also when they read it through the class: `cls.n` in Python, `self::$n` in PHP, or `Name.n` in Java, C#, JavaScript, and TypeScript. A parameter of a C# primary constructor and an assignment in the body of a Python class are fields. A Rust path such as `Kind::Empty` couples a class to `Kind`, and a class does not couple to itself.
+
+DIT and NOC follow each base type to its definition, with the imports of the file. Two classes with the same name are two classes, but a Ruby class that a file opens again and the parts of a C# partial class are one class. `Result` and `Result<T>` are two classes in C#. In C#, Java, and PHP, a type of a namespace or a package that the file does not use is not a base type. A nested type is a base type only where its name is in scope, and the body of a Java or C# class has the nested types that the class inherits. The global usings of a C# project come from its `global using` directives and from the `Using` items of its project files. See [Scoped resolution](docs/SCOPED_RESOLUTION.md#base-types) for the limits. A base type that omen cannot find, or that can be more than one class, is a root of the inheritance tree.
 
 **Why it matters:** [Chidamber and Kemerer's 1994 paper](https://ieeexplore.ieee.org/document/295895) established these metrics as the foundation of OO quality measurement. [Basili et al. (1996)](https://ieeexplore.ieee.org/document/544352) validated them empirically, finding that WMC and CBO strongly correlate with fault-proneness. These metrics have been cited thousands of times and remain the standard for OO design analysis.
 
@@ -569,7 +659,7 @@ For each flag, Omen reports:
 - **Flag key** - The identifier used in code
 - **Provider** - Which SDK is being used
 - **References** - All locations where the flag is checked
-- **Staleness** - When the flag was first and last modified (with git history)
+- **Staleness** - When a commit of `HEAD` first added a reference to the flag, and when a commit last added or removed one. The text of the key in a different place, such as a README file, does not count.
 
 **Custom providers:** For in-house feature flag systems, define custom tree-sitter queries in your `omen.toml`:
 
@@ -588,6 +678,8 @@ query = '''
     (simple_symbol) @flag_key))
 '''
 ```
+
+The capture `@flag_key` (or `@key`) is the key of the flag. A provider or a language that does not exist, a query that compiles for none of its languages, and a query without that capture are errors. If the query compiles only for some of the languages in the list, Omen writes a warning for each of the other languages and finds no flags in them.
 
 **Why it matters:** [Meinicke et al. (2020)](https://dl.acm.org/doi/10.1145/3379597.3387463) studied feature flags across open-source projects and found that flag ownership (the developer who introduces a flag also removes it) correlates with shorter flag lifespans, helping keep technical debt in check. [Rahman et al. (2018)](https://link.springer.com/article/10.1007/s10664-018-9639-0) studied Google Chrome's 12,000+ feature toggles and found that while they enable rapid releases and flexible deployment, they also introduce technical debt and additional maintenance burden. Regular flag audits prevent your codebase from becoming a maze of unused toggles.
 
@@ -612,6 +704,8 @@ Omen computes a composite repository health score (0-100) that combines multiple
 | Coupling        | 10%    | Cyclic deps, SDP violations, and instability       |
 | Smells          | 5%     | Architectural smells relative to codebase size     |
 | Cohesion        | 15%    | Class cohesion (LCOM) for OO codebases             |
+
+A component without data has no part in the score. For example, code without classes has no cohesion. `skipped_components` names each such component with the reason, and the other weights keep their ratio. When no component has data, the command gives an error and no score.
 
 **Normalization Philosophy:**
 
@@ -654,7 +748,7 @@ min = 70.0
 gate = "error"
 ```
 
-A gated command writes its normal report to stdout in each gate mode. The gate writes the violations to stderr. `warn` exits with status 0, and `error` exits with status 2.
+A gated command writes its normal report to stdout in each gate mode. The gate writes the violations to stderr. `warn` exits with status 0, and `error` exits with status 2. A gate that can read none of the source files in its scope fails: it measured nothing.
 
 Run `omen score` to see your current scores, then set thresholds slightly below those values. Gradually increase them over time.
 
@@ -685,56 +779,66 @@ Natural language code discovery
 Search your codebase by meaning, not just keywords. Omen uses a TF-IDF engine with sublinear TF, smooth IDF, and bigram tokenization to find semantically similar code from natural language queries. No external models, no API keys, no GPU required.
 
 ```bash
-# Build the search index
-omen search index
-
-# Discard cached entries and rebuild the complete index
-omen search index --force
-
-# Search for code
+# Search for code. The command makes the index, or updates it, before the search
 omen search query "database connection pooling"
 omen search query "error handling middleware" --top 20
 omen search query "error handling middleware" --top 20 --offset 20
-omen search query "validation" --min-score 0.5
-omen search query "authentication" --files src/auth/,src/middleware/
+omen search query "validation" --min-score 0.1
+omen search query "authentication" --files src/auth/session.rs,src/middleware/auth.rs
 
-# Cross-repo search
+# Cross-repo search. The command also updates the index of the other project
 omen search query "retry logic" --include-project /path/to/other-repo
 
-# Filter by complexity
-# (via MCP: search with max_complexity parameter)
+# Search in the types: classes, structs, interfaces, traits, enums, and aliases
+omen search query "retry policy" --kind type
+
+# Remove complex functions and test code
+omen search query "parse config" --max-complexity 10 --exclude-tests
+
+# Update the index without a search, or build all of it again
+omen search index
+omen search index --force
 ```
 
 **How it works:**
 
-1. **Symbol extraction** - Extracts functions from your codebase using tree-sitter
+1. **Symbol extraction** - Extracts functions and types from your codebase using tree-sitter. A type has one document with its documentation, its declaration, and the names of its members, without the bodies of its methods
 2. **AST-aware chunking** - Splits long functions at statement boundaries so each chunk is focused and self-contained. Parent type context (class, struct, impl) is preserved.
-3. **TF-IDF indexing** - Builds a sparse vector index with L2-normalized cosine similarity. Indexes in ~1-2 seconds for typical codebases.
-4. **Incremental updates** - Only re-indexes files that changed since last run
+3. **TF-IDF indexing** - Builds a sparse vector index with L2-normalized cosine similarity.
+4. **Incremental updates** - Each query first compares the hash of each file with the index and reads only the files that changed. Thus the results always agree with the present files.
 5. **Deduplication** - Each symbol appears once in results (best-scoring chunk wins)
+6. **Two lists** - `results` has functions, or types with `--kind type`. The two are never in one list, thus a type does not change the rank of a function
+7. **Fallback** - The search compares full words. Only when no function has a word of the query, it compares the parts of the identifiers, so `real` finds `doubledReal`, and it gives the types that agree in `types`. `match` and `types_match` give the terms that it compared: `words` or `identifier_parts`
 
-Queries return at most 10 results by default and discard each symbol that has no term of the query. Use `--min-score` to set a higher limit. The index is stored in `.omen/search.db`; subsequent indexing runs update only files whose content hashes changed.
+Queries return at most 10 results by default and discard each symbol that has no term of the query. Use `--min-score` to set a higher limit. The index is stored in `.omen/search.db`. `search index --force` replaces the full index in one step, thus a query at the same time is correct. A query writes a line on stderr only when it has files to update. When omen cannot write the file, as in a read-only directory, it makes the index of that search in memory, gives the same results, and writes a warning on stderr. Each result has `is_test`, and `--exclude-tests` removes test code and adds `tests_excluded`.
 
 **Features:**
 
-- **Snippet queries** - Use a code snippet as the query. The tokenizer splits each identifier in the snippet into its words.
-- **Complexity filtering** - Exclude high-complexity functions from results (`max_complexity` parameter on MCP tools)
+- **Snippet queries** - Use a code snippet as the query. The search compares its words and its pairs of adjacent words.
+- **Complexity filtering** - Exclude high-complexity functions from results (`--max-complexity`, `max_complexity` in MCP)
 - **Multi-repo search** - Query across multiple project indexes with unified IDF scoring (`--include-project`)
 - **Per-function metrics** - Results include cyclomatic and cognitive complexity when available
 
-**Performance:**
+**Measuring search performance**
+
+The first query builds any missing index. Later CLI queries still check file hashes
+and rank the indexed symbols. Time a full rebuild separately from a query on an
+unchanged checkout. Use the same release binary and repository for both.
+
+```bash
+time omen search index --force
+time omen search query "validate user input"
+```
 
 | Metric | Value |
 |---|---|
-| Index time | ~1-2s (1,400 symbols) |
-| Query time | ~250ms |
 | Storage | SQLite in `.omen/search.db` |
 | Dependencies | Zero external (pure Rust TF-IDF) |
 
-**Why it matters:** Traditional grep/ripgrep finds exact matches. Semantic search finds code that *means* the same thing even with different naming. Ask "how do we validate user input" and find functions named `sanitize_params`, `check_request`, or `validate_form`.
+**Why it matters:** Traditional grep/ripgrep finds exact matches. This search ranks each function by the words of its name, its path, and its body. Ask for "validate user input" and find the functions that have these words, the best first. It does not know synonyms: a function that has no word of the query is not a result.
 
 > [!TIP]
-> Run `omen search index` after major refactors or when onboarding to a new codebase. The index updates incrementally on subsequent runs.
+> The first query in a large codebase builds the full index. Run `omen search index` ahead of time, for example in CI, to make that query fast.
 
 <details>
 <summary><strong>Mutation Testing</strong> - Test suite effectiveness through code mutation</summary>
@@ -747,19 +851,31 @@ Mutation testing measures how well your test suite catches bugs by introducing s
 |----------|-----------|------------------|
 | Core | CRR, ROR, AOR, COR, UOR | Literals, relational ops, arithmetic, conditionals, unary |
 | Advanced | SDL, RVR, BVO, BOR, ASR | Statement deletion, return values, boundaries, bitwise, assignment |
-| Rust | BorrowOperator, OptionOperator, ResultOperator | Borrow semantics, Option/Result handling |
-| Go | GoErrorOperator, GoNilOperator | Error handling, nil checks |
-| TypeScript | TSEqualityOperator, TSOptionalOperator | `===`/`==`, optional chaining |
-| Python | PythonIdentityOperator, PythonComprehensionOperator | `is`/`==`, list comprehensions |
-| Ruby | RubyNilOperator, RubySymbolOperator | nil handling, symbol/string conversion |
+| Rust | RustOption, RustResult, RustBorrow | Option and Result handling, borrow semantics |
+| Go | GER, GNR | Error handling, nil checks |
+| TypeScript, JavaScript | TER, TOR | `===`/`==`, optional chaining |
+| Python | PIR, PCR | `is`/`==`, comprehensions |
+| Ruby | RNR, RSM | nil handling, symbol/string conversion |
 
-**Features:**
+`--mode` selects the operators: `all` (the default) has CRR, ROR, and AOR, `fast` has ROR and AOR, and `thorough` has each operator. `--operators` gives the names and replaces the mode. An unknown name is an error.
 
-- **Parallel execution** - Async worker pool with work-stealing for efficient mutation testing
-- **Equivalent mutant detection** - ML-based scoring to identify semantically equivalent mutations
-- **Coverage integration** - Parse LLVM-cov, Istanbul, coverage.py, and Go coverage to skip untested code
-- **Incremental mode** - Only test mutations in changed files
-- **CI/CD integration** - Quality gates and GitHub integration
+**How a run works:**
+
+1. Omen copies the checkout into the temporary directory, one copy for each worker. It does not write to your checkout. The copy has the files that git ignores, for example `node_modules`, but not the cache directories with a `CACHEDIR.TAG` file, for example `target`. Thus the first build in each copy is a full build.
+2. Omen runs the build command and the test command in each copy, without a mutant. If one fails, the run stops with an error.
+3. Each worker puts one mutant at a time in its copy, runs the two commands, and restores the file. Each content of the file has a modification time in a different second, thus a cache or a build tool that compares times and sizes sees each change. When the tests are fast, this time can be in the future.
+
+A mutant is `killed` if the test command fails and `survived` if it passes. A mutant that the build command does not accept is a build error (`error`). Code in tests, for example a `#[cfg(test)]` module, does not get mutants.
+
+- **Build command** - If you give no `--test-command`, omen detects the test command, and also the build command for Cargo, Go, Maven, Gradle, and .NET. If you give `--test-command`, also give `--build-command` for a compiled language. Without it, a mutant that does not compile counts as killed.
+- **Parallel execution** - `--jobs N` starts N workers. The default is 1.
+- **Coverage** - `--coverage FILE` keeps only the mutants on lines that ran. The formats are LCOV, LLVM-cov JSON, Istanbul JSON, coverage.py JSON, and a Go cover profile. The report has the number of the other mutants in `uncovered`.
+- **Incremental mode** - `--incremental` keeps only the mutants in files that changed since the merge base of `HEAD` and the default branch. `--base-ref REF` replaces the default branch. The report has the number of the other mutants in `unchanged`. If git finds no merge base, for example in a shallow clone, the run stops with an error.
+- **Equivalent mutants** - `--skip-equivalent` does not test the mutants in log calls, in print calls, and in code that does not run. This is an estimate: a test can kill such a mutant. Thus the option is off by default. The report has the number in `equivalent`.
+
+The tests must read the code relative to their working directory. If they read it from an absolute path, they do not see the mutants, and omen gives a warning when no mutant is killed. For example, a configured CMake build directory has absolute paths.
+
+For Python, omen records which files the tests import in the run without a mutant. If they import a file with a mutant from your checkout, for example through an editable installation (`pip install -e`, `uv sync`), omen puts the directories of the copy first in `PYTHONPATH` and runs the tests again. If they still import the file from your checkout, the run stops with an error and gives no score. If omen does not see an import of a file and no mutant in the file is killed, it gives a warning that names the file: the file has no test, or the tests read an installed package, or they run Python with `-I` or `-E`.
 
 **Usage:**
 
@@ -773,13 +889,19 @@ omen mutation --mode thorough
 # Fast mode (excludes operators that produce more equivalent mutants)
 omen mutation --mode fast
 
+# Use only the named operators
+omen mutation --operators COR,SDL
+
+# Give the test command and the build command
+omen mutation --test-command "cargo test --lib" --build-command "cargo test --lib --no-run"
+
 # Run with coverage data to skip untested code
 omen mutation --coverage coverage.json
 
 # Incremental mode for CI - only test changed files
-omen mutation --incremental
+omen mutation --incremental --base-ref origin/main
 
-# Control parallelism
+# Test 8 mutants in parallel, each in its own copy of the checkout
 omen mutation --jobs 8
 
 # Write the full JSON report to a file
@@ -792,7 +914,7 @@ omen mutation --glob "src/analyzers/*.rs"
 omen mutation --allow-dirty
 ```
 
-By default mutation testing refuses to run with uncommitted changes so it cannot overwrite work while applying mutants. Use `--allow-dirty` only when you have reviewed and protected the current changes.
+By default mutation testing refuses to run with uncommitted changes, because the results are then not for a commit. Use `--allow-dirty` to test the files as they are.
 
 **ML-Based Prediction:**
 
@@ -817,7 +939,7 @@ omen mutation --model path/to/model.json
 
 **Training Workflow:**
 
-1. **Collect data**: Run `omen mutation --record` on your codebase. Each mutant's outcome (killed/survived) is appended to `.omen/mutation-history.jsonl` along with:
+1. **Collect data**: Run `omen mutation --record` on your codebase. Each mutant's outcome (killed/survived) is appended to `.omen/mutation-history.jsonl`, also when the gate fails, along with:
    - Mutant details (operator, location, original/mutated code)
    - Source context (5 lines before/after the mutation)
    - Execution time
@@ -843,12 +965,16 @@ omen mutation --incremental --skip-predicted 0.95
 > [!NOTE]
 > The `.omen/` directory is gitignored by default. If you want to share the trained model across your team, remove `.omen/mutation-model.json` from your `.gitignore`.
 
+**Gate:**
+
+`--gate error` fails when the mutation score is below `--min-score`. The gate does not apply when the options or the scope left no mutant to run: a `--dry-run`, an `--incremental` run without mutants, a run in which `--skip-predicted` and `--skip-equivalent` removed each mutant, or a scope whose files have no mutant. Omen writes the reason to stderr. The gate fails when each mutant is a build error or a timeout, or has no coverage.
+
 **Mutation Score:**
 
-The mutation score measures test suite effectiveness:
+The mutation score measures test suite effectiveness. A timeout, a build error, and a mutant that did not run have no effect on it:
 
 ```
-mutation_score = killed_mutants / (total_mutants - equivalent_mutants)
+mutation_score = killed_mutants / (killed_mutants + survived_mutants)
 ```
 
 | Score | Quality | Meaning |
@@ -877,7 +1003,8 @@ Omen includes a Model Context Protocol (MCP) server that exposes all analyzers a
 - `complexity` - Cyclomatic and cognitive complexity
 - `satd` - Self-admitted technical debt detection
 - `stubs` - Incomplete/placeholder implementation detection (read-only; does not gate)
-- `deadcode` - Unused functions and variables
+- `weak_tests` - Tests that cannot fail on a wrong result (read-only; does not gate)
+- `deadcode` - Unused functions and methods
 - `churn` - Git file change frequency
 - `clones` - Code clones detection
 - `defect` - File-level defect probability (PMAT)
@@ -897,6 +1024,7 @@ Omen includes a Model Context Protocol (MCP) server that exposes all analyzers a
 - `get_symbol` - Source, signature, location, relationships, and complexity for one symbol
 - `task_context` - Bounded context for one definition, with a byte budget
 - `impact` - Transitive caller/callee blast-radius analysis
+- `security` - Sinks, entry points, and the paths between them
 
 The server validates the arguments of each call against the input schema of the tool. An unknown argument, a value of the wrong type, a value out of its bounds, and a value that is not in its enum are errors. The server does not replace an incorrect value with a default.
 
@@ -949,11 +1077,11 @@ docker run --rm -v "$(pwd):/repo" ghcr.io/panbanda/omen:latest -p /repo complexi
 docker run --rm -v "$(pwd):/repo" ghcr.io/panbanda/omen:latest -p /repo score
 ```
 
-Multi-arch images are available for `linux/amd64` and `linux/arm64`.
+Multi-arch images are available for `linux/amd64` and `linux/arm64`. The image contains `git`, which the history analyzers need.
 
 ### Download Binary
 
-Download pre-built binaries from the [releases page](https://github.com/panbanda/omen/releases).
+Download pre-built binaries from the [releases page](https://github.com/panbanda/omen/releases). The Linux binaries need glibc 2.28 or later, for example Debian 10, Ubuntu 20.04, or RHEL 8.
 
 ### Build from Source
 
@@ -984,6 +1112,10 @@ omen complexity --top 20
 # Do not list the rows that are test code
 omen defect --top 10 --exclude-tests
 
+# Only the rows of the changed files, with new files that git does not track
+omen deadcode --changed-since main
+omen clones --glob 'src/api/**'
+
 # The flags -p, -f, -c, -v, -j, and --compact are global.
 # Put them before or after the subcommand.
 omen score -p ./service -f json
@@ -991,9 +1123,41 @@ omen score -p ./service -f json
 # Include rustc dead-code diagnostics; cargo check executes build scripts,
 # so use this only on trusted repositories
 omen deadcode --cargo-check
+
+# SARIF 2.1.0 for a code scanning service
+omen -f sarif complexity --max-cyclomatic 15
 ```
 
-The top-level commands are `complexity`, `satd`, `stubs`, `deadcode`, `churn`, `clones`, `defect`, `changes`, `diff`, `tdg`, `graph`, `hotspot`, `temporal`, `ownership`, `cohesion`, `repomap`, `smells`, `flags`, `score`, `mcp`, `all`, `context`, `report`, `search`, `mutation`, `outline`, `impact`, and `symbol`. Run `omen <command> --help` for that command's current options.
+`--changed-since`, `--glob`, and `--exclude` select the rows of the report. An analyzer whose result depends on other files still reads all files: a function that only an unchanged file calls is not dead, and a new copy of an unchanged function is a clone. See [the filters of the files](docs/LISTS_AND_WINDOWS.md#the-filters-of-the-files).
+
+When a repository has source files that omen does not support, or files with a syntax error, each report names them in `not_analyzed`, and a line on stderr says so. An empty report is thus not a clean report by mistake.
+
+`-p` can be a directory of a repository. The analysis then reads only that directory, and its paths are from that directory. This is also true for `omen diff` and for `omen report generate --ref`: they have only the changes in that directory. The configuration is that of the directory, and omen does not read the `omen.toml` of the repository root.
+
+`-f sarif` gives one result for each finding: a debt comment, a stub, an unused definition, a clone, a smell, a flag, a class with a violation, a mutant that survived, a weak test, a search result, a sink, or a critical defect of `tdg`. `omen -f sarif diff` gives the new stubs, debt comments, and sinks of the branch. For `complexity`, a finding is a function above `--max-cyclomatic`, `--max-cognitive`, or the limits of the configuration. A command without findings, such as `outline` or `symbol`, gives a report without results and a note on stderr.
+
+Each kind of finding has its own rule id, thus a code scanning service can filter one kind or change its severity. The report has only the rules that occur:
+
+| Command | Rule id |
+| ------- | ------- |
+| `complexity` | `omen.complexity` |
+| `satd` | `omen.satd.<category>`, for example `omen.satd.design` |
+| `stubs` | `omen.stub.not_implemented`, `omen.stub.elision`, `omen.stub.empty_body` |
+| `deadcode` | `omen.deadcode.<kind>`, for example `omen.deadcode.function` |
+| `clones` | `omen.clone` |
+| `cohesion` | `omen.cohesion` |
+| `smells` | `omen.smell.<type>`, for example `omen.smell.cyclic_dependency` |
+| `flags` | `omen.flag` |
+| `mutation` | `omen.mutant` |
+| `security` | `omen.security.<category>`, for example `omen.security.code_evaluation` |
+| `tdg` | `omen.tdg.unwrap`, `omen.tdg.panic`, `omen.tdg.system_exit`, or the rule of `security` for a sink |
+| `weak-tests` | `omen.weak_tests.<kind>` |
+| `search query` | `omen.search` |
+| `diff` | The rules of `stubs`, `satd`, and `security` |
+
+`all` uses the same ids. When `security` and `tdg` find the same sink, `all` gives one result.
+
+The top-level commands are `complexity`, `satd`, `stubs`, `weak-tests`, `deadcode`, `churn`, `clones`, `defect`, `changes`, `diff`, `tdg`, `graph`, `hotspot`, `temporal`, `ownership`, `cohesion`, `repomap`, `smells`, `flags`, `score`, `mcp`, `all`, `context`, `report`, `search`, `mutation`, `outline`, `impact`, `symbol`, `security`, `eval`, and `benchmark`. Run `omen <command> --help` for that command's current options.
 
 ## Remote Repository Scanning
 
@@ -1020,9 +1184,11 @@ Omen clones to a temp directory, runs analysis, and cleans up automatically. The
 
 ## Configuration
 
-Automatic configuration discovery loads TOML from `omen.toml` and then `.omen/omen.toml` under the analyzed repository. An explicit `--config <PATH>` accepts TOML only. A path that ends in `.yaml`, `.yml`, or `.json` is an error. `OMEN_` environment variables override file values; use a double underscore for nested keys, such as `OMEN_COMPLEXITY__CYCLOMATIC_MAX=25`.
+Automatic configuration discovery loads TOML from `omen.toml` and then `.omen/omen.toml` under the directory that `-p` gives. An explicit `--config <PATH>` accepts TOML only. A path that ends in `.yaml`, `.yml`, or `.json` is an error. `OMEN_` environment variables override file values; use a double underscore for nested keys, such as `OMEN_COMPLEXITY__CYCLOMATIC_MAX=25`.
 
-The accepted top-level keys are `exclude`, `include_generated`, `exclude_tests`, `complexity`, `score`, `stubs`, `mutation`, `churn`, `hotspot`, `defect`, `changes`, `satd`, `duplicates`, `feature_flags`, and `security`. Each gated command has a table with a `gate` key. The value is `off`, `warn`, or `error`, and the `--gate` flag overrides it. Each history window is a `since` duration, such as `90d`, `6m`, or `1y`, in the table of the command. Copy [`omen.example.toml`](omen.example.toml) to `omen.toml` or `.omen/omen.toml` and customize it. The file shows each key with its default value. Configuration structs reject unknown keys, including unknown nested keys, so misspellings produce an error instead of being silently ignored. A key that 5.0 removed gives an error that names the new key.
+The accepted top-level keys are `exclude`, `include_generated`, `exclude_tests`, `languages`, `complexity`, `score`, `stubs`, `mutation`, `churn`, `hotspot`, `defect`, `changes`, `diff`, `satd`, `duplicates`, `feature_flags`, `security`, and `weak_tests`. Each gated command has a table with a `gate` key. The value is `off`, `warn`, or `error`, and the `--gate` flag overrides it. Each history window is a `since` duration, such as `90d`, `6m`, or `1y`, in the table of the command. Copy [`omen.example.toml`](omen.example.toml) to `omen.toml` or `.omen/omen.toml` and customize it. The file shows each key with its default value. Configuration structs reject unknown keys, including unknown nested keys, so misspellings produce an error instead of being silently ignored. A key that 5.0 removed gives an error that names the new key.
+
+C and C++ share the extension `.h`. A `.h` file that is correct C is C. Each other `.h` file is C++ when it has a construct that C does not have, such as a class, a namespace, a template, a reference, a lambda, a range `for`, or a `static_cast`, outside `#ifdef __cplusplus`. Code in `#ifdef __cplusplus` counts only when the file has no other code. If the file has no such construct, it is C. A file whose only constructs of C++ are `noexcept`, a trailing return type, or a structured binding also stays C. To set the language for each `.h` file, use `h = "c"` or `h = "cpp"` in the `[languages]` table. The default is `h = "auto"`.
 
 See the [migration guide](docs/MIGRATING-5.0.md) for the changes from 4.x to 5.0.
 
@@ -1056,7 +1222,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: panbanda/omen@omen-v4.26.1
+      - uses: panbanda/omen@omen-v5.1.0 # x-release-please-version
         id: omen
         with:
           version: latest
@@ -1082,7 +1248,7 @@ jobs:
 > `fetch-depth: 0` is required because history-based analysis needs complete git history. `pull-requests: write` is required when `comment` is enabled, and `issues: write` is required when `label` is enabled. Workflows that disable those features can omit the corresponding write permissions.
 
 > [!NOTE]
-> Pin the action to a release tag (the latest is [`omen-v4.26.1`](https://github.com/panbanda/omen/releases/latest)) and bump it as new releases ship. The `version: latest` input above controls which omen **binary** the action downloads and is independent of the action tag.
+> Pin the action to a release tag (the latest is [`omen-v5.1.0`](https://github.com/panbanda/omen/releases/latest)) and bump it as new releases ship. The `version: latest` input above controls which omen **binary** the action downloads and is independent of the action tag. <!-- x-release-please-version -->
 
 ### Inputs
 
@@ -1121,7 +1287,7 @@ If a JSON output exceeds the GitHub Actions output-size guard, the action return
 
 Omen includes a Model Context Protocol (MCP) server that exposes all analyzers as tools for LLMs like Claude. This enables AI assistants to analyze codebases directly.
 
-The server uses stdio transport only: `omen mcp` and `omen mcp --transport stdio` are equivalent. Tool paths are confined to the configured repository root by default; `omen mcp --allow-external-paths` opts out of that boundary for clients that intentionally need broader filesystem access. There are no host or port options for the MCP server.
+The server uses stdio transport only: `omen mcp` and `omen mcp --transport stdio` are equivalent. Tool paths are confined to the configured root by default; `omen mcp --allow-external-paths` opts out of that boundary for clients that intentionally need broader filesystem access. When the root is a directory of a repository, `diff` gives only the changes in that directory. There are no host or port options for the MCP server.
 
 ### Claude Desktop
 

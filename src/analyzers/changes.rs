@@ -62,12 +62,12 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use chrono::{DateTime, TimeZone, Utc};
+use jiff::Timestamp;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::core::{percentile, AnalysisContext, Analyzer as AnalyzerTrait, Result};
-use crate::git::GitRepo;
+use crate::core::{percentile, AnalysisContext, Analyzer as AnalyzerTrait, Result, RowFilter};
+use crate::git::{Blamer, FileChurnEntry, GitRepo, Range};
 
 /// Weights for change-level defect prediction features.
 ///
@@ -192,13 +192,32 @@ impl AnalyzerTrait for Analyzer {
         "Predict which commits are likely to introduce bugs (JIT)"
     }
 
+    /// A commit is a row when it changed a selected file. Its score is
+    /// relative to all the commits of the window.
+    fn row_filter(&self) -> Option<RowFilter<Self::Output>> {
+        Some(|analysis, selection| {
+            analysis.commits.retain(|commit| {
+                commit
+                    .files_modified
+                    .iter()
+                    .any(|file| selection.contains(file))
+            });
+            analysis.summary = summarize(&analysis.commits);
+            analysis.churn_window = analysis.churn_window.take().map(|window| {
+                window
+                    .for_rows(analysis.commits.len())
+                    .without_all_history()
+            });
+        })
+    }
+
     fn requires_git(&self) -> bool {
         true
     }
 
     fn analyze(&self, ctx: &AnalysisContext<'_>) -> Result<Self::Output> {
-        let git_path = ctx
-            .git_path
+        let git_repo = ctx
+            .open_git()?
             .ok_or_else(|| crate::core::Error::git("Changes analyzer requires a git repository"))?;
 
         // Get commits from last N days
@@ -212,7 +231,7 @@ impl AnalyzerTrait for Analyzer {
         };
         if raw_commits.is_empty() {
             return Ok(Analysis {
-                generated_at: Utc::now(),
+                generated_at: Timestamp::now(),
                 period_days: self.days,
                 commits: Vec::new(),
                 summary: Summary::default(),
@@ -246,8 +265,13 @@ impl AnalyzerTrait for Analyzer {
             .unwrap_or(1);
 
         // Pre-compute file risk profiles once for all files
-        let file_profiles =
-            compute_file_risk_profiles(git_path, &all_files, &file_churn_data, max_churn_count);
+        let file_profiles = compute_file_risk_profiles(
+            ctx.root,
+            &git_repo.blamer()?,
+            &all_files,
+            &file_churn_data,
+            max_churn_count,
+        );
 
         // Build per-commit file risk signals
         let commit_file_risks: Vec<FileRiskSignals> = commits
@@ -275,49 +299,38 @@ impl AnalyzerTrait for Analyzer {
             .map(|(c, fr)| calculate_risk(c, &self.weights, &normalization, fr))
             .collect();
 
-        // Calculate percentile-based thresholds
-        let mut sorted_scores = scores.clone();
-        sorted_scores.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-
-        let risk_thresholds = risk_thresholds_of(&sorted_scores);
+        // An automated commit has a fixed score. It is not a rank among the
+        // commits of people, thus it is not a part of the thresholds.
+        let mut ranked_scores: Vec<f64> = commits
+            .iter()
+            .zip(&scores)
+            .filter(|(features, _)| !features.is_automated)
+            .map(|(_, score)| *score)
+            .collect();
+        ranked_scores.sort_by(f64::total_cmp);
+        let risk_thresholds = risk_thresholds_of(&ranked_scores);
 
         // Second pass: build commit risks with risk levels
-        let mut total_score = 0.0;
-        let mut high_risk_count = 0;
-        let mut medium_risk_count = 0;
-        let mut low_risk_count = 0;
-        let mut bug_fix_count = 0;
-
         let mut commit_risks: Vec<CommitRisk> = commits
             .iter()
             .zip(scores.iter())
             .zip(commit_file_risks)
             .map(|((features, &score), file_risk)| {
-                total_score += score;
-                if features.is_fix {
-                    bug_fix_count += 1;
-                }
-
-                let risk_level = get_risk_level(score, &risk_thresholds);
-                match risk_level {
-                    RiskLevel::High => high_risk_count += 1,
-                    RiskLevel::Medium => medium_risk_count += 1,
-                    RiskLevel::Low => low_risk_count += 1,
-                }
-
+                let risk_level = commit_risk_level(features, score, &risk_thresholds);
                 build_commit_risk(
                     features,
                     score,
                     &self.weights,
                     &normalization,
-                    &risk_thresholds,
+                    risk_level,
                     file_risk,
                 )
             })
             .collect();
 
         // The highest risk score is first. Of two commits with the same
-        // score, the newer one is first. The hash breaks a tie.
+        // score, the newer one is first, and a commit without a date is last.
+        // The hash breaks a tie.
         commit_risks.sort_by(|a, b| {
             b.risk_score
                 .total_cmp(&a.risk_score)
@@ -325,33 +338,44 @@ impl AnalyzerTrait for Analyzer {
                 .then_with(|| a.commit_hash.cmp(&b.commit_hash))
         });
 
-        let total_commits = commits.len();
-        let avg_risk_score = if total_commits > 0 {
-            total_score / total_commits as f64
-        } else {
-            0.0
-        };
-
         let churn_window = churn_window(commit_risks.len());
         Ok(Analysis {
-            generated_at: Utc::now(),
+            generated_at: Timestamp::now(),
             period_days: self.days,
+            summary: summarize(&commit_risks),
             commits: commit_risks,
-            summary: Summary {
-                total_commits,
-                high_risk_count,
-                medium_risk_count,
-                low_risk_count,
-                bug_fix_count,
-                avg_risk_score,
-                p50_risk_score: percentile(&sorted_scores, 50.0),
-                p95_risk_score: percentile(&sorted_scores, 95.0),
-            },
             weights: self.weights.clone(),
             normalization,
             risk_thresholds,
             churn_window,
         })
+    }
+}
+
+/// The numbers of the rows.
+fn summarize(commits: &[CommitRisk]) -> Summary {
+    if commits.is_empty() {
+        return Summary::default();
+    }
+    let count = |level: RiskLevel| {
+        commits
+            .iter()
+            .filter(|commit| commit.risk_level == level)
+            .count()
+    };
+    let mut scores: Vec<f64> = commits.iter().map(|commit| commit.risk_score).collect();
+    scores.sort_by(f64::total_cmp);
+    // The sum of sorted values does not depend on the order of the rows.
+    let avg_risk_score = scores.iter().sum::<f64>() / scores.len() as f64;
+    Summary {
+        total_commits: commits.len(),
+        high_risk_count: count(RiskLevel::High),
+        medium_risk_count: count(RiskLevel::Medium),
+        low_risk_count: count(RiskLevel::Low),
+        bug_fix_count: commits.iter().filter(|commit| commit.is_fix).count(),
+        avg_risk_score,
+        p50_risk_score: percentile(&scores, 50.0),
+        p95_risk_score: percentile(&scores, 95.0),
     }
 }
 
@@ -361,16 +385,34 @@ impl AnalyzerTrait for Analyzer {
 /// A window with enough commits has percentile thresholds: the level tells
 /// how a commit compares with the other commits of the window. A window with
 /// fewer commits has the fixed thresholds, because a percentile of a few
-/// scores is one of those scores.
+/// scores is one of those scores. A window in which a percentile is the
+/// lowest score also has the fixed thresholds, because each commit would then
+/// be at the threshold or above it.
 fn risk_thresholds_of(sorted_scores: &[f64]) -> RiskThresholds {
     if sorted_scores.len() < MIN_COMMITS_FOR_PERCENTILE_LEVELS {
         return RiskThresholds::default();
     }
+    let medium_threshold = percentile(sorted_scores, MEDIUM_RISK_PERCENTILE as f64);
+    if medium_threshold <= sorted_scores[0] {
+        return RiskThresholds::default();
+    }
     RiskThresholds {
         high_threshold: percentile(sorted_scores, HIGH_RISK_PERCENTILE as f64),
-        medium_threshold: percentile(sorted_scores, MEDIUM_RISK_PERCENTILE as f64),
+        medium_threshold,
         basis: ThresholdBasis::Percentile,
     }
+}
+
+/// The risk level of a commit. An automated commit always has a low risk.
+fn commit_risk_level(
+    features: &CommitFeatures,
+    score: f64,
+    thresholds: &RiskThresholds,
+) -> RiskLevel {
+    if features.is_automated {
+        return RiskLevel::Low;
+    }
+    get_risk_level(score, thresholds)
 }
 
 /// Raw commit data from git log.
@@ -385,7 +427,7 @@ struct CommitFeatures {
     commit_hash: String,
     author: String,
     message: String,
-    timestamp: DateTime<Utc>,
+    timestamp: Option<Timestamp>,
     is_fix: bool,
     is_automated: bool,
     entropy: f64,
@@ -403,7 +445,9 @@ struct CommitFeatures {
 struct FileRiskProfile {
     avg_cyclomatic: f64,
     churn_score: f64,
-    ownership_concentration: f64,
+    /// The share of the author with the most lines. It is absent when git
+    /// has no blame for the file, or when no author is known.
+    ownership_concentration: Option<f64>,
 }
 
 /// Accumulated churn data per file from git history.
@@ -426,7 +470,7 @@ pub struct FileRiskSignals {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Analysis {
-    pub generated_at: DateTime<Utc>,
+    pub generated_at: Timestamp,
     pub period_days: u32,
     pub commits: Vec<CommitRisk>,
     pub summary: Summary,
@@ -443,7 +487,10 @@ pub struct CommitRisk {
     pub commit_hash: String,
     pub author: String,
     pub message: String,
-    pub timestamp: DateTime<Utc>,
+    /// The date of the author. It is absent for a commit without a date. See
+    /// `crate::git::commit_date`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<Timestamp>,
     pub risk_score: f64,
     pub risk_level: RiskLevel,
     pub contributing_factors: HashMap<String, f64>,
@@ -451,6 +498,9 @@ pub struct CommitRisk {
     pub recommendations: Vec<String>,
     pub files_modified: Vec<String>,
     pub file_risk: FileRiskSignals,
+    /// The commit is a bug fix. `message` can be too short to tell it.
+    #[serde(skip)]
+    pub is_fix: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -602,7 +652,6 @@ fn commits_to_raw_commits(commits: &[crate::git::Commit]) -> Result<Vec<RawCommi
     let mut raw_commits = Vec::new();
 
     for commit in commits {
-        let timestamp = Utc.timestamp_opt(commit.timestamp, 0).single();
         let message = truncate_message(&commit.message);
 
         let mut lines_per_file: HashMap<String, i32> = HashMap::new();
@@ -628,7 +677,7 @@ fn commits_to_raw_commits(commits: &[crate::git::Commit]) -> Result<Vec<RawCommi
                 commit_hash: commit.sha.clone(),
                 author: commit.author.clone(),
                 message: message.clone(),
-                timestamp: timestamp.unwrap_or_else(Utc::now),
+                timestamp: crate::git::commit_date(commit.timestamp),
                 is_fix: is_bug_fix_commit(&commit.message),
                 is_automated: is_automated_commit(&message),
                 entropy,
@@ -671,9 +720,7 @@ fn parse_git_log(output: &str) -> Result<Vec<RawCommit>> {
             if parts.len() >= 4 {
                 let hash = parts[0].to_string();
                 let author = parts[1].to_string();
-                let timestamp = DateTime::parse_from_rfc3339(parts[2])
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now());
+                let timestamp = parts[2].parse().ok();
                 let message = truncate_message(parts[3]);
 
                 current = Some(RawCommit {
@@ -758,12 +805,16 @@ fn compute_state_dependent_features(
     raw_commits: Vec<RawCommit>,
 ) -> (Vec<CommitFeatures>, HashMap<String, FileChurnData>) {
     let mut author_commits: HashMap<String, i32> = HashMap::new();
-    let mut file_changes: HashMap<String, i32> = HashMap::new();
+    // The positions of the commits that changed each file.
+    let mut file_commits: HashMap<String, Vec<usize>> = HashMap::new();
     let mut file_authors: HashMap<String, HashSet<String>> = HashMap::new();
 
     let mut commits = Vec::new();
+    // The last commit that counted each earlier commit. A commit that changed
+    // more than one of the touched files thus counts one time.
+    let mut counted_by: Vec<usize> = Vec::new();
 
-    for raw in raw_commits {
+    for (position, raw) in raw_commits.into_iter().enumerate() {
         let mut features = raw.features;
         let author = features.author.clone();
 
@@ -775,7 +826,11 @@ fn compute_state_dependent_features(
         let mut prior_commits = 0;
 
         for file_path in &features.files_modified {
-            prior_commits += file_changes.get(file_path).unwrap_or(&0);
+            for &prior in file_commits.get(file_path).into_iter().flatten() {
+                if std::mem::replace(&mut counted_by[prior], position) != position {
+                    prior_commits += 1;
+                }
+            }
             if let Some(authors) = file_authors.get(file_path) {
                 for auth in authors {
                     unique_devs.insert(auth);
@@ -789,9 +844,10 @@ fn compute_state_dependent_features(
         commits.push(features.clone());
 
         // Update state AFTER processing (for future commits)
+        counted_by.push(position);
         *author_commits.entry(author.clone()).or_insert(0) += 1;
         for file in &features.files_modified {
-            *file_changes.entry(file.clone()).or_insert(0) += 1;
+            file_commits.entry(file.clone()).or_default().push(position);
             file_authors
                 .entry(file.clone())
                 .or_default()
@@ -800,13 +856,13 @@ fn compute_state_dependent_features(
     }
 
     // Build file churn data from accumulated state
-    let churn_data: HashMap<String, FileChurnData> = file_changes
+    let churn_data: HashMap<String, FileChurnData> = file_commits
         .into_iter()
-        .map(|(path, count)| {
+        .map(|(path, commits)| {
             (
                 path,
                 FileChurnData {
-                    commit_count: count,
+                    commit_count: commits.len() as i32,
                 },
             )
         })
@@ -815,34 +871,30 @@ fn compute_state_dependent_features(
     (commits, churn_data)
 }
 
-/// Compute file risk profiles for all unique files.
+/// Compute file risk profiles for all unique files, whose paths are relative
+/// to `root`.
 ///
-/// Uses complexity analysis and git blame in parallel via rayon.
-/// Falls back gracefully if any individual file fails.
+/// Uses complexity analysis and git blame in parallel via rayon. A file that
+/// has no complexity or no blame has no such signal.
 fn compute_file_risk_profiles(
-    git_path: &Path,
+    root: &Path,
+    blamer: &Blamer,
     files: &[String],
     file_churn: &HashMap<String, FileChurnData>,
     max_churn: i32,
 ) -> HashMap<String, FileRiskProfile> {
     use rayon::prelude::*;
-    use std::cell::RefCell;
 
     let complexity_analyzer = crate::analyzers::complexity::Analyzer::default();
-    let git_path_owned = git_path.to_path_buf();
-
-    thread_local! {
-        static THREAD_REPO: RefCell<Option<GitRepo>> = const { RefCell::new(None) };
-    }
+    crate::analyzers::complexity::warn_over_size_limit(root, files.iter().map(Path::new));
 
     files
         .par_iter()
         .map(|file| {
-            let abs_path = git_path.join(file);
             let mut profile = FileRiskProfile::default();
 
             // Complexity
-            if let Ok(result) = complexity_analyzer.analyze_file(&abs_path) {
+            if let Ok(result) = complexity_analyzer.analyze_file(&root.join(file)) {
                 profile.avg_cyclomatic = result.avg_cyclomatic;
             }
 
@@ -855,23 +907,21 @@ fn compute_file_risk_profiles(
                 };
             }
 
-            // Ownership concentration via blame (reuse thread-local repo handle)
-            THREAD_REPO.with(|cell| {
-                let mut repo_opt = cell.borrow_mut();
-                if repo_opt.is_none() {
-                    *repo_opt = GitRepo::open(&git_path_owned).ok();
-                }
-                if let Some(repo) = repo_opt.as_ref() {
-                    if let Ok(blame) = repo.blame(&abs_path) {
-                        let max_pct = blame
+            // Ownership concentration via blame
+            match blamer.blame(Path::new(file)) {
+                Ok(blame) => {
+                    profile.ownership_concentration = blame.and_then(|blame| {
+                        blame
                             .authors
                             .values()
-                            .map(|a| a.percentage)
-                            .fold(0.0f64, f64::max);
-                        profile.ownership_concentration = max_pct / 100.0;
-                    }
+                            .map(|author| author.percentage / 100.0)
+                            .max_by(f64::total_cmp)
+                    });
                 }
-            });
+                Err(error) => {
+                    tracing::warn!(%file, %error, "Git gave no blame for the file");
+                }
+            }
 
             (file.clone(), profile)
         })
@@ -897,8 +947,10 @@ fn aggregate_file_risk(
             max_churn = max_churn.max(profile.churn_score);
             // ownership_concentration is max author %. Diffusion = 1 - concentration.
             // Higher diffusion = more minor contributors = more defect-prone (Bird 2011).
-            let diffusion = 1.0 - profile.ownership_concentration;
-            max_diffusion = max_diffusion.max(diffusion);
+            // A file without a known author says nothing about its ownership.
+            if let Some(concentration) = profile.ownership_concentration {
+                max_diffusion = max_diffusion.max(1.0 - concentration);
+            }
         }
     }
 
@@ -958,35 +1010,65 @@ fn calculate_risk(
         return 0.05;
     }
 
-    let fix_norm = if features.is_fix { 1.0 } else { 0.0 };
-    let entropy_norm = safe_normalize(features.entropy, norm.max_entropy);
-    let la_norm = safe_normalize_int(features.lines_added, norm.max_lines_added);
-    let ld_norm = safe_normalize_int(features.lines_deleted, norm.max_lines_deleted);
-    let nf_norm = safe_normalize_int(features.num_files, norm.max_num_files);
-    let nuc_norm = safe_normalize_int(features.unique_changes, norm.max_unique_changes);
-    let ndev_norm = safe_normalize_int(features.num_developers, norm.max_num_developers);
-    // Experience is inverted: less experience = more risk
-    let exp_norm = 1.0 - safe_normalize_int(features.author_experience, norm.max_author_experience);
-
-    // File-level risk signals
-    let churn_norm = safe_normalize(file_risk.max_churn, norm.max_file_churn);
-    let complexity_norm = safe_normalize(file_risk.max_complexity, norm.max_file_complexity);
-    // ownership_diffusion is already 0-1 (1 - max_author_percentage)
-    let diffusion_norm = file_risk.ownership_diffusion;
-
-    let score = weights.la * la_norm
-        + weights.entropy * entropy_norm
-        + weights.fix * fix_norm
-        + weights.ld * ld_norm
-        + weights.nf * nf_norm
-        + weights.nuc * nuc_norm
-        + weights.ndev * ndev_norm
-        + weights.exp * exp_norm
-        + weights.file_churn * churn_norm
-        + weights.file_complexity * complexity_norm
-        + weights.ownership_diffusion * diffusion_norm;
-
+    let factors = risk_factors(features, weights, norm, file_risk);
+    // The sum of floating-point numbers depends on the sequence of its terms.
+    let score: f64 = factors.iter().map(|(_, value)| value).sum();
     score.clamp(0.0, 1.0)
+}
+
+/// The part of each feature in the risk score. The score is their sum.
+fn risk_factors(
+    features: &CommitFeatures,
+    weights: &Weights,
+    norm: &NormalizationStats,
+    file_risk: &FileRiskSignals,
+) -> [(&'static str, f64); 11] {
+    let fix = if features.is_fix { 1.0 } else { 0.0 };
+    // Experience is inverted: less experience = more risk
+    let inexperience =
+        1.0 - safe_normalize_int(features.author_experience, norm.max_author_experience);
+    [
+        (
+            "lines_added",
+            weights.la * safe_normalize_int(features.lines_added, norm.max_lines_added),
+        ),
+        (
+            "entropy",
+            weights.entropy * safe_normalize(features.entropy, norm.max_entropy),
+        ),
+        ("fix", weights.fix * fix),
+        (
+            "lines_deleted",
+            weights.ld * safe_normalize_int(features.lines_deleted, norm.max_lines_deleted),
+        ),
+        (
+            "num_files",
+            weights.nf * safe_normalize_int(features.num_files, norm.max_num_files),
+        ),
+        (
+            "unique_changes",
+            weights.nuc * safe_normalize_int(features.unique_changes, norm.max_unique_changes),
+        ),
+        (
+            "num_developers",
+            weights.ndev * safe_normalize_int(features.num_developers, norm.max_num_developers),
+        ),
+        ("experience", weights.exp * inexperience),
+        (
+            "file_churn",
+            weights.file_churn * safe_normalize(file_risk.max_churn, norm.max_file_churn),
+        ),
+        (
+            "file_complexity",
+            weights.file_complexity
+                * safe_normalize(file_risk.max_complexity, norm.max_file_complexity),
+        ),
+        // ownership_diffusion is already 0-1 (1 - max_author_percentage)
+        (
+            "ownership_diffusion",
+            weights.ownership_diffusion * file_risk.ownership_diffusion,
+        ),
+    ]
 }
 
 fn safe_normalize(value: f64, max: f64) -> f64 {
@@ -1024,56 +1106,13 @@ fn build_commit_risk(
     score: f64,
     weights: &Weights,
     norm: &NormalizationStats,
-    thresholds: &RiskThresholds,
+    risk_level: RiskLevel,
     file_risk: FileRiskSignals,
 ) -> CommitRisk {
-    let risk_level = get_risk_level(score, thresholds);
-
-    let mut factors = HashMap::new();
-    let fix_contrib = if features.is_fix { 1.0 } else { 0.0 } * weights.fix;
-    factors.insert("fix".to_string(), fix_contrib);
-    factors.insert(
-        "entropy".to_string(),
-        safe_normalize(features.entropy, norm.max_entropy) * weights.entropy,
-    );
-    factors.insert(
-        "lines_added".to_string(),
-        safe_normalize_int(features.lines_added, norm.max_lines_added) * weights.la,
-    );
-    factors.insert(
-        "lines_deleted".to_string(),
-        safe_normalize_int(features.lines_deleted, norm.max_lines_deleted) * weights.ld,
-    );
-    factors.insert(
-        "num_files".to_string(),
-        safe_normalize_int(features.num_files, norm.max_num_files) * weights.nf,
-    );
-    factors.insert(
-        "unique_changes".to_string(),
-        safe_normalize_int(features.unique_changes, norm.max_unique_changes) * weights.nuc,
-    );
-    factors.insert(
-        "num_developers".to_string(),
-        safe_normalize_int(features.num_developers, norm.max_num_developers) * weights.ndev,
-    );
-    factors.insert(
-        "experience".to_string(),
-        (1.0 - safe_normalize_int(features.author_experience, norm.max_author_experience))
-            * weights.exp,
-    );
-    factors.insert(
-        "file_churn".to_string(),
-        safe_normalize(file_risk.max_churn, norm.max_file_churn) * weights.file_churn,
-    );
-    factors.insert(
-        "file_complexity".to_string(),
-        safe_normalize(file_risk.max_complexity, norm.max_file_complexity)
-            * weights.file_complexity,
-    );
-    factors.insert(
-        "ownership_diffusion".to_string(),
-        file_risk.ownership_diffusion * weights.ownership_diffusion,
-    );
+    let factors: HashMap<String, f64> = risk_factors(features, weights, norm, &file_risk)
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value))
+        .collect();
 
     let recommendations = generate_recommendations(features, score, &factors, &file_risk);
 
@@ -1088,6 +1127,7 @@ fn build_commit_risk(
         recommendations,
         files_modified: features.files_modified.clone(),
         file_risk,
+        is_fix: features.is_fix,
     }
 }
 
@@ -1183,6 +1223,44 @@ mod tests {
             .filter(|score| get_risk_level(**score, &thresholds) == RiskLevel::High)
             .collect();
         assert_eq!(high.len(), 2);
+    }
+
+    /// A percentile of equal scores is the score itself, and each commit
+    /// would then be a high risk.
+    #[test]
+    fn test_equal_scores_have_the_fixed_thresholds() {
+        let equal = vec![0.2; 24];
+        let thresholds = risk_thresholds_of(&equal);
+        assert_eq!(thresholds.basis, ThresholdBasis::Absolute);
+        assert_eq!(get_risk_level(0.2, &thresholds), RiskLevel::Low);
+
+        let mut mostly_equal = vec![0.2; 28];
+        mostly_equal.extend([0.4, 0.5]);
+        let thresholds = risk_thresholds_of(&mostly_equal);
+        assert_eq!(get_risk_level(0.2, &thresholds), RiskLevel::Low);
+    }
+
+    /// A commit that touched two files is one prior commit of a change of
+    /// the same two files.
+    #[test]
+    fn test_unique_changes_counts_each_prior_commit_one_time() {
+        let commit = |files: &[&str]| RawCommit {
+            features: CommitFeatures {
+                author: "A".to_string(),
+                files_modified: files.iter().map(|file| file.to_string()).collect(),
+                ..Default::default()
+            },
+        };
+        let (commits, churn) = compute_state_dependent_features(vec![
+            commit(&["a.rs", "b.rs"]),
+            commit(&["a.rs", "b.rs"]),
+            commit(&["b.rs"]),
+            commit(&["a.rs", "b.rs"]),
+        ]);
+        let prior: Vec<i32> = commits.iter().map(|commit| commit.unique_changes).collect();
+        assert_eq!(prior, [0, 1, 2, 3]);
+        assert_eq!(churn["a.rs"].commit_count, 3);
+        assert_eq!(churn["b.rs"].commit_count, 4);
     }
 
     #[test]
@@ -1474,10 +1552,13 @@ mod tests {
 /// Result of analyzing a branch diff.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiffResult {
-    pub generated_at: DateTime<Utc>,
+    pub generated_at: Timestamp,
     pub source_branch: String,
     pub target_branch: String,
     pub merge_base: String,
+    /// The head is the working tree.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worktree: bool,
     pub score: f64,
     pub level: RiskLevel,
     pub lines_added: i32,
@@ -1493,41 +1574,63 @@ pub struct DiffResult {
 impl Analyzer {
     /// Analyze the diff between current branch and target branch.
     /// If target is empty, auto-detects the default branch (main/master).
+    /// `repo_path` is a repository or a directory in one. The risk is that of
+    /// the commits and the files that change the directory.
     pub fn analyze_diff(&self, repo_path: &Path, target: Option<&str>) -> Result<DiffResult> {
-        // Get current branch name
+        self.analyze_range(&Range::new(repo_path, target, false)?)
+    }
+
+    /// Analyze the changes of a range. With the working tree as the head, the
+    /// changes without a commit are a part of the lines and of the files, and
+    /// not of the commits.
+    pub fn analyze_range(&self, range: &Range) -> Result<DiffResult> {
+        let repo_path = range.directory();
         let source_branch = get_current_branch(repo_path)?;
+        let merge_base = range.base.clone();
 
-        // Auto-detect target if not specified
-        let target_branch = match target {
-            Some(t) => t.to_string(),
-            None => detect_default_branch(repo_path)?,
-        };
-
-        // Find merge-base
-        let merge_base = get_merge_base(repo_path, &target_branch, "HEAD")?;
-
-        // Get diff stats
-        let (lines_added, lines_deleted, files_modified) = get_diff_stats(repo_path, &merge_base)?;
+        let changes = range.file_changes()?;
+        let lines_added: i32 = changes.iter().map(|change| change.additions as i32).sum();
+        let lines_deleted: i32 = changes.iter().map(|change| change.deletions as i32).sum();
+        let files_modified = changes.len() as i32;
 
         // Count commits between merge-base and HEAD
         let commit_count = get_commit_count(repo_path, &merge_base)?;
 
         // Get lines per file for entropy calculation
-        let lines_per_file = get_lines_per_file(repo_path, &merge_base)?;
+        let lines_per_file: HashMap<String, i32> = changes
+            .iter()
+            .map(|change| {
+                let lines = change.additions as i32 + change.deletions as i32;
+                (change.path.to_string_lossy().to_string(), lines)
+            })
+            .collect();
         let entropy = calculate_entropy(&lines_per_file);
 
         // Compute file-level risk signals for the diff's files
         let diff_files: Vec<String> = lines_per_file.keys().cloned().collect();
 
         // Build churn data from full repo history for touched files
-        let file_churn = build_churn_for_files(repo_path, &diff_files)?;
+        let repo = GitRepo::open(repo_path)?;
+        let history = repo.file_churn(&diff_files)?;
+        let file_churn: HashMap<String, FileChurnData> = history
+            .iter()
+            .map(|(path, entry)| {
+                let commit_count = entry.commit_count();
+                (path.clone(), FileChurnData { commit_count })
+            })
+            .collect();
         let max_churn_count = file_churn
             .values()
             .map(|c| c.commit_count)
             .max()
             .unwrap_or(1);
-        let file_profiles =
-            compute_file_risk_profiles(repo_path, &diff_files, &file_churn, max_churn_count);
+        let file_profiles = compute_file_risk_profiles(
+            repo_path,
+            &repo.blamer()?,
+            &diff_files,
+            &file_churn,
+            max_churn_count,
+        );
 
         let file_risk = if diff_files.is_empty() {
             FileRiskSignals::default()
@@ -1545,6 +1648,8 @@ impl Analyzer {
             num_files: files_modified,
             entropy,
             unique_changes: commit_count,
+            num_developers: developers_before(&repo, &merge_base, &history)?,
+            author_experience: experience_before(&repo, &merge_base, uncommitted_author(range))?,
             is_fix: false,
             is_automated: false,
             ..Default::default()
@@ -1555,41 +1660,17 @@ impl Analyzer {
         let thresholds = RiskThresholds::default();
         let level = get_risk_level(score, &thresholds);
 
-        // Build contributing factors
-        let mut factors = HashMap::new();
-        factors.insert(
-            "entropy".to_string(),
-            safe_normalize(entropy, norm.max_entropy) * self.weights.entropy,
-        );
-        factors.insert(
-            "lines_added".to_string(),
-            safe_normalize_int(lines_added, norm.max_lines_added) * self.weights.la,
-        );
-        factors.insert(
-            "lines_deleted".to_string(),
-            safe_normalize_int(lines_deleted, norm.max_lines_deleted) * self.weights.ld,
-        );
-        factors.insert(
-            "num_files".to_string(),
-            safe_normalize_int(files_modified, norm.max_num_files) * self.weights.nf,
-        );
-        factors.insert(
-            "commits".to_string(),
-            safe_normalize_int(commit_count, norm.max_unique_changes) * self.weights.nuc,
-        );
-        factors.insert(
-            "file_churn".to_string(),
-            safe_normalize(file_risk.max_churn, norm.max_file_churn) * self.weights.file_churn,
-        );
-        factors.insert(
-            "file_complexity".to_string(),
-            safe_normalize(file_risk.max_complexity, norm.max_file_complexity)
-                * self.weights.file_complexity,
-        );
-        factors.insert(
-            "ownership_diffusion".to_string(),
-            file_risk.ownership_diffusion * self.weights.ownership_diffusion,
-        );
+        // Build contributing factors. A diff is not a fix or a feature, and
+        // its `unique_changes` are its commits.
+        let factors: HashMap<String, f64> =
+            risk_factors(&features, &self.weights, &norm, &file_risk)
+                .into_iter()
+                .filter(|(name, _)| *name != "fix")
+                .map(|(name, value)| match name {
+                    "unique_changes" => ("commits".to_string(), value),
+                    _ => (name.to_string(), value),
+                })
+                .collect();
 
         // Generate recommendations
         let recommendations = generate_diff_recommendations(
@@ -1603,10 +1684,11 @@ impl Analyzer {
         );
 
         Ok(DiffResult {
-            generated_at: Utc::now(),
+            generated_at: Timestamp::now(),
             source_branch,
-            target_branch,
+            target_branch: range.target.clone(),
             merge_base,
+            worktree: range.is_worktree(),
             score,
             level,
             lines_added,
@@ -1641,83 +1723,58 @@ fn get_current_branch(repo_path: &Path) -> Result<String> {
     repo.current_branch()
 }
 
-pub(crate) fn detect_default_branch(repo_path: &Path) -> Result<String> {
-    let repo = GitRepo::open(repo_path)?;
-    // Try main first
-    for branch in ["main", "master", "origin/main", "origin/master"] {
-        if repo.ref_exists(branch) {
-            return Ok(branch.to_string());
-        }
-    }
-
-    Err(crate::core::Error::git(
-        "Could not detect default branch (main/master)",
-    ))
-}
-
-fn get_merge_base(repo_path: &Path, ref1: &str, ref2: &str) -> Result<String> {
-    let repo = GitRepo::open(repo_path)?;
-    repo.merge_base(ref1, ref2)
-}
-
-fn get_diff_stats(repo_path: &Path, merge_base: &str) -> Result<(i32, i32, i32)> {
-    let repo = GitRepo::open(repo_path)?;
-    let changes = repo.diff_stats(merge_base, "HEAD")?;
-
-    let mut added = 0i32;
-    let mut deleted = 0i32;
-
-    for change in &changes {
-        added += change.additions as i32;
-        deleted += change.deletions as i32;
-    }
-
-    Ok((added, deleted, changes.len() as i32))
-}
-
 fn get_commit_count(repo_path: &Path, merge_base: &str) -> Result<i32> {
     let repo = GitRepo::open(repo_path)?;
     repo.commit_count(merge_base, "HEAD")
 }
 
-fn get_lines_per_file(repo_path: &Path, merge_base: &str) -> Result<HashMap<String, i32>> {
-    let repo = GitRepo::open(repo_path)?;
-    let changes = repo.diff_stats(merge_base, "HEAD")?;
-
-    let mut result = HashMap::new();
-    for change in changes {
-        let path_str = change.path.to_string_lossy().to_string();
-        let lines = change.additions as i32 + change.deletions as i32;
-        result.insert(path_str, lines);
-    }
-
-    Ok(result)
+/// The number of people who changed the files before the branch.
+fn developers_before(
+    repo: &GitRepo,
+    merge_base: &str,
+    history: &HashMap<String, FileChurnEntry>,
+) -> Result<i32> {
+    let branch: HashSet<String> = repo
+        .commits_between(merge_base, "HEAD")?
+        .into_iter()
+        .collect();
+    let developers: HashSet<&str> = history
+        .values()
+        .flat_map(|entry| &entry.commits)
+        .filter(|(sha, _)| !branch.contains(*sha))
+        .map(|(_, author)| author.as_str())
+        .collect();
+    Ok(developers.len() as i32)
 }
 
-/// Build churn data (commit count + author set) for a specific set of files.
-///
-/// Uses path-filtered git log so only commits touching the requested files
-/// are scanned, rather than the entire repository history.
-fn build_churn_for_files(
-    repo_path: &Path,
-    files: &[String],
-) -> Result<HashMap<String, FileChurnData>> {
-    let repo = GitRepo::open(repo_path)?;
-    let git_churn = repo.file_churn(files)?;
+/// The number of commits before the branch of its author. A branch of more
+/// than one author has the value of the author with the fewest commits.
+fn experience_before(repo: &GitRepo, merge_base: &str, uncommitted: Option<String>) -> Result<i32> {
+    let before = repo.commits_by_author(merge_base)?;
+    let branch = repo.commits_by_author(&format!("{merge_base}..HEAD"))?;
+    Ok(branch
+        .keys()
+        .chain(&uncommitted)
+        .map(|author| before.get(author).copied().unwrap_or(0))
+        .min()
+        .unwrap_or(0))
+}
 
-    let churn = git_churn
-        .into_iter()
-        .map(|(path, entry)| {
-            (
-                path,
-                FileChurnData {
-                    commit_count: entry.commit_count,
-                },
-            )
-        })
-        .collect();
-
-    Ok(churn)
+/// The author that git gives to a commit of the working tree. `None` for a
+/// range without a change in the working tree, and when git knows no author.
+fn uncommitted_author(range: &Range) -> Option<String> {
+    if !range.has_uncommitted_changes().unwrap_or(false) {
+        return None;
+    }
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(range.directory())
+        .args(["var", "GIT_AUTHOR_IDENT"])
+        .output()
+        .ok()?;
+    let identity = String::from_utf8_lossy(&output.stdout);
+    let (name, _) = identity.split_once(" <")?;
+    output.status.success().then(|| name.to_string())
 }
 
 fn generate_diff_recommendations(
@@ -1879,7 +1936,7 @@ mod diff_tests {
             FileRiskProfile {
                 avg_cyclomatic: 15.0,
                 churn_score: 0.9,
-                ownership_concentration: 0.85, // diffusion = 0.15
+                ownership_concentration: Some(0.85), // diffusion = 0.15
             },
         );
         profiles.insert(
@@ -1887,7 +1944,7 @@ mod diff_tests {
             FileRiskProfile {
                 avg_cyclomatic: 5.0,
                 churn_score: 0.3,
-                ownership_concentration: 0.5, // diffusion = 0.5
+                ownership_concentration: Some(0.5), // diffusion = 0.5
             },
         );
 

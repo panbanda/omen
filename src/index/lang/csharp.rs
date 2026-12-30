@@ -13,16 +13,36 @@ const USING_DIRECTIVE: &str = "using_directive";
 const FILE_SCOPED_NAMESPACE_DECLARATION: &str = "file_scoped_namespace_declaration";
 const STATIC_KEYWORD: &str = "static";
 
-use crate::index::calls::{split_type, Call, CallSyntax, Callee, LocalName};
+use crate::index::calls::{split_type, value_range, Call, CallSyntax, Callee, LocalName};
 use crate::index::model::{Receiver, ReferenceKind};
 
 const VARIABLE_DECLARATION: &str = "variable_declaration";
 const FIELD_DECLARATION: &str = "field_declaration";
 const PROPERTY_DECLARATION: &str = "property_declaration";
 const FOREACH_STATEMENT: &str = "foreach_statement";
+const DECLARATION_PATTERN: &str = "declaration_pattern";
+const RECURSIVE_PATTERN: &str = "recursive_pattern";
+const VAR_PATTERN: &str = "var_pattern";
+const DECLARATION_EXPRESSION: &str = "declaration_expression";
+const CATCH_DECLARATION: &str = "catch_declaration";
+const VARIABLE_DESIGNATION: &str = "parenthesized_variable_designation";
+
+/// The nodes that bind a name in an expression or in a `catch` clause.
+const PATTERN_KINDS: &[&str] = &[
+    DECLARATION_PATTERN,
+    RECURSIVE_PATTERN,
+    VAR_PATTERN,
+    DECLARATION_EXPRESSION,
+    CATCH_DECLARATION,
+    VARIABLE_DESIGNATION,
+];
+const CONVERSION_OPERATOR_DECLARATION: &str = "conversion_operator_declaration";
 const CONSTRUCTOR_INITIALIZER: &str = "constructor_initializer";
 const IDENTIFIER: &str = "identifier";
 const IMPLICIT_OBJECT_CREATION_EXPRESSION: &str = "implicit_object_creation_expression";
+
+const MEMBER_BINDING_EXPRESSION: &str = "member_binding_expression";
+const CONDITIONAL_ACCESS_EXPRESSION: &str = "conditional_access_expression";
 
 const CALL_SYNTAX: CallSyntax = CallSyntax {
     calls: &[("invocation_expression", "function", "arguments")],
@@ -54,6 +74,7 @@ const NAMESPACE_DECLARATION: &str = "namespace_declaration";
 const VARIABLE_DECLARATOR: &str = "variable_declarator";
 const ATTRIBUTE_LIST: &str = "attribute_list";
 const MODIFIER: &str = "modifier";
+const TYPE_PARAMETER_LIST: &str = "type_parameter_list";
 const BASE_LIST: &str = "base_list";
 const GENERIC_NAME: &str = "generic_name";
 const STRUCT_KEYWORD: &str = "struct";
@@ -202,7 +223,7 @@ fn implicit_construction<'tree>(
     let arguments = node
         .named_children(&mut cursor)
         .find(|child| child.kind() == "argument_list")
-        .map_or(0, |list| list.named_child_count());
+        .map_or(0, crate::index::extract::item_count);
     Some(Call {
         callee: Callee {
             name_node: node,
@@ -213,6 +234,65 @@ fn implicit_construction<'tree>(
         kind: ReferenceKind::Construct,
         arguments: vec![crate::index::calls::Argument::Other; arguments],
     })
+}
+
+/// `value?.Name()`. The receiver is the condition of the expression that
+/// contains the call.
+fn conditional_call<'tree>(
+    node: Node<'tree>,
+    member: Node<'tree>,
+    context: &Context<'_, 'tree>,
+) -> Option<Call<'tree>> {
+    let condition = context
+        .ancestors
+        .iter()
+        .rev()
+        .filter(|parent| parent.kind() == CONDITIONAL_ACCESS_EXPRESSION)
+        .filter_map(|parent| parent.child_by_field_name("condition"))
+        .find(|condition| condition.end_byte() <= node.start_byte())?;
+    let name = member.child_by_field_name("name")?;
+    let name_node = match name.kind() {
+        GENERIC_NAME => name.named_child(0)?,
+        _ => name,
+    };
+    let (receiver, qualifier) = CALL_SYNTAX.before_name(condition, context);
+    let arguments = node
+        .child_by_field_name("arguments")
+        .map_or(0, crate::index::extract::item_count);
+    Some(Call {
+        callee: Callee {
+            target: None,
+            name_node,
+            receiver,
+            qualifier,
+        },
+        kind: ReferenceKind::Call,
+        arguments: vec![crate::index::calls::Argument::Other; arguments],
+    })
+}
+
+/// The bytes in which a name of a pattern is visible, when this is not the
+/// block that contains the pattern. The name of an `if` condition is visible
+/// in the full block, also after the `if` statement.
+fn pattern_block(context: &Context<'_, '_>) -> Option<std::ops::Range<usize>> {
+    context
+        .ancestors
+        .iter()
+        .rev()
+        .find(|scope| {
+            [
+                "block",
+                "switch_section",
+                "switch_expression_arm",
+                "catch_clause",
+                "while_statement",
+                "for_statement",
+                FOREACH_STATEMENT,
+                LAMBDA_EXPRESSION,
+            ]
+            .contains(&scope.kind())
+        })
+        .map(|scope| scope.byte_range())
 }
 
 impl LanguageSpec for CSharp {
@@ -244,7 +324,7 @@ impl LanguageSpec for CSharp {
             ANONYMOUS_METHOD_EXPRESSION,
             "constructor_declaration",
             "operator_declaration",
-            "conversion_operator_declaration",
+            CONVERSION_OPERATOR_DECLARATION,
         ]
     }
 
@@ -269,6 +349,7 @@ impl LanguageSpec for CSharp {
     fn local_kinds(&self) -> Vec<&'static str> {
         let mut kinds = self.call_syntax().local_kinds();
         kinds.extend([VARIABLE_DECLARATION, FOREACH_STATEMENT, LAMBDA_EXPRESSION]);
+        kinds.extend(PATTERN_KINDS);
         kinds
     }
 
@@ -278,6 +359,15 @@ impl LanguageSpec for CSharp {
             CONSTRUCTOR_INITIALIZER,
             FOREACH_STATEMENT,
             FIELD_DECLARATION,
+            DECLARATION_PATTERN,
+            RECURSIVE_PATTERN,
+            VAR_PATTERN,
+            DECLARATION_EXPRESSION,
+            CATCH_DECLARATION,
+            VARIABLE_DESIGNATION,
+            GENERIC_NAME,
+            MEMBER_BINDING_EXPRESSION,
+            CONDITIONAL_ACCESS_EXPRESSION,
         ]
     }
 
@@ -286,6 +376,10 @@ impl LanguageSpec for CSharp {
     fn call<'tree>(&self, node: Node<'tree>, context: &Context<'_, 'tree>) -> Option<Call<'tree>> {
         if node.kind() == IMPLICIT_OBJECT_CREATION_EXPRESSION {
             return implicit_construction(node, context);
+        }
+        let function = node.child_by_field_name("function");
+        if let Some(member) = function.filter(|member| member.kind() == MEMBER_BINDING_EXPRESSION) {
+            return conditional_call(node, member, context);
         }
         if node.kind() != CONSTRUCTOR_INITIALIZER {
             return self.call_syntax().call(node, context);
@@ -303,7 +397,7 @@ impl LanguageSpec for CSharp {
         let arguments = node
             .named_children(&mut cursor)
             .last()
-            .map_or(0, |arguments| arguments.named_child_count());
+            .map_or(0, crate::index::extract::item_count);
         Some(Call {
             callee: Callee {
                 target: None,
@@ -327,13 +421,29 @@ impl LanguageSpec for CSharp {
             let name = field("left").filter(|name| name.kind() == IDENTIFIER);
             if let (Some(name), Some(values)) = (name, field("right")) {
                 out.push(LocalName {
-                    name: context.text(name),
                     type_name: field("type").map(|declared| context.text(declared)),
-                    value_start: Some(values.start_byte()),
-                    is_parameter: false,
+                    value: Some(value_range(values)),
                     element: true,
-                    result_index: None,
-                    visible: None,
+                    visible: field("body").map(|body| body.byte_range()),
+                    ..LocalName::untyped(context.text(name))
+                });
+            }
+            return;
+        }
+        if PATTERN_KINDS.contains(&node.kind()) {
+            // `value is Type name`, `out Type name`, and `catch (Type name)`.
+            // `var` gives no type, and a designation in parentheses has none.
+            let type_name = node
+                .child_by_field_name("type")
+                .map(|declared| context.text(declared))
+                .filter(|declared| declared != "var");
+            let visible = pattern_block(context);
+            let mut cursor = node.walk();
+            for name in node.children_by_field_name("name", &mut cursor) {
+                out.push(LocalName {
+                    type_name: type_name.clone(),
+                    visible: visible.clone(),
+                    ..LocalName::untyped(context.text(name))
                 });
             }
             return;
@@ -345,13 +455,8 @@ impl LanguageSpec for CSharp {
                 .filter(|parameters| parameters.kind() == "implicit_parameter");
             if let Some(name) = parameter {
                 out.push(LocalName {
-                    name: context.text(name),
-                    type_name: None,
-                    value_start: None,
                     is_parameter: true,
-                    element: false,
-                    result_index: None,
-                    visible: None,
+                    ..LocalName::untyped(context.text(name))
                 });
             }
             return;
@@ -363,6 +468,14 @@ impl LanguageSpec for CSharp {
         let type_name = node
             .child_by_field_name("type")
             .map(|type_name| context.text(type_name));
+        // A variable of `for`, `using`, and `fixed` is visible in the statement.
+        let visible = context
+            .ancestors
+            .last()
+            .filter(|parent| {
+                ["for_statement", "using_statement", "fixed_statement"].contains(&parent.kind())
+            })
+            .map(|statement| statement.byte_range());
         let mut cursor = node.walk();
         for declarator in node.named_children(&mut cursor) {
             if declarator.kind() != VARIABLE_DECLARATOR {
@@ -374,15 +487,13 @@ impl LanguageSpec for CSharp {
             let value = declarator
                 .named_child(declarator.named_child_count().saturating_sub(1) as u32)
                 .filter(|value| *value != name);
-            out.push(LocalName {
-                name: context.text(name),
+            let local = LocalName {
                 type_name: type_name.clone(),
-                value_start: value.map(|value| value.start_byte()),
-                is_parameter: false,
-                element: false,
-                result_index: None,
-                visible: None,
-            });
+                value: value.map(value_range),
+                visible: visible.clone(),
+                ..LocalName::untyped(context.text(name))
+            };
+            out.push(local.with_cast(value, context));
         }
     }
 
@@ -425,11 +536,14 @@ impl LanguageSpec for CSharp {
         vec![NAMESPACE_DECLARATION, FILE_SCOPED_NAMESPACE_DECLARATION]
     }
 
+    fn is_file_namespace(&self, node: Node<'_>) -> bool {
+        node.kind() == FILE_SCOPED_NAMESPACE_DECLARATION
+    }
+
     /// The full name of a namespace includes the namespaces that contain it.
     fn module_name(&self, node: Node<'_>, context: &Context<'_, '_>) -> Option<String> {
-        let mut parts = context.path();
-        parts.push(context.text(node.child_by_field_name("name")?));
-        Some(parts.join("."))
+        let name = context.text(node.child_by_field_name("name")?);
+        Some(context.path().child(&name).join("."))
     }
 
     fn definitions(&self) -> Vec<DefinitionRule> {
@@ -443,13 +557,35 @@ impl LanguageSpec for CSharp {
             ATTRIBUTE_LIST,
             MODIFIER,
             BASE_LIST,
+            TYPE_PARAMETER_LIST,
             GENERIC_NAME,
             STRUCT_KEYWORD,
         ]
     }
 
+    fn conversion_kinds(&self) -> Vec<&'static str> {
+        vec![CONVERSION_OPERATOR_DECLARATION]
+    }
+
+    fn converted_types(&self, node: Node<'_>, context: &Context<'_, '_>) -> Vec<String> {
+        let mut cursor = node.walk();
+        let mut children = node.children(&mut cursor);
+        if !children.any(|child| child.kind() == "implicit") {
+            return Vec::new();
+        }
+        let parameter = node
+            .child_by_field_name("parameters")
+            .and_then(|parameters| parameters.named_child(0))
+            .and_then(|parameter| parameter.child_by_field_name("type"));
+        [node.child_by_field_name("type"), parameter]
+            .into_iter()
+            .flatten()
+            .map(|converted| split_type(&context.text(converted)).1)
+            .collect()
+    }
+
     fn comment_kinds(&self) -> &'static [&'static str] {
-        &["comment"]
+        &["comment", "documentation_comment"]
     }
 
     /// A lambda or an anonymous method has a name only when a declaration
@@ -518,7 +654,9 @@ impl LanguageSpec for CSharp {
             }
             _ => {}
         }
+        draft.type_parameters = type_parameters(node, context);
         if draft.kind.is_type() {
+            draft.partial = has_modifier(node, &["partial"], context);
             let mut cursor = node.walk();
             let bases = node
                 .children(&mut cursor)
@@ -526,11 +664,16 @@ impl LanguageSpec for CSharp {
             if let Some(bases) = bases {
                 let mut cursor = bases.walk();
                 for base in bases.named_children(&mut cursor) {
+                    // The arguments of a primary constructor and a comment are not types.
+                    if ["argument_list", "comment"].contains(&base.kind()) {
+                        continue;
+                    }
                     let name = match base.kind() {
                         GENERIC_NAME => base.named_child(0).unwrap_or(base),
                         _ => base,
                     };
                     draft.supertypes.push(context.text(name));
+                    draft.supertype_arguments.push(type_argument_count(base));
                 }
             }
         }
@@ -593,8 +736,7 @@ impl LanguageSpec for CSharp {
             return None;
         }
         let name = context.text(node.child_by_field_name("name")?);
-        let mut path = context.path();
-        path.push(name.clone());
+        let path = context.path().child(&name);
         Some(Scope {
             node,
             name,
@@ -606,10 +748,98 @@ impl LanguageSpec for CSharp {
     }
 }
 
+/// The names of the type parameters of a declaration.
+fn type_parameters(node: Node<'_>, context: &Context<'_, '_>) -> Vec<String> {
+    let mut cursor = node.walk();
+    let list = node
+        .children(&mut cursor)
+        .find(|child| child.kind() == "type_parameter_list");
+    let Some(list) = list else {
+        return Vec::new();
+    };
+    let mut cursor = list.walk();
+    let names = list
+        .named_children(&mut cursor)
+        .filter_map(|parameter| parameter.child_by_field_name("name"))
+        .map(|name| context.text(name))
+        .collect();
+    names
+}
+
+/// The number of type arguments of the last name of a type.
+fn type_argument_count(mut node: Node<'_>) -> usize {
+    loop {
+        let inner = match node.kind() {
+            GENERIC_NAME => {
+                let mut cursor = node.walk();
+                let list = node
+                    .named_children(&mut cursor)
+                    .find(|child| child.kind() == "type_argument_list");
+                return list.map_or(0, |list| {
+                    let mut cursor = list.walk();
+                    let count = list
+                        .named_children(&mut cursor)
+                        .filter(|child| child.kind() != "comment")
+                        .count();
+                    count
+                });
+            }
+            "primary_constructor_base_type" => node.child_by_field_name("type"),
+            "qualified_name" | "alias_qualified_name" => node.child_by_field_name("name"),
+            _ => None,
+        };
+        let Some(inner) = inner else {
+            return 0;
+        };
+        node = inner;
+    }
+}
+
+/// The namespaces of the `global using` directives of a file. They come
+/// before each other declaration.
+pub fn global_usings(root: Node<'_>, source: &[u8]) -> Vec<String> {
+    let mut cursor = root.walk();
+    let found = root
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() == USING_DIRECTIVE)
+        .filter(|using| {
+            using.child(0).is_some_and(|first| first.kind() == "global")
+                && using.child_by_field_name("name").is_none()
+        })
+        .filter_map(|using| {
+            let path = using.named_child(0)?.utf8_text(source).ok()?;
+            Some(path.split_whitespace().collect())
+        })
+        .collect();
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use crate::core::Language;
     use crate::index::extract::testing::{keys, rows, symbols};
+
+    #[test]
+    fn test_a_documentation_comment_is_the_doc_of_the_definition_after_it() {
+        for (source, expected) in [
+            ("/// One.\nclass A {}\n", Some("/// One.")),
+            (
+                "/// One.\r\n/// Two.\r\nclass A {}\r\n",
+                Some("/// One.\r\n/// Two."),
+            ),
+            ("// One.\n/// Two.\nclass A {}\n", Some("// One.\n/// Two.")),
+            ("/// One.\n// Two.\nclass A {}\n", Some("/// One.\n// Two.")),
+            ("/** One. */\nclass A {}\n", Some("/** One. */")),
+            ("/// One.\n\nclass A {}\n", None),
+        ] {
+            let found = symbols(Language::CSharp, source);
+            assert_eq!(found[0].name, "A", "{source:?}");
+            assert_eq!(found[0].doc.as_deref(), expected, "{source:?}");
+        }
+        let method = "class A\n{\n    /// One.\n    void F() {}\n}\n";
+        let found = symbols(Language::CSharp, method);
+        assert_eq!(found[1].doc.as_deref(), Some("/// One."));
+    }
 
     #[test]
     fn test_types() {

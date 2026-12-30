@@ -190,41 +190,14 @@ impl PythonComprehensionOperator {
         prefix: &str,
         counter: &mut u32,
     ) -> Option<Mutant> {
-        // Find the for_in_clause child
-        let mut for_clause = None;
-        for child in node.children(&mut node.walk()) {
-            if child.kind() == "for_in_clause" {
-                for_clause = Some(child);
-                break;
-            }
-        }
+        let if_clause = node
+            .children(&mut node.walk())
+            .find(|child| child.kind() == "if_clause")?;
 
-        let for_clause = for_clause?;
-
-        // Find if_clause within for_in_clause
-        let mut if_clause = None;
-        for child in for_clause.children(&mut for_clause.walk()) {
-            if child.kind() == "if_clause" {
-                if_clause = Some(child);
-                break;
-            }
-        }
-
-        let if_clause = if_clause?;
-
-        // Get the full comprehension text
         let node_text = node.utf8_text(&result.source).ok()?;
-        let if_text = if_clause.utf8_text(&result.source).ok()?;
-
-        // Create the new comprehension without the if clause
-        let new_text = node_text.replace(if_text, "").trim().to_string();
-
-        // Clean up extra whitespace
-        let new_text = new_text
-            .replace("  ", " ")
-            .replace(" ]", "]")
-            .replace(" }", "}")
-            .replace(" )", ")");
+        let before = &node_text[..if_clause.start_byte() - node.start_byte()];
+        let after = &node_text[if_clause.end_byte() - node.start_byte()..];
+        let new_text = format!("{}{}", before.trim_end(), after);
 
         *counter += 1;
         let start = node.start_position();
@@ -286,7 +259,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Python tree-sitter grammar needs investigation for filtered comprehensions"]
     fn test_remove_filter_from_comprehension() {
         let code = b"result = [x for x in items if x > 0]";
         let result = parse_py(code);
@@ -408,7 +380,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Python tree-sitter grammar needs investigation for complex filters"]
     fn test_comprehension_with_complex_filter() {
         let code = b"result = [x for x in items if x > 0 and x < 100]";
         let result = parse_py(code);

@@ -7,6 +7,9 @@
 //! - >= -> <, <=, >, ==, !=
 //! - == -> <, <=, >, >=, !=
 //! - != -> <, <=, >, >=, ==
+//!
+//! In a Bash test, `-lt`, `-le`, `-gt`, `-ge`, `-eq`, and `-ne` replace each
+//! other, and the string operators change to the opposite operator.
 
 use crate::core::Language;
 use crate::parser::queries::get_comparison_expression_types;
@@ -14,7 +17,7 @@ use crate::parser::ParseResult;
 
 use super::super::operator::MutationOperator;
 use super::super::Mutant;
-use super::generate_binary_operator_mutants;
+use super::{generate_binary_operator_mutants, is_in_bash_test, operator_changes};
 
 /// ROR (Relational Operator Replacement) operator.
 pub struct RelationalOperator;
@@ -35,8 +38,18 @@ impl MutationOperator for RelationalOperator {
             mutant_id_prefix,
             self.name(),
             node_types,
-            is_relational_operator,
-            get_relational_replacements,
+            |kind| match result.language {
+                Language::Bash => is_relational_operator(kind) || is_bash_test_operator(kind),
+                _ => is_relational_operator(kind),
+            },
+            |node, op| {
+                let replacements = if result.language == Language::Bash && is_in_bash_test(node) {
+                    get_bash_test_replacements(op)
+                } else {
+                    get_relational_replacements(op)
+                };
+                operator_changes(replacements)
+            },
         )
     }
 
@@ -47,15 +60,34 @@ impl MutationOperator for RelationalOperator {
 
 /// Check if a node kind is a relational operator.
 fn is_relational_operator(kind: &str) -> bool {
-    matches!(
-        kind,
-        "<" | ">" | "<=" | ">=" | "==" | "!=" | "eq" | "ne" | "lt" | "le" | "gt" | "ge"
-    )
+    matches!(kind, "<" | ">" | "<=" | ">=" | "==" | "!=")
+}
+
+/// Check if a node kind can be a relational operator of a Bash test.
+fn is_bash_test_operator(kind: &str) -> bool {
+    matches!(kind, "test_operator" | "=")
 }
 
 /// Get replacement operators for a relational operator.
 fn get_relational_replacements(op: &str) -> Vec<String> {
-    super::replacements_excluding_self(&["<", "<=", ">", ">=", "==", "!="], op)
+    const OPERATORS: [&str; 6] = ["<", "<=", ">", ">=", "==", "!="];
+    if !OPERATORS.contains(&op) {
+        return Vec::new();
+    }
+    super::replacements_excluding_self(&OPERATORS, op)
+}
+
+/// Get replacement operators for a relational operator in `[ ]` or `[[ ]]`.
+fn get_bash_test_replacements(op: &str) -> Vec<String> {
+    const NUMERIC: [&str; 6] = ["-lt", "-le", "-gt", "-ge", "-eq", "-ne"];
+    match op {
+        "=" | "==" => vec!["!=".to_string()],
+        "!=" => vec!["=".to_string()],
+        "<" => vec![">".to_string()],
+        ">" => vec!["<".to_string()],
+        _ if NUMERIC.contains(&op) => super::replacements_excluding_self(&NUMERIC, op),
+        _ => Vec::new(),
+    }
 }
 
 #[cfg(test)]

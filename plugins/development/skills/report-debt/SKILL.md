@@ -31,7 +31,7 @@ Run the TDG analysis for the quality grades:
 omen -f json tdg
 ```
 
-TDG gives grades from A to F. The grades are based on complexity, churn, and health metrics.
+TDG gives grades from A to F. The grades are based on complexity, churn, and health metrics. A file with a critical defect has the score 0: `critical_defects` gives the line and the kind of each defect.
 
 ### Step 3: Measure the Duplication
 

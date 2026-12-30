@@ -1,35 +1,41 @@
 //! Builds the change set of a branch.
 //!
 //! The functions build the shared index at the base and at the head. They
-//! read each file from the git tree, thus the working tree does not matter.
-//! They compare the two indexes by symbol key.
+//! read each file from a git tree. Without `--worktree`, the working tree does
+//! not matter. They compare the two indexes by symbol key.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use super::coverage;
+use super::growth::{self, ComplexityMap};
 use super::model::*;
-use crate::analyzers::{complexity, hotspot, satd, stubs};
+use super::moves::{self, Move};
+use crate::analyzers::{hotspot, satd, stubs};
 use crate::config::Config;
 use crate::core::{
     is_test_file, AnalysisContext, Analyzer as _, ContentSource, FileSet, Result, TreeSource,
 };
-use crate::git::GitRepo;
+use crate::core::{NotAnalyzed, Selection};
+use crate::git::{GitRepo, Range};
 use crate::index::build::CodeIndex;
 use crate::index::extract::FileSymbols;
 use crate::index::model::{ResolutionBasis, ResolutionStatus, Symbol, SymbolKind};
 use crate::index::view::{CallView, DEFAULT_MIN_BASIS};
+use crate::test_coverage::Coverage;
 
 const SHORT_SHA: usize = 7;
 
 /// The tree of one commit with its index.
-struct Side {
-    source: TreeSource,
+pub(super) struct Side {
+    pub(super) source: TreeSource,
     /// Each file of the tree, with the files that have no supported language.
     tree_files: BTreeSet<String>,
     file_set: FileSet,
-    index: Arc<CodeIndex>,
+    pub(super) index: Arc<CodeIndex>,
     edges: Edges,
+    tests: Tests,
 }
 
 /// The calls between definitions that the index resolves, by the key of the
@@ -49,6 +55,22 @@ struct EdgeInfo {
 }
 
 impl Edges {
+    fn add(&mut self, caller: &str, callee: &str, basis: ResolutionBasis, line: u32) {
+        self.calls
+            .entry((caller.to_string(), callee.to_string()))
+            .and_modify(|info| {
+                if basis.rank() < info.basis.rank() {
+                    info.basis = basis;
+                }
+                info.line = info.line.min(line);
+            })
+            .or_insert(EdgeInfo { basis, line });
+        self.callers_of
+            .entry(callee.to_string())
+            .or_default()
+            .insert(caller.to_string());
+    }
+
     fn from_view(view: &CallView) -> Self {
         let mut edges = Self::default();
         for call in view.call_resolutions() {
@@ -62,28 +84,12 @@ impl Edges {
                 continue;
             };
             for callee in &call.candidates {
-                let key = (
-                    call.caller.qualified_name.clone(),
-                    callee.qualified_name.clone(),
+                edges.add(
+                    &call.caller.qualified_name,
+                    &callee.qualified_name,
+                    basis,
+                    call.line,
                 );
-                edges
-                    .calls
-                    .entry(key)
-                    .and_modify(|info| {
-                        if basis.rank() < info.basis.rank() {
-                            info.basis = basis;
-                        }
-                        info.line = info.line.min(call.line);
-                    })
-                    .or_insert(EdgeInfo {
-                        basis,
-                        line: call.line,
-                    });
-                edges
-                    .callers_of
-                    .entry(callee.qualified_name.clone())
-                    .or_default()
-                    .insert(call.caller.qualified_name.clone());
             }
         }
         edges
@@ -115,9 +121,252 @@ impl Edges {
     }
 }
 
+/// The tests of one side, by key.
+#[derive(Default)]
+struct Tests {
+    /// The key is the key of the symbol. A test that is a call with a title
+    /// has no symbol, and its key is the file, `#`, and the titles.
+    by_key: BTreeMap<String, SideTest>,
+}
+
+struct SideTest {
+    file: String,
+    name: String,
+    line: u32,
+    disabled: Option<String>,
+    body: Option<std::ops::Range<usize>>,
+    /// The bytes of the call that registers a test without a symbol.
+    call: Option<std::ops::Range<usize>>,
+}
+
+impl Tests {
+    fn of(index: &CodeIndex) -> Self {
+        let mut tests = Self::default();
+        for file in &index.files {
+            for case in &file.test_cases {
+                let symbol = case.symbol.map(|position| &file.symbols[position]);
+                let mut key = symbol.map_or_else(
+                    || format!("{}#{}", file.file, case.name),
+                    |symbol| symbol.key.to_string(),
+                );
+                if tests.by_key.contains_key(&key) {
+                    key = format!("{key}~{}", case.range.start_line);
+                }
+                tests.by_key.insert(
+                    key,
+                    SideTest {
+                        file: file.file.clone(),
+                        name: case.name.clone(),
+                        line: case.range.start_line,
+                        disabled: case.disabled.as_ref().map(|disabled| disabled.form.clone()),
+                        body: case.body.clone(),
+                        call: symbol
+                            .is_none()
+                            .then_some(case.range.start_byte..case.range.end_byte),
+                    },
+                );
+            }
+        }
+        tests
+    }
+
+    /// Adds the calls of the tests that have no symbol. The index gives such
+    /// a call to no definition, or to the definition around the test.
+    fn add_calls(&self, index: &CodeIndex, edges: &mut Edges) {
+        let mut calls_of: BTreeMap<&str, Vec<(&std::ops::Range<usize>, &str)>> = BTreeMap::new();
+        for (key, test) in &self.by_key {
+            if let Some(call) = &test.call {
+                calls_of.entry(&test.file).or_default().push((call, key));
+            }
+        }
+        for tests in calls_of.values_mut() {
+            tests.sort_by_key(|(range, _)| range.start);
+        }
+        for file in &index.files {
+            let Some(tests) = calls_of.get(file.file.as_str()) else {
+                continue;
+            };
+            for (reference, facts) in file.references.iter().zip(&file.reference_facts) {
+                let start = reference.name_range.start_byte;
+                let position = tests.partition_point(|(range, _)| range.start <= start);
+                let Some((range, key)) = position.checked_sub(1).map(|position| tests[position])
+                else {
+                    continue;
+                };
+                // A definition in the test is the caller of its own calls.
+                let in_definition = facts
+                    .owner
+                    .is_some_and(|owner| file.symbols[owner].range.start_byte >= range.start);
+                let resolution = &reference.resolution;
+                let is_edge = matches!(
+                    resolution.status,
+                    ResolutionStatus::Resolved | ResolutionStatus::UniqueCandidate
+                );
+                let basis = resolution
+                    .basis
+                    .filter(|basis| basis.rank() >= DEFAULT_MIN_BASIS.rank());
+                let Some(basis) = basis.filter(|_| is_edge) else {
+                    continue;
+                };
+                if start >= range.end || in_definition {
+                    continue;
+                }
+                for callee in &resolution.candidates {
+                    edges.add(key, callee, basis, reference.name_range.start_line);
+                }
+            }
+        }
+    }
+}
+
+/// The result of the comparison of the tests of two sides.
+#[derive(Default)]
+struct TestComparison {
+    changes: Vec<TestChange>,
+    added: usize,
+    /// The key at the head for each key of the base that changed.
+    alias: BTreeMap<String, String>,
+}
+
+/// A test of a changed file, with the text of its body.
+struct ListedTest<'a> {
+    key: &'a str,
+    test: &'a SideTest,
+    body: String,
+}
+
+/// The tests of the changed files, in the order of the file and the line.
+fn listed_tests<'a>(side: &'a Side, changed_files: &BTreeSet<String>) -> Vec<ListedTest<'a>> {
+    let mut contents: BTreeMap<&str, Option<Vec<u8>>> = BTreeMap::new();
+    let mut tests: Vec<ListedTest<'a>> = side
+        .tests
+        .by_key
+        .iter()
+        .filter(|(_, test)| changed_files.contains(&test.file))
+        .map(|(key, test)| {
+            let content = contents
+                .entry(&test.file)
+                .or_insert_with(|| side.content(&test.file));
+            let body = content
+                .as_deref()
+                .zip(test.body.clone())
+                .and_then(|(content, body)| content.get(body))
+                .map(|body| String::from_utf8_lossy(body).into_owned())
+                .unwrap_or_default();
+            ListedTest { key, test, body }
+        })
+        .collect();
+    tests.sort_by_key(|listed| (&listed.test.file, listed.test.line, listed.key));
+    tests
+}
+
+/// The evidence that two tests are the same test, the strongest first.
+#[derive(Clone, Copy)]
+enum SameTest {
+    FileNameAndBody,
+    FileAndName,
+    NameAndBody,
+    Body,
+}
+
+impl SameTest {
+    const RANKED: [Self; 4] = [
+        Self::FileNameAndBody,
+        Self::FileAndName,
+        Self::NameAndBody,
+        Self::Body,
+    ];
+
+    /// Two tests with an equal key are the same test. `file` is the path at the head.
+    fn key<'a>(self, listed: &'a ListedTest<'_>, file: &str) -> Option<(String, &'a str)> {
+        let id = format!("{file}#{}", listed.test.name);
+        let leaf = || {
+            let name = strip_ordinal(&id).rsplit(['#', '.', '>']).next();
+            name.unwrap_or("").trim().to_string()
+        };
+        let body = listed.body.as_str();
+        // An empty body is not evidence without a name.
+        let has_code = body.contains(char::is_alphanumeric);
+        match self {
+            Self::FileNameAndBody => Some((strip_ordinal(&id).to_string(), body)),
+            Self::FileAndName => Some((strip_ordinal(&id).to_string(), "")),
+            Self::NameAndBody => Some((leaf(), body)),
+            Self::Body => has_code.then(|| (String::new(), body)),
+        }
+    }
+}
+
+/// Compares the tests of the changed files. A test that has a new name or is
+/// in a different file, but has the same body, is not removed.
+fn compare_tests(
+    base: &Side,
+    head: &Side,
+    changed_files: &BTreeSet<String>,
+    renames: &BTreeMap<String, String>,
+) -> TestComparison {
+    let old = listed_tests(base, changed_files);
+    let new = listed_tests(head, changed_files);
+    let mut pair_of: Vec<Option<usize>> = vec![None; old.len()];
+    let mut taken = vec![false; new.len()];
+    for evidence in SameTest::RANKED {
+        let mut free: BTreeMap<_, VecDeque<usize>> = BTreeMap::new();
+        for (position, listed) in new.iter().enumerate().filter(|(at, _)| !taken[*at]) {
+            if let Some(key) = evidence.key(listed, &listed.test.file) {
+                free.entry(key).or_default().push_back(position);
+            }
+        }
+        for (position, listed) in old.iter().enumerate() {
+            if pair_of[position].is_some() {
+                continue;
+            }
+            let file = renames.get(&listed.test.file).unwrap_or(&listed.test.file);
+            let found = evidence
+                .key(listed, file)
+                .and_then(|key| free.get_mut(&key)?.pop_front());
+            if let Some(found) = found {
+                pair_of[position] = Some(found);
+                taken[found] = true;
+            }
+        }
+    }
+    let mut result = TestComparison {
+        added: taken.iter().filter(|taken| !**taken).count(),
+        ..TestComparison::default()
+    };
+    for (listed, pair) in old.iter().zip(&pair_of) {
+        let Some(at_head) = pair.map(|position| &new[position]) else {
+            result.changes.push(TestChange {
+                name: listed.test.name.clone(),
+                file: listed.test.file.clone(),
+                line: listed.test.line,
+                change: TestChangeKind::Removed,
+                form: None,
+            });
+            continue;
+        };
+        if listed.key != at_head.key && listed.test.call.is_some() {
+            result
+                .alias
+                .insert(listed.key.to_string(), at_head.key.to_string());
+        }
+        if listed.test.disabled.is_none() && at_head.test.disabled.is_some() {
+            result.changes.push(TestChange {
+                name: at_head.test.name.clone(),
+                file: at_head.test.file.clone(),
+                line: at_head.test.line,
+                change: TestChangeKind::Disabled,
+                form: at_head.test.disabled.clone(),
+            });
+        }
+    }
+    result.changes.sort_by(|left, right| {
+        (&left.file, left.line, &left.name).cmp(&(&right.file, right.line, &right.name))
+    });
+    result
+}
+
 impl Side {
-    fn load(repository: &Path, revision: &str, config: &Config) -> Result<Self> {
-        let source = TreeSource::new(repository, revision)?;
+    fn load(directory: &Path, source: TreeSource, config: &Config) -> Result<Self> {
         let tree_files = source
             .list_files()?
             .iter()
@@ -125,21 +374,24 @@ impl Side {
             .collect();
         let file_set = FileSet::from_tree_source(&source, config)?;
         let index = {
-            let context = AnalysisContext::new(&file_set, config, Some(repository))
+            let context = AnalysisContext::new(&file_set, config, Some(directory))
                 .with_content_source(Arc::new(source.clone()));
             context.code_index()?
         };
-        let edges = Edges::from_view(&CallView::from_index(&index));
+        let mut edges = Edges::from_view(&CallView::from_index(&index));
+        let tests = Tests::of(&index);
+        tests.add_calls(&index, &mut edges);
         Ok(Self {
             source,
             tree_files,
             file_set,
             index,
             edges,
+            tests,
         })
     }
 
-    fn symbols(&self) -> BTreeMap<&str, (&FileSymbols, &Symbol)> {
+    pub(super) fn symbols(&self) -> BTreeMap<&str, (&FileSymbols, &Symbol)> {
         self.index
             .files
             .iter()
@@ -151,7 +403,7 @@ impl Side {
 
     /// The files of `paths` that the file set has, as a file set that reads
     /// from this tree.
-    fn subset(&self, paths: &BTreeSet<String>) -> FileSet {
+    pub(super) fn subset(&self, paths: &BTreeSet<String>) -> FileSet {
         let files = self
             .file_set
             .iter()
@@ -161,12 +413,12 @@ impl Side {
         FileSet::from_files(PathBuf::from("."), files)
     }
 
-    fn content(&self, file: &str) -> Option<Vec<u8>> {
+    pub(super) fn content(&self, file: &str) -> Option<Vec<u8>> {
         self.source.read(Path::new(file)).ok()
     }
 }
 
-fn is_callable(kind: SymbolKind) -> bool {
+pub(super) fn is_callable(kind: SymbolKind) -> bool {
     matches!(
         kind,
         SymbolKind::Function | SymbolKind::Method | SymbolKind::Constructor | SymbolKind::Macro
@@ -191,93 +443,42 @@ fn is_test_symbol(file: &str, symbol: Option<&Symbol>) -> bool {
     symbol.map_or_else(|| is_test_file(Path::new(file)), Symbol::is_test)
 }
 
-/// The complexity of each function of the files of one side.
-struct ComplexityMap {
-    files: BTreeMap<String, Vec<complexity::FunctionResult>>,
-}
-
-impl ComplexityMap {
-    fn of(side: &Side, paths: &BTreeSet<String>, config: &Config) -> Self {
-        let files = side.subset(paths);
-        let context = AnalysisContext::new(&files, config, None)
-            .with_content_source(Arc::new(side.source.clone()));
-        let analysis = complexity::Analyzer::default().analyze(&context);
-        let files = analysis
-            .map(|analysis| {
-                analysis
-                    .files
-                    .into_iter()
-                    .map(|file| (file.file.replace('\\', "/"), file.functions))
-                    .collect()
-            })
-            .unwrap_or_default();
-        Self { files }
-    }
-
-    fn max_cyclomatic(&self, file: &str) -> Option<u32> {
-        self.files
-            .get(file)?
-            .iter()
-            .map(|function| function.metrics.cyclomatic)
-            .max()
-    }
-
-    /// The function that has the symbol: the function with the same start
-    /// line, or else the tightest function that has the name of the symbol
-    /// and overlaps the range of the symbol.
-    fn of_symbol(&self, file: &str, symbol: &Symbol) -> Option<Complexity> {
-        let functions = self.files.get(file)?;
-        let line = symbol.range.start_line;
-        let end = symbol.range.end_line;
-        let found = functions
-            .iter()
-            .find(|function| function.start_line == line)
-            .or_else(|| {
-                functions
-                    .iter()
-                    .filter(|function| {
-                        function.start_line <= end
-                            && function.end_line >= line
-                            && (function.name == symbol.name
-                                || function.name.ends_with(&symbol.name))
-                    })
-                    .min_by_key(|function| {
-                        (function.end_line - function.start_line, function.start_line)
-                    })
-            })?;
-        Some(Complexity {
-            cyclomatic: found.metrics.cyclomatic,
-            cognitive: found.metrics.cognitive,
-        })
-    }
-}
-
 /// Builds the change set of `HEAD` against the merge base of `HEAD` and
 /// `target`. Without `target`, the function uses `main` or `master`.
-pub fn compute(repository: &Path, target: Option<&str>, config: &Config) -> Result<ChangeSet> {
-    let target = match target {
-        Some(target) => target.to_string(),
-        None => crate::analyzers::changes::detect_default_branch(repository)?,
-    };
-    let repo = GitRepo::open(repository)?;
-    let base_sha = repo.merge_base(&target, "HEAD")?;
-    let head_sha = repo.head_sha()?;
-    let file_changes = repo.diff_stats(&base_sha, "HEAD")?;
+///
+/// The change set is for `directory`, which is a repository or a directory in
+/// one. It has only the files of that directory, with paths relative to it. A
+/// file that moves into the directory is added, and a file that moves out of
+/// it is removed. A caller out of the directory is not in the change set.
+pub fn compute(directory: &Path, target: Option<&str>, config: &Config) -> Result<ChangeSet> {
+    compute_range(&Range::new(directory, target, false)?, config, None)
+}
+
+/// Builds the change set of a range. The head is `HEAD` or the working tree.
+/// With a coverage report, each symbol has the lines that no test ran.
+pub fn compute_range(
+    range: &Range,
+    config: &Config,
+    coverage: Option<&Coverage>,
+) -> Result<ChangeSet> {
+    let directory = range.directory();
+    let repo = GitRepo::open(directory)?;
+    let file_changes = range.file_changes()?;
 
     let (base, head) = (
-        Side::load(repository, &base_sha, config)?,
-        Side::load(repository, &head_sha, config)?,
+        Side::load(directory, range.base_source()?, config)?,
+        Side::load(directory, range.head_source()?, config)?,
     );
-    let renames = renames_between(repository, &base_sha, &head_sha)?;
+    let renames = renames_of(range)?;
     let changed_files: BTreeSet<String> = file_changes
         .iter()
         .map(|change| change.path.to_string_lossy().replace('\\', "/"))
         .chain(renames.keys().cloned())
         .collect();
-    let base_complexity = ComplexityMap::of(&base, &changed_files, config);
-    let head_complexity = ComplexityMap::of(&head, &changed_files, config);
+    let base_complexity = ComplexityMap::of(&base, &changed_files, config)?;
+    let head_complexity = ComplexityMap::of(&head, &changed_files, config)?;
 
-    let (symbols, alias) = compare_symbols(
+    let (mut symbols, mut alias) = compare_symbols(
         &base,
         &head,
         &changed_files,
@@ -285,10 +486,30 @@ pub fn compute(repository: &Path, target: Option<&str>, config: &Config) -> Resu
         &base_complexity,
         &head_complexity,
     );
+    let tests = compare_tests(&base, &head, &changed_files, &renames);
+    alias.extend(tests.alias);
     let graph = build_graph(&base, &head, &symbols, &alias);
-    let new_findings = new_findings(&base, &head, &changed_files, &renames, config);
+    let moves = moved_functions(&base, &head, &mut symbols, &renames);
     let mut notes = Vec::new();
-    let hotspots = hotspots_of(repository).unwrap_or_else(|| {
+    let mut new_findings = new_findings(&base, &head, &changed_files, &renames, &moves, config)?;
+    new_findings.extend(growth::complex_functions(
+        (&base, &base_complexity),
+        (&head, &head_complexity),
+        &symbols,
+        &renames,
+        &config.complexity,
+        &mut notes,
+    ));
+    new_findings.sort_by(|left, right| {
+        (&left.file, left.line, &left.detail).cmp(&(&right.file, right.line, &right.detail))
+    });
+    // The analyzer reads the working tree. It must have the content of the head.
+    let hotspots = if !range.is_worktree() && has_uncommitted_changes(directory) {
+        None
+    } else {
+        hotspots_of(directory)
+    };
+    let hotspots = hotspots.unwrap_or_else(|| {
         notes.push(
             "The hotspots were not read, because the working tree has uncommitted changes."
                 .to_string(),
@@ -305,40 +526,74 @@ pub fn compute(repository: &Path, target: Option<&str>, config: &Config) -> Resu
         &head_complexity,
         &hotspots,
     );
-    let summary = summarize(&symbols, &files, &new_findings, &file_changes);
+    let count_tests = |kind: TestChangeKind| {
+        let matches = |test: &&TestChange| test.change == kind;
+        tests.changes.iter().filter(matches).count()
+    };
+    let mut summary = Summary {
+        tests_added: tests.added,
+        tests_removed: count_tests(TestChangeKind::Removed),
+        tests_disabled: count_tests(TestChangeKind::Disabled),
+        ..summarize(&symbols, &files, &new_findings, &file_changes)
+    };
+    let changed = Selection::default().with_paths(changed_files.iter().map(PathBuf::from));
+    let errors = head.index.files.iter().filter(|file| file.syntax_error);
+    let changed_at_head = head.file_set.select(&changed);
+    let not_analyzed = NotAnalyzed::of_index(
+        &changed_at_head,
+        errors
+            .map(|file| &file.file)
+            .filter(|file| changed_files.contains(*file)),
+    )
+    .with_over_size_limit(&head_complexity.over_size_limit);
+    let coverage = coverage.map(|coverage| {
+        let measured = coverage::measure(
+            range,
+            (&base, &head),
+            &changed_at_head,
+            &renames,
+            coverage,
+            &mut symbols,
+        );
+        if let Some((executable, uncovered)) = measured.totals {
+            summary.executable_changed_lines = Some(executable);
+            summary.uncovered_changed_lines = Some(uncovered);
+        }
+        notes.extend(measured.state.sentences());
+        if !measured.edited.is_empty() {
+            notes.push(format!(
+                "The working tree and HEAD have a different content of {}. If the coverage report \
+                 is for the working tree, add --worktree.",
+                measured.edited.join(", ")
+            ));
+        }
+        measured.state
+    });
 
     Ok(ChangeSet {
-        target,
-        base: base_sha.chars().take(SHORT_SHA).collect(),
-        head: head_sha.chars().take(SHORT_SHA).collect(),
+        target: range.target.clone(),
+        base: range.base.chars().take(SHORT_SHA).collect(),
+        head: range.head.chars().take(SHORT_SHA).collect(),
+        worktree: range.is_worktree(),
         summary,
         symbols,
         files,
+        test_changes: tests.changes,
         notes,
+        not_analyzed: (!not_analyzed.is_empty()).then_some(not_analyzed),
         new_findings,
         graph,
         security: None,
+        coverage,
+        files_read: changed_at_head.index_files().len(),
     })
 }
 
-/// The renames of git between two commits, from the old path to the new path.
-pub(crate) fn renames_between(
-    repository: &Path,
-    base: &str,
-    head: &str,
-) -> Result<BTreeMap<String, String>> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repository)
-        .args(["diff", "--name-status", "-M", "-z", base, head])
-        .output()
-        .map_err(crate::core::Error::Io)?;
-    if !output.status.success() {
-        return Err(crate::core::Error::git(
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        ));
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
+/// The renames of git in a range, from the old path to the new path. The paths
+/// are from the directory of the range, and the two files of a rename are in it.
+pub(crate) fn renames_of(range: &Range) -> Result<BTreeMap<String, String>> {
+    let output = range.git_diff(&["--name-status", "-z"])?;
+    let text = String::from_utf8_lossy(&output);
     let mut tokens = text.split('\0').filter(|token| !token.is_empty());
     let mut renames = BTreeMap::new();
     while let Some(status) = tokens.next() {
@@ -543,10 +798,10 @@ fn compare_symbols(
         let (file, symbol) = symbol_after
             .or(symbol_before)
             .expect("one side has the symbol");
-        let (edges, definitions) = if state == ChangeState::Removed {
-            (&base.edges, &before)
+        let (edges, definitions, tests) = if state == ChangeState::Removed {
+            (&base.edges, &before, &base.tests)
         } else {
-            (&head.edges, &after)
+            (&head.edges, &after, &head.tests)
         };
         let mut direct_callers: Vec<CallerRef> = edges
             .direct_callers(key)
@@ -554,11 +809,14 @@ fn compare_symbols(
                 let info = edges.calls.get(&(caller.clone(), key.to_string()));
                 let caller_symbol = definitions.get(caller.as_str()).copied();
                 let caller_file = caller.split_once('#').map_or("", |(file, _)| file);
+                let test = tests.by_key.get(caller);
                 CallerRef {
                     key: caller.clone(),
                     file: caller_file.to_string(),
                     line: info.map_or(0, |info| info.line),
-                    is_test: is_test_symbol(caller_file, caller_symbol.map(|(_, s)| s)),
+                    is_test: test.is_some()
+                        || is_test_symbol(caller_file, caller_symbol.map(|(_, s)| s)),
+                    test_disabled: test.is_some_and(|case| case.disabled.is_some()),
                 }
             })
             .collect();
@@ -584,6 +842,8 @@ fn compare_symbols(
                 .weakest_basis(key)
                 .map(|basis| basis.name().to_string()),
             is_test: is_test_symbol(&file.file, Some(symbol)),
+            moved_from: None,
+            coverage: None,
         });
     }
     changes.sort_by(SymbolChange::review_order);
@@ -663,69 +923,159 @@ fn build_graph(
     }
 }
 
+/// Pairs the removed functions with the added functions, and writes the key at
+/// the base to each added function that moved or that has a new name.
+fn moved_functions(
+    base: &Side,
+    head: &Side,
+    symbols: &mut [SymbolChange],
+    renames: &BTreeMap<String, String>,
+) -> Vec<Move> {
+    let only_on = |side: &Side, state: ChangeState| -> Vec<(usize, Move, moves::Unit)> {
+        let definitions = side.symbols();
+        let mut contents: BTreeMap<&str, Option<Vec<u8>>> = BTreeMap::new();
+        symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, change)| change.state == state && is_callable(change.kind))
+            .filter_map(|(position, change)| {
+                let (_, symbol) = definitions.get(change.key.as_str())?;
+                let content = contents
+                    .entry(change.file.as_str())
+                    .or_insert_with(|| side.content(&change.file))
+                    .as_deref()?;
+                let file = match state {
+                    ChangeState::Removed => renames.get(&change.file).unwrap_or(&change.file),
+                    _ => &change.file,
+                };
+                let text = String::from_utf8_lossy(text_of(content, symbol));
+                let place = Move {
+                    file: change.file.clone(),
+                    lines: (symbol.range.start_line, symbol.range.end_line),
+                    name: change.name.clone(),
+                    to_file: String::new(),
+                    to_name: String::new(),
+                };
+                Some((position, place, moves::Unit::new(file, &change.name, &text)))
+            })
+            .collect()
+    };
+    let old = only_on(base, ChangeState::Removed);
+    let new = only_on(head, ChangeState::Added);
+    let units = |side: &[(usize, Move, moves::Unit)]| -> Vec<moves::Unit> {
+        side.iter().map(|(_, _, unit)| unit.clone()).collect()
+    };
+    let partners = moves::pair(&units(&old), &units(&new));
+    let mut found = Vec::new();
+    for ((position, place, _), partner) in new.iter().zip(partners) {
+        let Some((old_position, from, _)) = partner.map(|index| &old[index]) else {
+            continue;
+        };
+        symbols[*position].moved_from = Some(symbols[*old_position].key.clone());
+        found.push(Move {
+            to_file: place.file.clone(),
+            to_name: place.name.clone(),
+            ..from.clone()
+        });
+    }
+    found
+}
+
 /// The stubs and the debt comments of the changed files that the head has
-/// more often than the base. A finding that only moved to a different line
-/// is not new.
+/// more often than the base. A finding that only moved to a different line is
+/// not new, and the same applies to a finding in a function that moved or that
+/// has a new name. A debt comment is also not new when the same text is no
+/// longer in a different file of the change.
 fn new_findings(
     base: &Side,
     head: &Side,
     changed_files: &BTreeSet<String>,
     renames: &BTreeMap<String, String>,
+    moves: &[Move],
     config: &Config,
-) -> Vec<NewFinding> {
+) -> Result<Vec<NewFinding>> {
     type Key = (FindingKind, String, String);
-    let collect = |side: &Side, renames: &BTreeMap<String, String>| -> Vec<(Key, u32)> {
+    // The line, category and severity of the finding.
+    type Facts = (u32, String, String);
+    let collect = |side: &Side| -> Result<Vec<(Key, Facts)>> {
         let files = side.subset(changed_files);
         let context = AnalysisContext::new(&files, config, None)
             .with_content_source(Arc::new(side.source.clone()));
-        let mut found: Vec<(Key, u32)> = Vec::new();
-        if let Ok(analysis) = stubs::Analyzer::new().analyze(&context) {
-            for stub in analysis.stubs {
-                found.push((
-                    (
-                        FindingKind::Stub,
-                        renames.get(&stub.file).unwrap_or(&stub.file).clone(),
-                        stub.snippet.trim().to_string(),
-                    ),
+        let stubs = stubs::Analyzer::new().analyze(&context)?.stubs;
+        let items = satd::Analyzer::default().analyze(&context)?.items;
+        let mut found: Vec<(Key, Facts)> = Vec::new();
+        for stub in stubs {
+            let text = stub.snippet.trim().to_string();
+            found.push((
+                (FindingKind::Stub, stub.file, text),
+                (
                     stub.line,
-                ));
-            }
+                    stub.category.as_str().to_string(),
+                    stub.severity.to_string(),
+                ),
+            ));
         }
-        if let Ok(analysis) = satd::Analyzer::default().analyze(&context) {
-            for item in analysis.items {
-                found.push((
-                    (
-                        FindingKind::Satd,
-                        renames.get(&item.file).unwrap_or(&item.file).clone(),
-                        item.text.trim().to_string(),
-                    ),
-                    item.line,
-                ));
-            }
+        for item in items {
+            let text = item.text.trim().to_string();
+            found.push((
+                (FindingKind::Satd, item.file, text),
+                (item.line, item.category, item.severity.name().to_string()),
+            ));
         }
-        found.sort();
-        found
+        Ok(found)
     };
+    let places = moves::Places::new(moves);
     let mut old_counts: BTreeMap<Key, usize> = BTreeMap::new();
-    for (key, _) in collect(base, renames) {
+    for ((kind, file, text), (line, _, _)) in collect(base)? {
+        let key = match places.around(&file, line) {
+            Some(place) => (
+                kind,
+                place.to_file.clone(),
+                moves::replace_word(&text, &place.name, &place.to_name),
+            ),
+            None => (kind, renames.get(&file).cloned().unwrap_or(file), text),
+        };
         *old_counts.entry(key).or_default() += 1;
     }
-    let mut findings = Vec::new();
-    for (key, line) in collect(head, &BTreeMap::new()) {
-        match old_counts.get_mut(&key) {
-            Some(count) if *count > 0 => *count -= 1,
-            _ => findings.push(NewFinding {
-                kind: key.0,
-                file: key.1.replace('\\', "/"),
-                line,
-                detail: key.2,
-            }),
+    let mut take = |key: &Key| match old_counts.get_mut(key) {
+        Some(count) if *count > 0 => {
+            *count -= 1;
+            true
+        }
+        _ => false,
+    };
+    let mut found = collect(head)?;
+    found.sort();
+    found.retain(|(key, _)| !take(key));
+
+    let mut gone: BTreeMap<String, usize> = BTreeMap::new();
+    for ((kind, _, text), count) in old_counts {
+        if kind == FindingKind::Satd {
+            *gone.entry(text).or_default() += count;
         }
     }
-    findings.sort_by(|left, right| {
-        (&left.file, left.line, &left.detail).cmp(&(&right.file, right.line, &right.detail))
+    found.retain(|((kind, _, text), _)| {
+        match gone.get_mut(text).filter(|_| *kind == FindingKind::Satd) {
+            Some(count) if *count > 0 => {
+                *count -= 1;
+                false
+            }
+            _ => true,
+        }
     });
-    findings
+    Ok(found
+        .into_iter()
+        .map(
+            |((kind, file, detail), (line, category, severity))| NewFinding {
+                category,
+                severity,
+                kind,
+                file: file.replace('\\', "/"),
+                line,
+                detail,
+            },
+        )
+        .collect())
 }
 
 fn relative_hotspot_path(root: &Path, file: &str) -> String {
@@ -737,21 +1087,16 @@ fn relative_hotspot_path(root: &Path, file: &str) -> String {
         .replace('\\', "/")
 }
 
-/// The severity of each hotspot, by path. The analyzer reads the working
-/// tree, thus the function gives a result only when the working tree has the
-/// content of `HEAD`.
-fn hotspots_of(repository: &Path) -> Option<BTreeMap<String, String>> {
-    if has_uncommitted_changes(repository) {
-        return None;
-    }
-    let analysis = hotspot::Analyzer::new().analyze_project(repository).ok()?;
+/// The severity of each hotspot of a directory, by path.
+fn hotspots_of(directory: &Path) -> Option<BTreeMap<String, String>> {
+    let analysis = hotspot::Analyzer::new().analyze_project(directory).ok()?;
     Some(
         analysis
             .hotspots
             .into_iter()
             .map(|entry| {
                 (
-                    relative_hotspot_path(repository, &entry.file),
+                    relative_hotspot_path(directory, &entry.file),
                     entry.severity.to_string(),
                 )
             })
@@ -759,13 +1104,19 @@ fn hotspots_of(repository: &Path) -> Option<BTreeMap<String, String>> {
     )
 }
 
-/// Tells if a tracked file differs from `HEAD`. When git cannot tell, the
-/// answer is yes.
-fn has_uncommitted_changes(repository: &Path) -> bool {
+/// Tells if a file of the directory differs from `HEAD`. When git cannot tell,
+/// the answer is yes.
+fn has_uncommitted_changes(directory: &Path) -> bool {
     std::process::Command::new("git")
         .arg("-C")
-        .arg(repository)
-        .args(["status", "--porcelain", "--untracked-files=normal"])
+        .arg(directory)
+        .args([
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+            "--",
+            ".",
+        ])
         .output()
         .map(|output| !output.status.success() || !output.stdout.is_empty())
         .unwrap_or(true)
@@ -788,6 +1139,10 @@ fn file_entries(
         .collect();
     let owners = repo.file_churn(&paths).unwrap_or_default();
     let renamed: BTreeSet<&str> = renames.values().map(String::as_str).collect();
+    let mut symbols_of: BTreeMap<&str, usize> = BTreeMap::new();
+    for symbol in symbols {
+        *symbols_of.entry(symbol.file.as_str()).or_default() += 1;
+    }
 
     let mut files: Vec<FileChange> = file_changes
         .iter()
@@ -801,13 +1156,12 @@ fn file_entries(
                 (true, false) => ChangeState::Removed,
                 _ => ChangeState::Changed,
             };
-            let mut authors: Vec<String> = owners
+            let authors = owners
                 .get(&file)
-                .map(|entry| entry.authors.iter().cloned().collect())
+                .map(|entry| entry.authors().into_iter().map(String::from).collect())
                 .unwrap_or_default();
-            authors.sort();
             FileChange {
-                symbols_changed: symbols.iter().filter(|symbol| symbol.file == file).count(),
+                symbols_changed: symbols_of.get(file.as_str()).copied().unwrap_or(0),
                 max_cyclomatic: head_complexity.max_cyclomatic(&file),
                 hotspot: hotspots.get(&file).cloned(),
                 owners: authors,
@@ -856,9 +1210,11 @@ fn summarize(
         cyclomatic_after: sum(|s| s.complexity_after),
         new_stubs: count_findings(FindingKind::Stub),
         new_satd: count_findings(FindingKind::Satd),
+        new_complexity: count_findings(FindingKind::Complexity),
         hotspots_touched: files
             .iter()
             .filter(|file| matches!(file.hotspot.as_deref(), Some("critical" | "high")))
             .count(),
+        ..Summary::default()
     }
 }

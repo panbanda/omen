@@ -65,6 +65,7 @@ const MIRRORS: &[Mirror] = &[
     mirror("satd", &["satd"]),
     mirror("deadcode", &["deadcode"]),
     mirror("stubs", &["stubs"]),
+    mirror("weak_tests", &["weak-tests"]),
     mirror("churn", &["churn"]).option(&["--since", "3650d"], r#"{"since": "3650d"}"#),
     mirror("clones", &["clones"]).option(&["--include-tests"], r#"{"include_tests": true}"#),
     mirror("defect", &["defect"]).option(&["--since", "3650d"], r#"{"since": "3650d"}"#),
@@ -88,7 +89,10 @@ const MIRRORS: &[Mirror] = &[
     mirror("search", &["search", "query", "helper"])
         .not_paged()
         .arguments(r#"{"query": "helper"}"#)
-        .option(&["--min-score", "0"], r#"{"min_score": 0}"#),
+        .option(
+            &["--exclude-tests", "--max-complexity", "3"],
+            r#"{"exclude_tests": true, "max_complexity": 3}"#,
+        ),
     // `same_file` removes the imported callees of `run`.
     mirror("get_symbol", &["symbol", "run"])
         .arguments(r#"{"name": "run"}"#)
@@ -295,7 +299,8 @@ fn merged(base: &str, extra: &str) -> Value {
 
 /// Runs each mirror on the two sides and gives the differences.
 fn compare_all(repository: &Path, label: &str) -> Vec<String> {
-    // `search query` reads the index that `search index` writes.
+    // A search makes the directory `.omen`, and `diff` does not read the
+    // hotspots of a working tree that has a new file. Thus the index is first.
     let index = omen(repository)
         .args(["search", "index"])
         .output()
@@ -368,6 +373,7 @@ const PRIMARY_LISTS: &[(&str, &str)] = &[
     ("satd", "/items"),
     ("deadcode", "/items"),
     ("stubs", "/stubs"),
+    ("weak_tests", "/weak_tests"),
     ("churn", "/files"),
     ("clones", "/clones"),
     ("defect", "/files"),
@@ -392,6 +398,14 @@ const PRIMARY_LISTS: &[(&str, &str)] = &[
 /// The tools whose primary list is permitted to be empty on the fixture,
 /// each with the configuration label and the reason.
 const ALLOWED_EMPTY: &[((&str, &str), &str)] = &[
+    (
+        ("defaults", "weak_tests"),
+        "The fixture has no weak test, and the snapshots of other commands read the fixture. The file tests/weak_tests.rs gives weak tests to the command.",
+    ),
+    (
+        ("configuration", "weak_tests"),
+        "The fixture has no weak test, and the snapshots of other commands read the fixture. The file tests/weak_tests.rs gives weak tests to the command.",
+    ),
     (
         ("defaults", "flags"),
         "No flag provider is on by default. The configuration test and the option of `flags` give items.",
@@ -548,17 +562,23 @@ const PARAMETER_FLAGS: &[((&str, &str), &str)] = &[
     (("clones", "include_tests"), "include_tests"),
     (("diff", "base"), "target"),
     (("diff", "max_callers"), "max_callers"),
+    (("diff", "worktree"), "worktree"),
     (("churn", "since"), "since"),
     (("changes", "since"), "since"),
     (("defect", "since"), "since"),
     (("hotspot", "since"), "since"),
     (("temporal", "since"), "since"),
+    (("temporal", "hidden_only"), "hidden_only"),
     (("flags", "provider"), "provider"),
     (("flags", "stale_days"), "stale_days"),
     (("search", "query"), "query"),
     (("search", "top_k"), "top"),
     (("search", "min_score"), "min_score"),
     (("search", "files"), "files"),
+    (("search", "kind"), "kind"),
+    (("search", "max_complexity"), "max_complexity"),
+    (("diff", "coverage"), "coverage"),
+    (("complexity", "coverage"), "coverage"),
     (("search", "include_projects"), "include_project"),
     (("get_symbol", "name"), "name"),
     // The flag is the opposite of the parameter.
@@ -610,6 +630,10 @@ const MCP_ONLY: &[((&str, &str), &str)] = &[
         ("diff", "head"),
         "An alias of `base` that the tool keeps for old clients.",
     ),
+    (
+        ("tdg", "max_defects"),
+        "The CLI lists each critical defect. The tool has a limit to keep its result small.",
+    ),
     (("repomap", "max_symbols"), NO_FLAG_FIXED_VALUE),
     (("repomap", "compact"), TABLE_ENCODING),
     (
@@ -619,10 +643,6 @@ const MCP_ONLY: &[((&str, &str), &str)] = &[
     (
         ("score", "offset"),
         "The `score` command has no `--offset` flag.",
-    ),
-    (
-        ("search", "max_complexity"),
-        "The `search query` command has no complexity filter.",
     ),
     (("get_symbol", "compact"), TABLE_ENCODING),
     (("impact", "compact"), TABLE_ENCODING),
@@ -679,6 +699,14 @@ const CLI_ONLY: &[((&str, &str), &str)] = &[
     (("complexity", "max_cognitive"), GATE),
     (("stubs", "gate"), GATE),
     (("stubs", "gate_severity"), GATE),
+    (("weak-tests", "gate"), GATE),
+    (("weak-tests", "gate_kinds"), GATE),
+    (
+        ("weak-tests", "exclude_tests"),
+        "Each row is a test, thus the flag removes each row.",
+    ),
+    (("diff", "gate"), GATE),
+    (("diff", "gate_kind"), GATE),
     (("security", "gate"), GATE),
     (("security", "target"), GATE),
     (("security", "gate_category"), GATE),

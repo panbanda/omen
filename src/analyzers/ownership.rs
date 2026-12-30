@@ -21,13 +21,13 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use chrono::Utc;
 use ignore::WalkBuilder;
+use jiff::Timestamp;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::core::{AnalysisContext, Analyzer as AnalyzerTrait, Error, Result};
-use crate::git::GitRepo;
+use crate::core::{rfc3339, AnalysisContext, Analyzer as AnalyzerTrait, Error, Result};
+use crate::git::{Blamer, GitRepo};
 
 /// Default threshold for considering a contributor "significant" (5%).
 pub const SIGNIFICANT_CONTRIBUTOR_THRESHOLD: f64 = 5.0;
@@ -77,7 +77,9 @@ impl Analyzer {
 
     /// Analyzes ownership in a repository.
     pub fn analyze_repo(&self, repo_path: &Path) -> Result<Analysis> {
+        crate::git::check_git_program()?;
         let git_repo = GitRepo::open(repo_path)?;
+        let blamer = git_repo.blamer()?;
 
         // Collect all files
         let files = self.collect_files(repo_path)?;
@@ -87,8 +89,10 @@ impl Analyzer {
         let mut all_contributors: HashMap<String, u32> = HashMap::new();
 
         let mut before_boundary = Vec::new();
+        let mut files_without_blame = 0;
         for file in &files {
-            match self.analyze_file(&git_repo, file, repo_path) {
+            let file = file.strip_prefix(repo_path).unwrap_or(file);
+            match self.analyze_file(&blamer, file) {
                 Ok(FileBlame::Owned(ownership)) => {
                     // Aggregate contributor lines across all files
                     for contributor in &ownership.contributors {
@@ -99,7 +103,11 @@ impl Analyzer {
                     file_ownerships.push(ownership);
                 }
                 Ok(FileBlame::BeforeBoundary(lines)) => before_boundary.push(lines),
-                Ok(FileBlame::NoData) | Err(_) => {}
+                Ok(FileBlame::NoData) => {}
+                Err(error) => {
+                    warn_without_blame(file, &error);
+                    files_without_blame += 1;
+                }
             }
         }
 
@@ -107,6 +115,7 @@ impl Analyzer {
             file_ownerships,
             &all_contributors,
             &before_boundary,
+            files_without_blame,
             !git_repo.is_shallow(),
         ))
     }
@@ -124,10 +133,9 @@ impl Analyzer {
     }
 
     /// Analyzes ownership for a single file.
-    fn analyze_file(&self, git_repo: &GitRepo, file: &Path, _root: &Path) -> Result<FileBlame> {
-        let blame_info = match git_repo.blame(file) {
-            Ok(info) => info,
-            Err(_) => return Ok(FileBlame::NoData),
+    fn analyze_file(&self, blamer: &Blamer, file: &Path) -> Result<FileBlame> {
+        let Some(blame_info) = blamer.blame(file)? else {
+            return Ok(FileBlame::NoData);
         };
 
         let total_lines = blame_info.total_lines as usize;
@@ -200,8 +208,12 @@ enum FileBlame {
     /// Each line of the file is older than the boundary of a shallow clone.
     /// The value is the number of lines.
     BeforeBoundary(u32),
-    /// Git has no blame for the file, or the file is too small.
+    /// `HEAD` does not have the file, or the file is too small.
     NoData,
+}
+
+fn warn_without_blame(file: &Path, error: &Error) {
+    tracing::warn!(file = %file.display(), %error, "Git gave no blame for the file");
 }
 
 /// The note of a result that comes from a shallow clone.
@@ -227,18 +239,20 @@ fn build_analysis(
     mut files: Vec<FileOwnership>,
     all_contributors: &HashMap<String, u32>,
     before_boundary: &[u32],
+    files_without_blame: usize,
     history_complete: bool,
 ) -> Analysis {
     rank_files(&mut files);
     let mut summary = calculate_summary(&files, all_contributors);
     summary.files_without_history = before_boundary.len();
+    summary.files_without_blame = files_without_blame;
     summary.unattributed_lines = before_boundary
         .iter()
         .map(|lines| u64::from(*lines))
         .chain(files.iter().map(|file| u64::from(file.unattributed_lines)))
         .sum();
     Analysis {
-        generated_at: Utc::now().to_rfc3339(),
+        generated_at: rfc3339(Timestamp::now()),
         files,
         summary,
         history_complete,
@@ -262,9 +276,11 @@ impl AnalyzerTrait for Analyzer {
     }
 
     fn analyze(&self, ctx: &AnalysisContext<'_>) -> Result<Self::Output> {
-        let git_path = ctx
-            .git_path
+        let git_repo = ctx
+            .open_git()?
             .ok_or_else(|| Error::git("Ownership analysis requires git history"))?;
+        crate::git::check_git_program()?;
+        let blamer = git_repo.blamer()?;
 
         // Use ctx.files (already filtered to source files) instead of walking all files
         let files: Vec<_> = ctx.files.iter().collect();
@@ -273,43 +289,32 @@ impl AnalyzerTrait for Analyzer {
         // Progress tracking
         let progress_counter = AtomicUsize::new(0);
 
-        // Thread-local GitRepo to avoid opening/closing for each file
-        use std::cell::RefCell;
-        thread_local! {
-            static THREAD_REPO: RefCell<Option<GitRepo>> = const { RefCell::new(None) };
-        }
-
         // Phase 1: Parallel blame operations (the expensive part)
-        // Each thread reuses its own GitRepo for all files it processes
-        let git_path_owned = git_path.to_path_buf();
-        let blames: Vec<FileBlame> = files
+        let blames: Vec<Result<FileBlame>> = files
             .par_iter()
-            .filter_map(|file| {
-                // Get or create thread-local git repo
-                THREAD_REPO.with(|cell| {
-                    let mut repo_opt = cell.borrow_mut();
-                    if repo_opt.is_none() {
-                        *repo_opt = GitRepo::open(&git_path_owned).ok();
-                    }
-                    let repo = repo_opt.as_ref()?;
+            .map(|file| {
+                // Update progress
+                let current = progress_counter.fetch_add(1, Ordering::Relaxed);
+                if current.is_multiple_of(100) {
+                    ctx.report_progress(current, total_files);
+                }
 
-                    // Update progress
-                    let current = progress_counter.fetch_add(1, Ordering::Relaxed);
-                    if current.is_multiple_of(100) {
-                        ctx.report_progress(current, total_files);
-                    }
-
-                    self.analyze_file(repo, file, &git_path_owned).ok()
-                })
+                let blame = self.analyze_file(&blamer, file);
+                if let Err(error) = &blame {
+                    warn_without_blame(file, error);
+                }
+                blame
             })
             .collect();
         let mut file_ownerships = Vec::new();
         let mut before_boundary = Vec::new();
+        let mut files_without_blame = 0;
         for blame in blames {
             match blame {
-                FileBlame::Owned(ownership) => file_ownerships.push(ownership),
-                FileBlame::BeforeBoundary(lines) => before_boundary.push(lines),
-                FileBlame::NoData => {}
+                Ok(FileBlame::Owned(ownership)) => file_ownerships.push(ownership),
+                Ok(FileBlame::BeforeBoundary(lines)) => before_boundary.push(lines),
+                Ok(FileBlame::NoData) => {}
+                Err(_) => files_without_blame += 1,
             }
         }
 
@@ -323,12 +328,12 @@ impl AnalyzerTrait for Analyzer {
             }
         }
 
-        let history_complete = GitRepo::open(git_path).is_ok_and(|repo| !repo.is_shallow());
         Ok(build_analysis(
             file_ownerships,
             &all_contributors,
             &before_boundary,
-            history_complete,
+            files_without_blame,
+            !git_repo.is_shallow(),
         ))
     }
 }
@@ -371,7 +376,7 @@ fn calculate_bus_factor(contributor_lines: &HashMap<String, u32>) -> usize {
         return 0;
     }
 
-    let total: u32 = contributor_lines.values().sum();
+    let total: u64 = contributor_lines.values().copied().map(u64::from).sum();
     if total == 0 {
         return 0;
     }
@@ -381,11 +386,10 @@ fn calculate_bus_factor(contributor_lines: &HashMap<String, u32>) -> usize {
     sorted.sort_by(|a, b| b.1.cmp(a.1));
 
     // Count how many needed to reach 50%
-    let threshold = total / 2;
-    let mut accumulated = 0u32;
+    let mut accumulated = 0u64;
     for (i, (_, lines)) in sorted.iter().enumerate() {
-        accumulated += *lines;
-        if accumulated >= threshold {
+        accumulated += u64::from(**lines);
+        if accumulated * 2 >= total {
             return i + 1;
         }
     }
@@ -441,6 +445,7 @@ fn calculate_summary(files: &[FileOwnership], all_contributors: &HashMap<String,
         max_concentration,
         top_contributors,
         files_without_history: 0,
+        files_without_blame: 0,
         unattributed_lines: 0,
     }
 }
@@ -467,6 +472,10 @@ fn complete_history() -> bool {
 }
 
 fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+fn is_no_file(value: &usize) -> bool {
     *value == 0
 }
 
@@ -557,6 +566,10 @@ pub struct Summary {
     /// clone. They are not in `files`.
     #[serde(default)]
     pub files_without_history: usize,
+    /// The files of `HEAD` for which git gave an error. They are not in
+    /// `files`. The value is absent when there are none.
+    #[serde(default, skip_serializing_if = "is_no_file")]
+    pub files_without_blame: usize,
     /// The lines whose author is not known because of a shallow clone.
     #[serde(default)]
     pub unattributed_lines: u64,
@@ -691,6 +704,19 @@ mod tests {
         contributors.insert("Carol".to_string(), 25);
         // 50 lines needed, Alice (40) + Bob (35) covers it
         assert_eq!(calculate_bus_factor(&contributors), 2);
+    }
+
+    /// Two of five lines are less than the half of the lines.
+    #[test]
+    fn test_bus_factor_of_an_odd_number_of_lines_covers_the_half() {
+        let contributors = HashMap::from([
+            ("a".to_string(), 2),
+            ("b".to_string(), 2),
+            ("c".to_string(), 1),
+        ]);
+        assert_eq!(calculate_bus_factor(&contributors), 2);
+        let large = HashMap::from([("a".to_string(), u32::MAX), ("b".to_string(), u32::MAX)]);
+        assert_eq!(calculate_bus_factor(&large), 1);
     }
 
     #[test]
