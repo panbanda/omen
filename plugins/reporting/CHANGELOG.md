@@ -1,5 +1,19 @@
 # Changelog
 
+## [3.1.0](https://github.com/panbanda/omen/compare/omen-reporting-v3.0.0...omen-reporting-v3.1.0) (2026-12-30)
+
+
+### Features
+
+* improve analysis, add test and coverage checks, and update Rust dependencies ([#672](https://github.com/panbanda/omen/issues/672)) ([53c2ad9](https://github.com/panbanda/omen/commit/53c2ad9db4cb2626db511b99510d92d686d0ee83)), refs [#514](https://github.com/panbanda/omen/issues/514) [#523](https://github.com/panbanda/omen/issues/523) [#524](https://github.com/panbanda/omen/issues/524) [#566](https://github.com/panbanda/omen/issues/566) [#575](https://github.com/panbanda/omen/issues/575) [#641](https://github.com/panbanda/omen/issues/641) [#646](https://github.com/panbanda/omen/issues/646) [#651](https://github.com/panbanda/omen/issues/651) [#652](https://github.com/panbanda/omen/issues/652) [#653](https://github.com/panbanda/omen/issues/653) [#654](https://github.com/panbanda/omen/issues/654) [#655](https://github.com/panbanda/omen/issues/655) [#657](https://github.com/panbanda/omen/issues/657) [#658](https://github.com/panbanda/omen/issues/658) [#660](https://github.com/panbanda/omen/issues/660) [#662](https://github.com/panbanda/omen/issues/662) [#663](https://github.com/panbanda/omen/issues/663) [#665](https://github.com/panbanda/omen/issues/665) [#667](https://github.com/panbanda/omen/issues/667) [#668](https://github.com/panbanda/omen/issues/668) [#671](https://github.com/panbanda/omen/issues/671)
+* **security:** follow function references in the search for paths ([#578](https://github.com/panbanda/omen/issues/578)) ([7abf138](https://github.com/panbanda/omen/commit/7abf138de665b66d6e5a075642ecbc9575c01d16))
+
+
+### Bug Fixes
+
+* **security:** bind Rails routes to actions and give the state of the guards ([#580](https://github.com/panbanda/omen/issues/580)) ([51c8022](https://github.com/panbanda/omen/commit/51c8022f71b30d60833d1e414b30e4d3bb2eedd5))
+* **security:** read FastAPI dependencies as guards and give the request parameters ([#577](https://github.com/panbanda/omen/issues/577)) ([bb870be](https://github.com/panbanda/omen/commit/bb870bedf47b54fc80c35e66f02ad950fd59bb0f))
+
 ## [3.0.0](https://github.com/panbanda/omen/compare/omen-reporting-v2.0.3...omen-reporting-v3.0.0) (2026-11-16)
 
 

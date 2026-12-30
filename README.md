@@ -1222,7 +1222,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: panbanda/omen@omen-v5.1.0 # x-release-please-version
+      - uses: panbanda/omen@omen-v5.2.0 # x-release-please-version
         id: omen
         with:
           version: latest
@@ -1248,7 +1248,7 @@ jobs:
 > `fetch-depth: 0` is required because history-based analysis needs complete git history. `pull-requests: write` is required when `comment` is enabled, and `issues: write` is required when `label` is enabled. Workflows that disable those features can omit the corresponding write permissions.
 
 > [!NOTE]
-> Pin the action to a release tag (the latest is [`omen-v5.1.0`](https://github.com/panbanda/omen/releases/latest)) and bump it as new releases ship. The `version: latest` input above controls which omen **binary** the action downloads and is independent of the action tag. <!-- x-release-please-version -->
+> Pin the action to a release tag (the latest is [`omen-v5.2.0`](https://github.com/panbanda/omen/releases/latest)) and bump it as new releases ship. The `version: latest` input above controls which omen **binary** the action downloads and is independent of the action tag. <!-- x-release-please-version -->
 
 ### Inputs
 
