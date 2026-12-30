@@ -8,7 +8,7 @@
 //! - Each other member of a store value abstains, also when a method of the
 //!   repository has the name. A plugin can add members to each store.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{Basis, Family, Id, ImportKind, Local, Outcome, ReferenceKind, Resolver, Status};
 use crate::index::export_tables::{Exports, Member, Tables};
@@ -21,7 +21,12 @@ pub(super) type StoreId = (usize, usize);
 
 /// Share the export graph across callers. A non-store definition hides a
 /// wildcard with the same name and can make a wildcard import ambiguous.
-pub(super) type StoreNames<'a> = Option<Tables<'a, Option<StoreId>>>;
+pub(super) type StoreNames<'a> = Option<StoreIndex<'a>>;
+
+pub(super) struct StoreIndex<'a> {
+    exports: Tables<'a, Option<StoreId>>,
+    definitions: HashSet<(usize, Option<usize>, &'a str)>,
+}
 
 struct StoreExports<'r, 'a>(&'r Resolver<'a>);
 
@@ -83,13 +88,28 @@ impl<'a> Exports<'a, Option<StoreId>> for StoreExports<'_, 'a> {
 }
 
 impl<'a> Resolver<'a> {
-    fn store_names(&self) -> Option<&Tables<'a, Option<StoreId>>> {
+    fn store_names(&self) -> Option<&StoreIndex<'a>> {
         self.store_names
             .get_or_init(|| {
-                self.files
-                    .iter()
-                    .any(|facts| !facts.stores.is_empty())
-                    .then(|| Tables::build(&StoreExports(self)))
+                if self.files.iter().all(|facts| facts.stores.is_empty()) {
+                    return None;
+                }
+                let mut definitions = HashSet::new();
+                for (file, facts) in self.files.iter().enumerate() {
+                    if self.family(file) != Family::Ecma {
+                        continue;
+                    }
+                    for (position, symbol) in facts.symbols.iter().enumerate() {
+                        let owner = facts.link_facts[position].parent;
+                        if owner.is_some() || self.is_top_level((file, position)) {
+                            definitions.insert((file, owner, symbol.name.as_str()));
+                        }
+                    }
+                }
+                Some(StoreIndex {
+                    exports: Tables::build(&StoreExports(self)),
+                    definitions,
+                })
             })
             .as_ref()
     }
@@ -99,13 +119,11 @@ impl<'a> Resolver<'a> {
         if self.is_local_value(chain, file, name, at) {
             return None;
         }
-        if self.named_in(name, file).any(|id| {
-            self.is_top_level(id)
-                || self
-                    .facts(id)
-                    .parent
-                    .is_some_and(|owner| chain.contains(&(file, owner)))
-        }) {
+        let index = self.store_names()?;
+        if self
+            .visible_owners(chain)
+            .any(|owner| index.definitions.contains(&(file, owner, name)))
+        {
             return None;
         }
         if let Ok(position) = self.files[file]
@@ -123,7 +141,7 @@ impl<'a> Resolver<'a> {
         let [target] = targets.as_slice() else {
             return None;
         };
-        match self.store_names()?.get(*target, imported)?.as_slice() {
+        match index.exports.get(*target, imported)?.as_slice() {
             [only] => *only,
             _ => None,
         }
@@ -688,8 +706,39 @@ mod timing_tests {
         elapsed
     }
 
+    fn same_name_methods_at(size: usize) -> std::time::Duration {
+        use crate::index::imports::testing::index_with_manifests;
+
+        let source = "import {defineStore} from 'pinia'; export const useS = defineStore('s', {});";
+        let mut view = String::from("import {useS} from './store';\n");
+        for i in 0..size {
+            view.push_str(&format!("class C{i} {{ useS() {{}} }}\nuseS();\n"));
+        }
+        let files = [("store.ts", source), ("view.ts", view.as_str())];
+        let (facts, manifests) = index_with_manifests(&files);
+        let file = facts.iter().position(|f| f.file == "view.ts").unwrap();
+        let resolver = super::Resolver::new(&facts, &manifests);
+        let started = Stopwatch::start();
+        for _ in 0..32 {
+            let count = (0..facts[file].references.len())
+                .filter(|&position| resolver.store_call(file, position).is_some())
+                .count();
+            assert_eq!(count, size);
+        }
+        started.elapsed()
+    }
+
+    #[test]
+    #[ignore = "timing: run in release"]
+    fn timing_same_name_methods_do_not_slow_store_calls() {
+        use crate::index::timing::assert_scales_linearly_at;
+
+        assert_scales_linearly_at("Pinia shadowing", 2_000, same_name_methods_at);
+    }
+
     #[test]
     fn test_timing_cases_resolve_each_call() {
+        same_name_methods_at(3);
         stores_in_one_file_at(3);
         members_of_one_store_at(3);
     }
