@@ -161,7 +161,8 @@ pub fn stores(
                 .collect();
             let aliases = aliases.remove(name.as_str()).unwrap_or_default();
             found.push(Store {
-                exported: statement.kind() == "export_statement" || exported.contains(name.as_str()),
+                exported: statement.kind() == "export_statement"
+                    || exported.contains(name.as_str()),
                 name,
                 aliases,
                 members,
