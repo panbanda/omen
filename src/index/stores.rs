@@ -124,9 +124,9 @@ pub fn stores(
         else {
             continue;
         };
-        if !declaration
+        if declaration
             .child_by_field_name("kind")
-            .is_some_and(|keyword| keyword.kind() == "const")
+            .is_none_or(|keyword| keyword.kind() != "const")
         {
             continue;
         }
