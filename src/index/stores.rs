@@ -8,7 +8,7 @@
 //! not a function, a key that a later spread can change, and each member of
 //! a setup function with more than one `return`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use tree_sitter::Node;
 
@@ -67,10 +67,11 @@ pub fn stores(
     export_aliases: &[(String, String)],
     symbols_by_name: impl FnOnce() -> HashMap<usize, usize>,
 ) -> Vec<Store> {
-    let defines: Vec<&str> = imports
+    let defines: HashSet<&str> = imports
         .iter()
         .filter(|binding| {
             binding.kind == ImportKind::Named
+                && !binding.type_only
                 && binding.module_path == PINIA
                 && binding.imported_name.as_deref() == Some(DEFINE_STORE)
         })
@@ -84,7 +85,36 @@ pub fn stores(
     let text = |node: Node<'_>| std::str::from_utf8(&source[node.byte_range()]).unwrap_or("");
     let mut found = Vec::new();
     let root = parsed.root_node();
+    let mut aliases = HashMap::new();
+    for (local, alias) in export_aliases {
+        aliases
+            .entry(local.as_str())
+            .or_insert_with(Vec::new)
+            .push(alias.clone());
+    }
+    let mut exported = HashSet::new();
     let mut cursor = root.walk();
+    for statement in root.named_children(&mut cursor) {
+        if statement.kind() != "export_statement"
+            || statement.child_by_field_name("source").is_some()
+        {
+            continue;
+        }
+        let mut children = statement.walk();
+        for clause in statement.named_children(&mut children) {
+            if clause.kind() != "export_clause" {
+                continue;
+            }
+            let mut specs = clause.walk();
+            for spec in clause.named_children(&mut specs) {
+                if spec.child_by_field_name("alias").is_none() {
+                    if let Some(name) = spec.child_by_field_name("name") {
+                        exported.insert(text(name));
+                    }
+                }
+            }
+        }
+    }
     for statement in root.named_children(&mut cursor) {
         let declaration = match statement.kind() {
             "export_statement" => statement.child_by_field_name("declaration"),
@@ -113,7 +143,7 @@ pub fn stores(
             };
             let is_define = call
                 .child_by_field_name("function")
-                .is_some_and(|function| defines.contains(&text(function)));
+                .is_some_and(|function| defines.contains(text(function)));
             if !is_define {
                 continue;
             }
@@ -129,13 +159,9 @@ pub fn stores(
                     Member::Abstain => None,
                 })
                 .collect();
-            let aliases = export_aliases
-                .iter()
-                .filter(|(local, _)| *local == name)
-                .map(|(_, alias)| alias.clone())
-                .collect();
+            let aliases = aliases.remove(name.as_str()).unwrap_or_default();
             found.push(Store {
-                exported: statement.kind() == "export_statement",
+                exported: statement.kind() == "export_statement" || exported.contains(name.as_str()),
                 name,
                 aliases,
                 members,

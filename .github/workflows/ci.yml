@@ -43,6 +43,15 @@ jobs:
       - name: Build release
         run: cargo build --release
 
+      - name: Test the runtime image
+        if: runner.os == 'Linux'
+        run: |
+          context=$(mktemp -d)
+          cp Dockerfile target/release/omen "$context/"
+          docker build -t omen-ci "$context"
+          docker run --rm omen-ci --version
+          docker run --rm --entrypoint git omen-ci --version
+
   # The tests with a `timing_` prefix check that an analysis of a large input is
   # linear. A slow runner can fail them in debug mode, thus they run in the
   # `timing` profile: the release profile without LTO.

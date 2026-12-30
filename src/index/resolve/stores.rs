@@ -53,7 +53,9 @@ impl<'a> Exports<'a, Option<StoreId>> for StoreExports<'_, 'a> {
             }
             for binding in &facts.imports {
                 match binding.kind {
-                    ImportKind::ReExportWildcard => wildcards.extend(resolver.target_files(binding)),
+                    ImportKind::ReExportWildcard => {
+                        wildcards.extend(resolver.target_files(binding))
+                    }
                     ImportKind::ReExportNamed => {
                         let Some(local) = binding.local_name.as_deref() else {
                             continue;
@@ -236,19 +238,34 @@ mod tests {
     }
 
     #[test]
+    fn private_factories_do_not_escape_their_module() {
+        let source = "import { defineStore } from 'pinia'; const useS = defineStore('s', {actions: {save() {}}});";
+        let view = "import { useS } from './store'; useS().save();";
+        let calls = rows(&[("store.ts", source), ("view.ts", view)], "view.ts");
+        assert!(calls.iter().any(|row| row.contains(".save")));
+        assert!(!calls.iter().any(|row| row.contains("ReceiverDeclaredType")));
+    }
+
+    #[test]
     fn a_store_must_be_the_whole_initializer() {
         let view = "import { useUsersStore } from './users.store';\nfunction view() { const s = useUsersStore() || {}; s.logout(); }";
         let calls = rows_of("ts", view);
         assert!(calls.iter().any(|row| row.contains("s.logout")));
-        assert!(!calls.iter().any(|row| row.contains("users.store.ts#logout")));
+        assert!(!calls
+            .iter()
+            .any(|row| row.contains("users.store.ts#logout")));
     }
 
     #[test]
     fn unrelated_methods_do_not_hide_a_factory_or_supply_its_call() {
         let view = "import { useUsersStore } from './users.store';\nclass Other { useUsersStore() {} }\nfunction view() { useUsersStore().logout(); }";
         let calls = rows_of("ts", view);
-        assert!(calls.iter().any(|row| row.contains("users.store.ts#logout")));
-        assert!(calls.iter().any(|row| row.contains(">useUsersStore External")));
+        assert!(calls
+            .iter()
+            .any(|row| row.contains("users.store.ts#logout")));
+        assert!(calls
+            .iter()
+            .any(|row| row.contains(">useUsersStore External")));
     }
 
     #[test]
