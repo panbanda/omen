@@ -116,6 +116,24 @@ fn next_write_time(last: SystemTime, last_is_read: bool) -> SystemTime {
     }
 }
 
+/// The make shipped with macOS compares whole seconds. Even when the source
+/// is old, the preceding command may have built its output in this second.
+fn build_write_time(last: SystemTime, last_is_read: bool) -> SystemTime {
+    let time = next_write_time(last, last_is_read);
+    #[cfg(target_os = "macos")]
+    let time = after_build_output(time, SystemTime::now());
+    time
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn after_build_output(time: SystemTime, now: SystemTime) -> SystemTime {
+    let second = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    time.max(SystemTime::UNIX_EPOCH + Duration::from_secs(second + 1))
+}
+
 /// Writes the original bytes into the staged file of a restore. A test replaces
 /// it to inject a fault or a pause.
 type StageWriter = fn(&mut fs::File, &[u8]) -> std::io::Result<()>;
@@ -144,7 +162,7 @@ impl RestoreRecord {
         let last = fs::metadata(&self.path)
             .and_then(|metadata| metadata.modified())
             .map_or(self.written_at, |modified| modified.max(self.written_at));
-        self.replace_with(&self.original, next_write_time(last, true), stage)
+        self.replace_with(&self.original, build_write_time(last, true), stage)
     }
 
     /// Replace the file with a new file that has `content`, the modification time `time`,
@@ -528,7 +546,7 @@ impl MutationGuard {
         if self.backup.is_none() {
             self.backup = Some(save_backup(&self.original)?);
         }
-        let time = next_write_time(self.written_at, self.is_read);
+        let time = build_write_time(self.written_at, self.is_read);
         self.written_at = time;
         self.is_read = true;
         let record = self.record();
@@ -2074,6 +2092,16 @@ mod tests {
             last = second_of(&file_path);
             assert!(fs::metadata(&file_path).unwrap().modified().unwrap() >= start);
         }
+    }
+
+    #[test]
+    fn a_whole_second_build_clock_distinguishes_a_recent_output_from_an_old_source() {
+        let output = SystemTime::UNIX_EPOCH + Duration::from_millis(42_100);
+        let write = output + Duration::from_millis(50);
+        let next = SystemTime::UNIX_EPOCH + Duration::from_secs(43);
+        assert_eq!(after_build_output(write, write), next);
+        let future = next + Duration::from_secs(10);
+        assert_eq!(after_build_output(future, write), future);
     }
 
     /// A build tool compares the time of a source with the present time. If each
